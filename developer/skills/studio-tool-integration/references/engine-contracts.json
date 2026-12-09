@@ -602,69 +602,53 @@
       ]
     },
     "hotham.datasets": {
-      "required_parameters": [],
+      "required_parameters": [
+        "dft",
+        "hamiltonian_type",
+        "orbit",
+        "L_max"
+      ],
       "input_file_parameters": [],
       "aliases": {},
-      "required_inputs": [
-        "generate_dataset.py"
-      ],
+      "required_inputs": [],
       "aimlab_tool_id": "hotham",
       "declaration_driven_default": false,
-      "declaration_tokens": [
-        "generate_dataset.py"
-      ]
+      "declaration_tokens": []
     },
     "hotham.train": {
-      "required_parameters": [],
+      "required_parameters": [
+        "hamiltonian_type",
+        "orbit",
+        "rc",
+        "L_max",
+        "lr",
+        "epoch"
+      ],
       "input_file_parameters": [],
       "aliases": {},
       "required_inputs": [
-        "hotham-input.yaml"
+        "trainset.pth"
       ],
       "aimlab_tool_id": "hotham",
       "declaration_driven_default": false,
-      "declaration_tokens": [
-        "hotham-input.yaml"
-      ]
+      "declaration_tokens": []
     },
-    "hotham.eval": {
-      "required_parameters": [],
+    "hotham.band": {
+      "required_parameters": [
+        "spin",
+        "valence_electrons",
+        "band_kpoints_path",
+        "band_kpoints_pbc",
+        "dos_kpoints_grid"
+      ],
       "input_file_parameters": [],
       "aliases": {},
       "required_inputs": [
-        "hotham-input.yaml"
+        "model.xyz"
       ],
       "aimlab_tool_id": "hotham",
       "declaration_driven_default": false,
-      "declaration_tokens": [
-        "hotham-input.yaml"
-      ]
-    },
-    "hotham.export": {
-      "required_parameters": [],
-      "input_file_parameters": [],
-      "aliases": {},
-      "required_inputs": [
-        "hotham-input.yaml"
-      ],
-      "aimlab_tool_id": "hotham",
-      "declaration_driven_default": false,
-      "declaration_tokens": [
-        "hotham-input.yaml"
-      ]
-    },
-    "hotham.diagonalize": {
-      "required_parameters": [],
-      "input_file_parameters": [],
-      "aliases": {},
-      "required_inputs": [
-        "diagonal.py"
-      ],
-      "aimlab_tool_id": "hotham",
-      "declaration_driven_default": false,
-      "declaration_tokens": [
-        "diagonal.py"
-      ]
+      "declaration_tokens": []
     }
   },
   "aimlab_repository_keys": {

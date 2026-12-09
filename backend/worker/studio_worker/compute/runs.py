@@ -107,6 +107,9 @@ class RunsMixin:
                 simulation = Path(review_parent["directory"]) / "simulation"
                 inherited_inputs = {asset["name"]: asset for asset in review_parent["snapshots"]
                                     if spec["inputs"].get(asset["name"]) == str(simulation / asset["name"])}
+            if spec["engine"] == "hotham.datasets":
+                from studio_worker.tools.hotham import expand_dataset_inputs
+                spec = {**spec, "inputs": expand_dataset_inputs(spec["inputs"], roots, 4096, 8 * 1024**3)}
             command = Adapter(spec["engine"]).prepare(spec, environment)
             overlay_entry = engine_overlay(spec.get("preset_overlay_config"), spec["engine"])
             overlay_script = overlay_entry.get("script") if isinstance(overlay_entry, dict) else None

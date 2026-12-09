@@ -155,26 +155,62 @@ PARAMETER_DISPLAY = json.loads(r'''{
       "engine": {"priority": 20, "advanced": true}
     },
     "hotham.datasets": {
+      "dft": {"priority": 99, "advanced": false},
+      "hamiltonian_type": {"priority": 98, "advanced": false},
+      "orbit": {"priority": 97, "advanced": false},
+      "L_max": {"priority": 96, "advanced": false},
+      "rc": {"priority": 95, "advanced": false},
+      "magnetism": {"priority": 94, "advanced": false},
+      "soc": {"priority": 93, "advanced": false},
+      "orbital_cutoff": {"priority": 92, "advanced": false},
+      "nonlocal_cutoff": {"priority": 91, "advanced": false},
       "files": {"priority": 100, "advanced": false},
+      "int_dtype": {"priority": 60, "advanced": true},
+      "float_dtype": {"priority": 60, "advanced": true},
+      "k_gap": {"priority": 60, "advanced": true},
+      "residual_H": {"priority": 60, "advanced": true},
       "engine": {"priority": 20, "advanced": true}
     },
     "hotham.train": {
-      "training.config": {"priority": 100, "advanced": false},
-      "training.epochs": {"priority": 95, "advanced": false},
-      "files": {"priority": 88, "advanced": false},
-      "training.batch_size": {"priority": 75, "advanced": true},
+      "hamiltonian_type": {"priority": 99, "advanced": false},
+      "orbit": {"priority": 98, "advanced": false},
+      "rc": {"priority": 97, "advanced": false},
+      "L_max": {"priority": 96, "advanced": false},
+      "magnetism": {"priority": 95, "advanced": false},
+      "soc": {"priority": 94, "advanced": false},
+      "first_channel": {"priority": 93, "advanced": false},
+      "mid_channel": {"priority": 92, "advanced": false},
+      "basis": {"priority": 91, "advanced": false},
+      "basis_size": {"priority": 90, "advanced": false},
+      "lr": {"priority": 89, "advanced": false},
+      "epoch": {"priority": 88, "advanced": false},
+      "device": {"priority": 87, "advanced": false},
+      "files": {"priority": 100, "advanced": false},
+      "optimizer": {"priority": 60, "advanced": true},
+      "checkpoint_interval": {"priority": 60, "advanced": true},
+      "seed": {"priority": 60, "advanced": true},
+      "lr_scheduler": {"priority": 60, "advanced": true},
+      "int_dtype": {"priority": 60, "advanced": true},
+      "float_dtype": {"priority": 60, "advanced": true},
+      "longrange": {"priority": 60, "advanced": true},
       "engine": {"priority": 20, "advanced": true}
     },
-    "hotham.eval": {
+    "hotham.band": {
+      "model_parameters": {"priority": 99, "advanced": false},
+      "spin": {"priority": 98, "advanced": false},
+      "valence_electrons": {"priority": 97, "advanced": false},
+      "band_kpoints_path": {"priority": 96, "advanced": false},
+      "band_kpoints_pbc": {"priority": 95, "advanced": false},
+      "dos_kpoints_grid": {"priority": 94, "advanced": false},
       "files": {"priority": 100, "advanced": false},
-      "engine": {"priority": 20, "advanced": true}
-    },
-    "hotham.export": {
-      "files": {"priority": 100, "advanced": false},
-      "engine": {"priority": 20, "advanced": true}
-    },
-    "hotham.diagonalize": {
-      "files": {"priority": 100, "advanced": false},
+      "int_dtype": {"priority": 60, "advanced": true},
+      "float_dtype": {"priority": 60, "advanced": true},
+      "device": {"priority": 60, "advanced": true},
+      "band_kpoints_num": {"priority": 60, "advanced": true},
+      "dos_kpoints_use_irreducible_k": {"priority": 60, "advanced": true},
+      "dos_sigma": {"priority": 60, "advanced": true},
+      "dos_energy_range": {"priority": 60, "advanced": true},
+      "residual_H": {"priority": 60, "advanced": true},
       "engine": {"priority": 20, "advanced": true}
     }
   }

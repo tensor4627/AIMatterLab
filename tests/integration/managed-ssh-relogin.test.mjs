@@ -23,7 +23,7 @@ const root='/scratch/fixture-workspace';
 const profile=id=>({id,kind:'ssh',version:1,name:'材料中心',host:id+'.invalid',port:22,username:'fixture-user',mode:'interactive',ssh_client:'/usr/bin/ssh'});
 const identity=id=>({hostname:id+'.fixture.invalid',uid:1000,machineId:'fixture-machine-'+id});
 const runtimeId='1'.repeat(20),home='/home/fixture-user';
-const workerRoot=id=>home+'/.local/state/gpu-sampling-studio/ssh-services/'+id;
+const workerRoot=id=>root+'/.aimatterlab/job-service';
 const health=id=>({name:'gpu-sampling-studio',version:'fixture',execution_policy:'desktop-review-v1',port:22101,root:workerRoot(id),
  runtime:workerRoot(id)+'/runtimes/'+runtimeId,runtimeId,hostIdentity:identity(id)});
 const ref=({connectionId,profileId,profileVersion})=>({connectionId,profileId,profileVersion});
@@ -40,8 +40,13 @@ function fixture(t,{developerCompute,commandResult,statusRun}={}){
   if(!target||version!==undefined&&version!==target.version)throw Error('compute_profile_changed');
   return structuredClone(target);
  },list:()=>[...saved.values()].map(value=>structuredClone(value))};
- const registration=createSshServiceRegistration({catalog,profiles});
- for(const item of saved.values())registration.remember(item,health(item.id),{status:'ready',count:1});
+ let workspace;
+ const registration=createSshServiceRegistration({catalog,profiles,selectedWorkspace:profile=>workspace?.resolveHostedResourceWorkspace(undefined,{profileId:profile.id})});
+ for(const item of saved.values()){
+  const status={status:'ready',count:1};
+  registration.remember(item,health(item.id),status);
+  registration.remember(item,health(item.id),status,{workspace:{root,hostIdentity:identity(item.id)}});
+ }
  let selected=null,serial=0,dropNextOpen=null,selectedOwner={revision:0,context:null};
  const calls=[],connections={
   async open({profileId,profileVersion,requestId}){
@@ -83,7 +88,7 @@ function fixture(t,{developerCompute,commandResult,statusRun}={}){
    if(entry.mode!=='authenticated')throw Error('ssh_workspace_unconfirmed');
    const {root:serviceRoot,port}=health(entry.profileId);
    return {root:value.directory||root,home,identity:{...entry.hostIdentity,account:entry.account},ready:true,
-    service:{status:'existing',namespace:entry.profileId,root:serviceRoot,port,runtimeId,association:'registered',authorityReserved:true}};
+    service:value.directory && value.directory!==root ? {status:'new'} : {status:'existing',namespace:entry.profileId,root:serviceRoot,port,runtimeId,association:'registered',authorityReserved:true}};
   },
   async runWorkspaceCommand(value,check){
    check();
@@ -126,7 +131,7 @@ function fixture(t,{developerCompute,commandResult,statusRun}={}){
   },
  };
  const resource=createComputeResourceBinding({catalog,profiles,connections,uuid:()=> 'selected-ssh'});
- const workspace=createResourceWorkspace({catalog,profiles,connections,resource,current:()=>selected,registration});
+ workspace=createResourceWorkspace({catalog,profiles,connections,resource,current:()=>selected,registration});
  const workbenches=[];
  function start(){
   const handlers=new Map(),restorations=[];

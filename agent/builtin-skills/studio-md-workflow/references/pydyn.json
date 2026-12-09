@@ -117,8 +117,8 @@
       {
         "source_id": "studio",
         "path": "contracts/tools/engine-contracts.json",
-        "sha256": "74991af6a2d011e3198f2dc1c7664b570d8f740647da3f820c1d2121ceff3ede",
-        "bytes": 17826,
+        "sha256": "0b3ccb72d1d535cfe191574b8c0857b26edf48cdaf387b367246c241b128a6e0",
+        "bytes": 17356,
         "observed_source": "development working tree, identified by whole-file SHA-256",
         "role": "registered_engine_contracts",
         "line_ranges": [

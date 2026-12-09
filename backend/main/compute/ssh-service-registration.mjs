@@ -61,13 +61,9 @@ export function createSshServiceRegistration({catalog,profiles,legacyBinding=()=
  function recordFor(profile,workspace,persistLegacy){
   if(workspace){
    const key=scopedKey(profile,workspace),raw=catalog.get(KIND,key);
-   if(raw)return {key,raw};
+   return raw ? {key,raw} : {};
   }
   const key=profile.id,raw=catalog.get(KIND,key)??legacyRegistration(profile,false);
-  if(workspace&&raw){
-   const namespace=workspace.serviceNamespace??profile.id;
-   if(!equal(raw.hostIdentity,workspace.hostIdentity)||!raw.root?.endsWith('/.local/state/gpu-sampling-studio/ssh-services/'+namespace))return {};
-  }
   if(raw&&persistLegacy&&!catalog.get(KIND,key))return {key,raw:legacyRegistration(profile,true)};
   return {key,raw};
  }
@@ -91,8 +87,7 @@ export function createSshServiceRegistration({catalog,profiles,legacyBinding=()=
   profileValid(profile);const current=profiles.read({id:profile.id,version:profile.version});if(signature(current)!==signature(profile))fail('ssh_service_registration_changed');
   const observed=checkedHealth(health);if(!['ready','warning'].includes(tools?.status)||!Number.isSafeInteger(tools.count)||tools.count<0||tools.status==='ready'&&tools.count<1)fail('ssh_service_registration_invalid');
   const target=workspace?.root+'/.aimatterlab/job-service',physical=observed.root===target;
-  if(workspace&&(!equal(observed.hostIdentity,workspace.hostIdentity)||!physical&&
-      !observed.root.endsWith('/.local/state/gpu-sampling-studio/ssh-services/'+(workspace.serviceNamespace??profile.id))))fail('ssh_service_registration_identity_changed');
+  if(workspace&&(!equal(observed.hostIdentity,workspace.hostIdentity)||!physical))fail('ssh_service_registration_identity_changed');
   const key=physical?scopedKey(profile,workspace):profile.id;
   let revision=1,previous;const old=catalog.get(KIND,key);if(old){try{previous=stored(old);revision=previous.revision+1;}catch{revision=1;}}
   const sameIdentity=previous?.profileId===profile.id&&previous.configurationSignature===signature(profile)&&['root','runtime','runtimeId','port'].every(key=>previous[key]===observed[key])&&['hostname','uid','machineId'].every(key=>previous.hostIdentity[key]===observed.hostIdentity[key]);

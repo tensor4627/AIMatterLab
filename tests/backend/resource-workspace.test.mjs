@@ -473,7 +473,7 @@ for(const changed of ['account','root','profile version'])test(`an unconfirmed w
  assert.equal(f.workspace.read({profileId:ref.profileId,profileVersion:ref.profileVersion}).status,'unconfigured');
 });
 
-test('allocation starts only on execution and keeps first path and local date after a root change or lost response',async()=>{
+test('allocation uses the newly confirmed workspace after a root change and lost response',async()=>{
  const f=fixture(), initial=await f.workspace.preview(ref);
  await f.workspace.confirm({...ref,confirmationId:initial.confirmationId});
  assert.deepEqual(await f.workspace.forSession({}),{status:'unassigned'});
@@ -483,7 +483,7 @@ test('allocation starts only on execution and keeps first path and local date af
  const newRoot=await f.workspace.preview({...ref,directory:'/other/workspace'});
  await f.workspace.confirm({...ref,confirmationId:newRoot.confirmationId});
  const receipt=await f.workspace.forExecution({task:scope,requestId:'first'});
- assert.equal(receipt.path,initial.root+'/workfile/2026-11-20/task-1');
+ assert.equal(receipt.path,newRoot.root+'/workfile/2026-11-21/task-1');
  assert.equal((await f.workspace.forSession({})).status,'verified');
  f.offline();
  assert.equal((await f.workspace.forSession({})).status,'last_confirmed');

@@ -361,8 +361,8 @@ test('bundled skill CI rejects GPUMD NEB keys absent from the engine contract',a
   /studio-neb-workflow\/references\/neb\.json: parameter_groups\.neb differs from the gpumd\.neb engine contract/);
 });
 
-test('HotHam exposes its five native run drafts',()=>{
+test('HotHam exposes its three native run drafts',()=>{
  assert.equal(sources.find(source=>source.id==='hotham').integration_status,'native_adapter');
  const card=workflowCatalog.find(tool=>tool.id==='hamiltonian');
- assert.deepEqual(card.engines,['hotham.datasets','hotham.train','hotham.eval','hotham.export','hotham.diagonalize']);
+ assert.deepEqual(card.engines,['hotham.datasets','hotham.train','hotham.band']);
 });

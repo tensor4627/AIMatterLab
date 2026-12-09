@@ -8,10 +8,10 @@ from studio_worker.infrastructure.util import contained, digest, run_json
 ENGINES = ("gpumd.neb", "gpumd.md", "pydyn.md", "pygas.build", "bias.validate", "gpumd.sampling",
            "pydyn.sampling", "nep.train", "nep.eval", "nep.analyze", "hotpp.train", "hotpp.eval",
            "hotpp.export", "pygas.reweight", "pygas.opes-reweight", "trajectory.density",
-           "hotham.datasets", "hotham.train", "hotham.eval", "hotham.export", "hotham.diagonalize")
+           "hotham.datasets", "hotham.train", "hotham.band")
 # Installer-only fixed scripts are not scientific engine choices or defaults.
 SUPPORTED_ENGINES = ENGINES + ("installation.check",)
-HOTHAM_PREDICTION_MODES = {"hotham.train": (-1, 0), "hotham.eval": (1,), "hotham.export": (2,)}
+HOTHAM_PREDICTION_MODES = {"hotham.train": (-1, 0)}
 # Migration set: declaration-driven prepare is the default for routes whose production argv
 # is parity-checked against this adapter. A declaration may replace only argv construction;
 # the built-in adapter still validates inputs, parameters, walkers and numerical controls.
@@ -300,15 +300,8 @@ class Adapter:
             return [self.executable(environment, "nep")]
         if engine.startswith("hotham."):
             python = self.executable(environment, "python")
-            if engine == "hotham.datasets":
-                self.require(assets, ("generate_dataset.py",))
-                return [python, "generate_dataset.py"]
-            if engine == "hotham.diagonalize":
-                self.require(assets, ("diagonal.py",))
-                return [python, "diagonal.py", "-diag"]
-            self.require(assets, ("hotham-input.yaml",))
-            return [python, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=1",
-                    "-m", "hotham.entrypoints.main", "hotham-input.yaml"]
+            from studio_worker.tools.hotham import invocation
+            return invocation(engine, spec, environment, python)
         if engine == "hotpp.train":
             self.require(assets, ("input.yaml",))
             command = [self.executable(environment, "hotpp"), "train", "-i", "input.yaml", "-o", "model"]
@@ -403,8 +396,13 @@ class Adapter:
             validate_controls(spec.get("parameters", {}), self.engine)
         runtime = self.runtime_check(environment)
         p, directory = spec.get("parameters", {}), Path(directory)
-        if self.engine in HOTHAM_PREDICTION_MODES:
-            return {**self.hotham_mode_contract(environment, directory), "native_runtime": runtime}
+        if self.engine.startswith("hotham."):
+            if self.engine in HOTHAM_PREDICTION_MODES and "hotham-input.yaml" in spec["inputs"]:
+                return {**self.hotham_mode_contract(environment, directory), "native_runtime": runtime}
+            from studio_worker.tools.hotham import validate_invocation
+            validate_invocation(self.prepare(spec, environment))
+            return {"status":"passed", "scientific_status":"not_run", "native_runtime":runtime,
+                    "scope":"HotHam staged inputs, parameter contract and registered example"}
         self.input_contract(spec,directory)
         if self.engine == "installation.check":
             self.prepare(spec, environment)

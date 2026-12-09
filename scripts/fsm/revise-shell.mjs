@@ -320,7 +320,7 @@ export function reviseShell(graph) {
   const toolActions = '固定工具、打开关联任务或已接入的功能；有已接入引擎的工具可准备该引擎的高级草稿，不会提交作业。';
   Object.assign(toolDetails, {can: toolActions, src: toolPage('className="page tool-page"')});
   for (const variant of toolDetails.variants) variant.can = variant.id === 'app.tool.hamiltonian'
-    ? '打开 HotHam 的数据集生成、模型训练、独立评估、哈密顿量重构或能带与 DOS 草稿；打开本身不准备快照。' : toolActions;
+    ? '打开 HotHam 的数据集生成、模型训练或能带与 DOS 草稿。' : toolActions;
   const draftReady = '作业服务已连接、会话和页面仍匹配，且无选择操作在途。';
   const opensDraft = '仅打开已选引擎的高级草稿；会话项目及请求标识保持不变。';
   for (const edge of toolDetails.edges) for (const c of edge.cases) {
@@ -348,7 +348,7 @@ export function reviseShell(graph) {
     can: '打开已有记录，或选具体引擎准备训练、独立测试和适用的导出；准备草稿不提交作业。'});
   const draftModal = at('data-testid="tool-native-draft"'), draftJson = at('value={runJson}'), applyJson = at('function applyRunJson(');
   const draftConfirm = at('data-testid="confirm-native-draft"'), draftCurrent = at('function nativeDraftIsCurrent(');
-  revise(raw, {src:draftModal, see:'选定且锁定的引擎、名称、环境、GPU、时长及 JSON 输入。',
+  revise(raw, {src:draftModal, see:'选定且锁定的引擎、名称、环境、GPU、时长及 JSON 输入。HotHam 草稿另显示数据路径、主要参数、折叠的次要参数，以及选用检查点时的模型参数。',
     can:'编辑允许的字段；没有未应用的修改时可明确确认，生成仅供核对的输入快照与草稿。'});
   revise(raw, {src:draftJson, see:'JSON 有未应用的更改；不合法或改变原引擎、项目、请求标识时显示错误。',
     can:'修正或应用 JSON；不会因编辑或应用而发送准备请求。'}, rawDirty);

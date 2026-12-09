@@ -54,6 +54,7 @@ import {shortcutLabel,workspaceShortcut,workspaceShortcuts,type WorkspaceShortcu
 import Button from '../ui/Button';
 import Notice from '../ui/Notice';
 import Disclosure from '../ui/Disclosure';
+import HotHamDraftFields from '../features/workflows/HotHamDraftFields';
 import Field from '../ui/Field';
 import {EmptyState,LoadingState} from '../ui/States';
 
@@ -150,9 +151,7 @@ type NativeDraftSpec=StudioRequest<'conversation.run.prepare'>['spec'];
 type NativeDraftOwner={conversationId:string;threadId:string;taskId?:string|null;projectId?:string|null;epoch:number;sequence:number;section:string;engine:string;key:string};
 function toolDraftInputs(engine:string):Record<string,string>{
  switch(engine){
-  case 'hotham.datasets':return {'generate_dataset.py':''};
-  case 'hotham.diagonalize':return {'diagonal.py':''};
-  case 'hotham.train':case 'hotham.eval':case 'hotham.export':return {'hotham-input.yaml':''};
+  case 'hotham.datasets':case 'hotham.band':case 'hotham.train':return {};
   case 'gpumd.md':case 'gpumd.neb':case 'gpumd.sampling':return {'run.in':'','model.xyz':''};
   case 'pydyn.md':case 'pydyn.sampling':return {'run.py':''};
   case 'nep.eval':return {'nep.in':'','train.xyz':'','nep.txt':''};
@@ -2374,11 +2373,12 @@ export function App(){
      <label>{t('GPU 编号')}<input disabled={runDirty||nativeDraftSaving||nativeDraftStale} type="number" min={0} value={runDraft.gpu??''} onChange={e=>updateRunDraft({...runDraft,gpu:Number(e.target.value)})}/></label>
      <label>{tr('时长上限 · s')}<input disabled={runDirty||nativeDraftSaving||nativeDraftStale} type="number" min={1} value={runDraft.max_seconds??''} onChange={e=>updateRunDraft({...runDraft,max_seconds:Number(e.target.value)})}/></label>
     </div>
+    {runDraft.engine.startsWith('hotham.')&&<HotHamDraftFields draft={runDraft}
+     disabled={runDirty||nativeDraftSaving||nativeDraftStale} onChange={updateRunDraft}/>}
     <Field label={tr('完整任务描述 · inputs 是运行目录文件名 → 已授权源文件路径')} error={runJsonError&&t(runJsonError)}>
      {props=><textarea {...props} className="json-input" disabled={nativeDraftSaving} value={runJson} onChange={e=>{setRunJson(e.target.value);setRunJsonError('');}}/>}
     </Field>
     {runDirty&&<div className="button-row"><Button variant="primary" disabled={nativeDraftStale||nativeDraftSaving} onClick={applyRunJson}>{tr('应用 JSON')}</Button><span className="muted">{tr('存在未应用的 JSON 修改')}</span></div>}
-    {runDraft.engine.startsWith('hotham.')&&<p className="muted">{tr('在 inputs 中填写本次 HotHam 作业的已授权源文件路径，包括脚本或配置引用的数据文件。')}</p>}
     <p className="muted">{tr('仅创建输入快照与草稿，不会提交作业。')}{' '}{tr('检查结果单独记录，可在授权范围内提交。')}</p>
     <Button data-testid="confirm-native-draft" variant={runDirty?'secondary':'primary'} loading={nativeDraftSaving} disabled={nativeDraftStale||runDirty} disabledReason={runDirty?t('存在未应用的 JSON 修改'):undefined} onClick={()=>void prepareNativeDraft()}>{tr('创建输入快照与草稿')}</Button>
    </div>

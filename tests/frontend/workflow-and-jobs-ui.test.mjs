@@ -270,8 +270,7 @@ test('Hamiltonian task labels match each native draft engine',()=>{
  assert.equal(entry.status,'partial');
  assert.equal(entry.engines.length,entry.capabilities.length);
  assert.deepEqual(Object.fromEntries(entry.engines.map((engine,index)=>[engine,entry.capabilities[index]])),{
-  'hotham.datasets':'数据集生成','hotham.train':'模型训练','hotham.eval':'独立评估',
-  'hotham.export':'哈密顿量重构','hotham.diagonalize':'能带与 DOS',
+  'hotham.datasets':'数据集生成','hotham.train':'模型训练','hotham.band':'能带与 DOS',
  });
 });
 });

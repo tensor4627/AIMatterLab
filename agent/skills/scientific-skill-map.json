@@ -256,7 +256,7 @@
     {
       "id": "training.hotham",
       "title": "HotHam 哈密顿量计算",
-      "engines": ["hotham.datasets", "hotham.train", "hotham.eval", "hotham.export", "hotham.diagonalize"],
+      "engines": ["hotham.datasets", "hotham.train", "hotham.band"],
       "skills": ["studio-tool-discovery"],
       "tools": ["describe_engine"],
       "status": "implemented_adapter_with_bundled_guidance",

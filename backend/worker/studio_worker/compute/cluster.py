@@ -1133,6 +1133,11 @@ print('__STUDIO_JSON__'+json.dumps(out))
         roots = project["policy"]["input_roots"] + [str(self.service.root/"projects"/project["id"]/"inputs")]
         if bound:
             roots = [value['path'] for value in bound['inputs'].values()]
+        if spec["engine"] == "hotham.datasets" and not bound:
+            from studio_worker.tools.hotham import expand_dataset_inputs
+            if "source_data" in remote_inputs:
+                raise ValueError("Choose a dataset directory accessible to the job service")
+            local_inputs = expand_dataset_inputs(local_inputs, roots, TRANSFER_FILES - len(remote_inputs), TRANSFER_TOTAL)
         inherited = {}
         if parent is not None:
             require_run_revision(parent, expected_revision)

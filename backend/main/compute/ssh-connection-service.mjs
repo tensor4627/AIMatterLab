@@ -440,7 +440,7 @@ function createConnectionService({worker,connections,profiles,resource,source,tr
    if(!restoringUpdate){
     if(reconciling)registration.reconcileCurrent(profile,saved,attempt.health,tools);
     else if(healthMaintenance)registration.rememberVerifiedReuse(profile,saved,attempt.health,tools);
-    else registration?.remember(profile,attempt.health,tools);
+    else registration?.remember(profile,attempt.health,tools,workspace?.root ? {workspace} : undefined);
     await remember(identity,attempt.health);fresh();
    }
    attempt.status='connected';attempt.active=true;delete attempt.error;phase(attempt,'ready');return {...safe(),tools};

@@ -8,7 +8,8 @@ import {sameHostedTarget} from '../compute/managed-ssh-hosting.mjs';
 import {resourceFingerprint} from '../compute/managed-compute-aliases.mjs';
 
 const REGISTRATION = 'resource-workspace-registration';
-const DEFAULT = 'resource-workspace-default';
+// Keep the existing profile-keyed storage slot for installed workspaces.
+const CURRENT_WORKSPACE = 'resource-workspace-default';
 const SESSION = 'resource-workspace-session';
 const refFields = ['connectionId', 'profileId', 'profileVersion'];
 const confirmationUnknown = new Set(['ssh_workspace_unconfirmed', 'ssh_workspace_timeout', 'ssh_control_timeout', 'ssh_control_unavailable', 'ssh_channel_unavailable', 'terminal_unavailable']);
@@ -79,13 +80,13 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
         workspaceId !== hash(saved.resourceId, saved.root) || !equal(saved.directories, layout(saved.root))) fail('ssh_workspace_record_invalid');
     return saved;
   };
-  function defaultFor(profileId) {
-    const active = catalog.get(DEFAULT, profileId);
+  function currentFor(profileId) {
+    const active = catalog.get(CURRENT_WORKSPACE, profileId);
     return active && registrationOf(active.workspaceId, profileId);
   }
   function read(value) {
     exact(value, ['profileId', 'profileVersion']);
-    const profile = profileFor(value), saved = defaultFor(profile.id);
+    const profile = profileFor(value), saved = currentFor(profile.id);
     const common = {...value, resourceName: profile.name};
     return saved?.targetStamp === targetOf(profile)
       ? {...publicWorkspace(saved), ...common, status: 'confirmed', source: 'confirmed'}
@@ -215,7 +216,7 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
   async function preview(value) {
     exact(value, refFields, ['directory']);
     if (value.directory !== undefined && !workspaceCandidate(value.directory)) fail('ssh_workspace_invalid');
-    const profile = profileFor(value), guard = ownerGuard(value, profile), saved = defaultFor(profile.id);
+    const profile = profileFor(value), guard = ownerGuard(value, profile), saved = currentFor(profile.id);
     const previousReview = migrationApprovals.get(value.connectionId);
     if (previousReview && (!previousReview.operation || previousReview.complete)) migrationApprovals.delete(value.connectionId);
     const intent = {id: uuid(), guard, ref: value, expiresAt: now() + 10 * 60 * 1000};
@@ -274,11 +275,11 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
     const previous = migrationApprovals.get(key);
     if (previous?.operation && !previous.complete) fail('workspace_migration_unavailable');
     const entry = {id:uuid(), ref:Object.fromEntries(refFields.map(field=>[field,value[field]])),
-      previous:defaultFor(profile.id)?.workspaceId, guard, expiresAt:now()+600000};
+      previous:currentFor(profile.id)?.workspaceId, guard, expiresAt:now()+600000};
     migrationApprovals.set(key,entry);
     const fresh = () => {
       guard();
-      if (migrationApprovals.get(key)!==entry || defaultFor(profile.id)?.workspaceId!==entry.previous ||
+      if (migrationApprovals.get(key)!==entry || currentFor(profile.id)?.workspaceId!==entry.previous ||
           now()>entry.expiresAt) fail('workspace_migration_review_changed');
     };
     const found = separateDirectories(value,await probe(entry.ref,fresh,{mode:'migration-review',directory:value.directory}));
@@ -305,7 +306,7 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
     const entry=migrationApprovals.get(value.connectionId);
     if (!entry?.review || entry.id!==value.approvalId || !sameTarget(value,entry.ref)) fail('workspace_migration_review_changed');
     entry.guard();
-    if(entry.complete && defaultFor(entry.profile.id)?.workspaceId!==entry.completedWorkspaceId)fail('workspace_migration_review_changed');
+    if(entry.complete && currentFor(entry.profile.id)?.workspaceId!==entry.completedWorkspaceId)fail('workspace_migration_review_changed');
     if (entry.operation) return entry.operation;
     entry.fresh();
     if(worker.bundledRuntimeId!==entry.targetRuntimeId)fail('workspace_migration_review_changed');
@@ -327,7 +328,7 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
         registration?.archiveRetiredSource?.(profile,saved.hostIdentity,sources.map(row=>row.root),review.targetRoot);
         const key=review.targetNamespace===profile.id?workspaceId:registrationKey(profile.id,workspaceId);
         catalog.put(REGISTRATION,key,saved);
-        catalog.put(DEFAULT,profile.id,{workspaceId});
+        catalog.put(CURRENT_WORKSPACE,profile.id,{workspaceId});
       };
       if (catalog.transaction) catalog.transaction(persist); else persist();
       challenges.delete(ref.connectionId);
@@ -335,11 +336,11 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
       if(activateMigration){
         const guard=()=>{
           entry.guard();
-          if(defaultFor(profile.id)?.workspaceId!==workspaceId||worker.bundledRuntimeId!==entry.targetRuntimeId)
+          if(currentFor(profile.id)?.workspaceId!==workspaceId||worker.bundledRuntimeId!==entry.targetRuntimeId)
             fail('workspace_migration_review_changed');
         };
         try{
-          const workspace={...defaultFor(profile.id),serviceObservation:result.service};
+          const workspace={...currentFor(profile.id),serviceObservation:result.service};
           const client=await activateMigration({ref,profile,workspace,targetRoot:review.targetRoot,
             targetRuntimeId:entry.targetRuntimeId,retiredRoots:sources.map(row=>row.root),guard});
           await registerWithWorker(workspace,async(method,path,data)=>{
@@ -384,16 +385,16 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
     };
     assertProfileCurrent();
     if (intent.operation) return intent.operation;
-    if (!intent.found || intent.found.conflict || (defaultFor(profile.id)?.workspaceId ?? null) !== intent.previous) fail('ssh_workspace_changed');
+    if (!intent.found || intent.found.conflict || (currentFor(profile.id)?.workspaceId ?? null) !== intent.previous) fail('ssh_workspace_changed');
     const fresh = () => {
       intent.guard();
       assertProfileCurrent();
-      if (challenges.get(value.connectionId) !== intent || (defaultFor(profile.id)?.workspaceId ?? null) !== intent.previous) fail('ssh_workspace_changed');
+      if (challenges.get(value.connectionId) !== intent || (currentFor(profile.id)?.workspaceId ?? null) !== intent.previous) fail('ssh_workspace_changed');
     };
     const {root: directory, identity: expected} = intent.found;
     const claimable = ['existing','offline','new'].includes(intent.found.service?.status);
     const checked = async (mode) => {
-      const saved = defaultFor(profile.id);
+      const saved = currentFor(profile.id);
       if (intent.found.originalService && !equal(recordedTarget(value,saved),intent.found.originalService)) fail('ssh_workspace_changed');
       const found = await probeWorkspace(value, fresh, {mode, directory, ...mode === 'confirm' ? {expected,
         ...claimable?{claimNamespace:namespace(profile,intent.found,saved)}:{}} : {}},
@@ -416,7 +417,7 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
       if (!found.ready) fail('ssh_workspace_unconfirmed');
       if (['existing','offline','new'].includes(intent.found.service?.status) && ['unknown','ambiguous'].includes(found.service?.status))
         return view(value, profile, found, intent.source, {status:'confirmation_required'});
-      const selectedNamespace = namespace(profile, intent.found, defaultFor(profile.id));
+      const selectedNamespace = namespace(profile, intent.found, currentFor(profile.id));
       if (found.service?.namespace && selectedNamespace !== found.service.namespace ||
           intent.found.service?.status !== 'existing' && found.service?.association === 'review') fail('ssh_workspace_changed');
       const resourceId = resourceOf(selectedNamespace, found.identity), workspaceId = hash(resourceId, found.root);
@@ -429,9 +430,9 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
         if (found.retiredSource) registration.archiveRetiredSource(profile,saved.hostIdentity,[found.retiredSource.root],found.retiredSource.targetRoot);
         if (found.originalService) {
           // The historical registration is already present. Only restore its default selection.
-          if (!equal(recordedTarget(value,defaultFor(profile.id)),found.originalService)) fail('ssh_workspace_changed');
+          if (!equal(recordedTarget(value,currentFor(profile.id)),found.originalService)) fail('ssh_workspace_changed');
         } else catalog.put(REGISTRATION, key, saved);
-        catalog.put(DEFAULT, profile.id, {workspaceId});
+        catalog.put(CURRENT_WORKSPACE, profile.id, {workspaceId});
       };
       if (catalog.transaction) catalog.transaction(save); else save();
       emit();
@@ -448,11 +449,11 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
     }
   }
   async function assertHandoff(ref, assertCurrent = () => {}) {
-    const profile = profileFor(ref), saved = defaultFor(profile.id);
+    const profile = profileFor(ref), saved = currentFor(profile.id);
     if (!saved || saved.targetStamp !== targetOf(profile)) fail('ssh_workspace_confirmation_required');
     const guard = () => {
       assertCurrent();
-      if (!equal(profile, profileFor(ref)) || defaultFor(profile.id)?.workspaceId !== saved.workspaceId) fail('ssh_workspace_changed');
+      if (!equal(profile, profileFor(ref)) || currentFor(profile.id)?.workspaceId !== saved.workspaceId) fail('ssh_workspace_changed');
     };
     const found = await probeWorkspace(ref, guard, {mode: 'preview', directory: saved.root}, saved);
     if (blockedDiscovery(found.service)) fail('ssh_service_discovery_unconfirmed');
@@ -466,8 +467,8 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
   }
   function resolveHostedResourceWorkspace(resourceId, {profileId, hostIdentity} = {}) {
     if (!resourceId && !profileId) return null;
-    const active = profileId ? defaultFor(profileId) :
-      catalog.list(DEFAULT).map(({workspaceId,id}) => registrationOf(workspaceId,id)).find(row => row?.resourceId === resourceId);
+    const active = profileId ? currentFor(profileId) :
+      catalog.list(CURRENT_WORKSPACE).map(({workspaceId,id}) => registrationOf(workspaceId,id)).find(row => row?.resourceId === resourceId);
     if (!active || resourceId && active.resourceId !== resourceId || hostIdentity && !equal(active.hostIdentity, hostOf(hostIdentity))) return null;
     return structuredClone(active);
   }
@@ -505,13 +506,12 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
     return response;
   }
   function forTerminal(ref, scope) {
-    const profile = profileFor(ref), active = defaultFor(profile.id);
+    const profile = profileFor(ref), active = currentFor(profile.id);
     if (!active || active.targetStamp !== targetOf(profile) || scope.checkCurrent?.() !== true) fail('ssh_workspace_confirmation_required');
     const row = catalog.get(SESSION, hash(active.resourceId, scope.provider, scope.threadId));
-    const saved = row ? registrationOf(row.workspaceId, profile.id) : active;
-    if (!saved || saved.resourceId !== active.resourceId) fail('ssh_workspace_changed');
+    const saved = active;
     return {workspaceId:saved.workspaceId, root:saved.root,
-      path:row?.receipt ? verifiedReceipt(row.receipt, saved, scope).path : saved.root,
+      path:row?.workspaceId === active.workspaceId && row.receipt ? verifiedReceipt(row.receipt, saved, scope).path : saved.root,
       identity:{...saved.hostIdentity, account:saved.account}};
   }
   function connectionContext(owner, assertCurrent) {
@@ -533,10 +533,9 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
     if (!active) fail('ssh_workspace_confirmation_required');
     if (identity.root?.endsWith('/.aimatterlab/job-service') && identity.root!==serviceAt(active.root)) fail('ssh_workspace_changed');
     const key = hash(active.resourceId, task.provider, task.threadId);
-    const prior = catalog.get(SESSION, key);
-    const saved = prior ? registrationOf(prior.workspaceId, identity.profileId) : active;
-    if (!saved || active.resourceId !== saved.resourceId) fail('ssh_workspace_changed');
-    return {key, saved, prior};
+    const previous = catalog.get(SESSION, key);
+    const prior = previous?.workspaceId === active.workspaceId ? previous : null;
+    return {key, saved:active, prior};
   }
   function toolExecutionTarget(task) {
     if(worker.identity?.kind!=='ssh')return null;
@@ -559,10 +558,8 @@ export function createResourceWorkspace({catalog, profiles, connections, resourc
     await registerWithWorker(saved, request);
     const receipt = await request('POST', '/api/resource-workspace/allocate', {resource_id: saved.resourceId, workspace_id: saved.workspaceId,
       provider: task.provider, thread_id: task.threadId, date});
-    // A previous desktop may have claimed the original workspace. The running
-    // worker's recorded path is authoritative, using a known old registration.
-    const bound = receipt?.workspace_id === saved.workspaceId ? saved : registrationOf(receipt?.workspace_id, saved.profileId);
-    if (!bound || bound.resourceId !== saved.resourceId) fail('ssh_workspace_unconfirmed');
+    const bound = saved;
+    if (currentFor(saved.profileId)?.workspaceId !== saved.workspaceId) fail('ssh_workspace_changed');
     verifiedReceipt(receipt, bound, task);
     catalog.put(SESSION, key, {provider: task.provider, threadId: task.threadId, profileId: bound.profileId,
       resourceId: bound.resourceId, workspaceId: bound.workspaceId, date: receipt.date, requestId: prior?.requestId ?? requestId, receipt});

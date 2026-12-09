@@ -317,13 +317,13 @@ export async function frontendWorkflowExperienceCases({check,out}){
   const detail=page.locator('.tool-page');await detail.getByRole('heading',{name:'机器学习哈密顿量',exact:true}).waitFor();
   const drafts=()=>page.evaluate(()=>window.__test.calls.filter(c=>c.method==='conversation.run.prepare'));
   const draft=page.getByTestId('tool-native-draft'),json=draft.locator('textarea');
-  for(const [label,id,input] of [['数据集生成','hotham.datasets','generate_dataset.py'],['模型训练','hotham.train','hotham-input.yaml'],['独立评估','hotham.eval','hotham-input.yaml'],['哈密顿量重构','hotham.export','hotham-input.yaml'],['能带与 DOS','hotham.diagonalize','diagonal.py']]){
+  for(const [label,id,input] of [['数据集生成','hotham.datasets','DFT 数据目录'],['模型训练','hotham.train','trainset.pth'],['能带与 DOS','hotham.band','模型检查点（可选）']]){
    const action=detail.getByTestId('prepare-engine-'+id);
    assert.equal(await action.innerText(),label);await action.click();
    const spec=JSON.parse(await json.inputValue());
-   assert.equal(spec.engine,id);assert.equal(spec.project_id,'project');assert.deepEqual(spec.inputs,{[input]:''});
+   assert.equal(spec.engine,id);assert.equal(spec.project_id,'project');assert.deepEqual(spec.inputs,{});
    assert.equal(await draft.getByRole('textbox',{name:'引擎',exact:true}).getAttribute('readonly'),'');
-   assert.match(await draft.innerText(),/HotHam 作业的已授权源文件路径/);
+   assert.equal(await draft.getByRole('textbox',{name:input,exact:true}).count(),1);
    assert.deepEqual(await drafts(),[]);
    if(id==='hotham.train'){
     await json.fill(JSON.stringify({...spec,engine:'gpumd.md'}));await draft.getByRole('button',{name:'应用 JSON'}).click();
@@ -334,7 +334,7 @@ export async function frontendWorkflowExperienceCases({check,out}){
   await snapshot(page,'hamiltonian-tool');
   await detail.getByTestId('prepare-engine-hotham.datasets').click();
   const confirmation=draft.getByTestId('confirm-native-draft');
-  const editable={...JSON.parse(await json.inputValue()),inputs:{'generate_dataset.py':'/fixture/authorized/generate_dataset.py'}};
+  const editable={...JSON.parse(await json.inputValue()),inputs:{source_data:'/fixture/authorized/dft'},parameters:{dft:'abacus',hamiltonian_type:'lcao',orbit:{C:['2s','2p']},L_max:2}};
   await json.fill(JSON.stringify(editable));await draft.getByRole('button',{name:'应用 JSON'}).click();
   assert.deepEqual(await drafts(),[]);
   await confirmation.evaluate(button=>{button.click();button.click();});

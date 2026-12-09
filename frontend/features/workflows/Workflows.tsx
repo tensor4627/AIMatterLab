@@ -25,7 +25,7 @@ export function ToolPage({id,onTask,onNavigate,onPrepare,prepareUnavailable,pinn
   {onTogglePin&&<Button type="button"  data-control="choice" data-testid="pin-tool" aria-pressed={pinned} onClick={()=>onTogglePin(id)}>
    <Pin size={15} aria-hidden="true"/>{t('固定到常用工具')}
   </Button>}</div>
-  <Notice compact announce={false}>{t(id==='hamiltonian'?'在任务草稿中选择输入文件。训练、评估、重构的 prediction 分别为 0、1、2。':tool.status==='planned'?'尚待接入：可编排计划，当前无法执行此工具。':'部分能力已接入；每次计算仍需在注册环境中验证。')}</Notice>
+  <Notice compact announce={false}>{t(id==='hamiltonian'?'在任务草稿中填写数据路径和参数。':tool.status==='planned'?'尚待接入：可编排计划，当前无法执行此工具。':'部分能力已接入；每次计算仍需在注册环境中验证。')}</Notice>
   {id!=='hamiltonian'&&<div className="tool-capabilities">{tool.capabilities.map(value=><span className="tag" key={value}>{t(value)}</span>)}</div>}
   {(tool.page!==id||['training','assets'].includes(id))&&<div className="button-row"><Button onClick={()=>onNavigate(tool.page)}>{t('打开已接入功能')}</Button></div>}
   {id==='hamiltonian'?<div className="button-row">{tool.engines.map((engine,index)=><Button key={engine} data-testid={'prepare-engine-'+engine} disabled={!!prepareUnavailable} disabledReason={prepareUnavailable} onClick={()=>onPrepare(engine)}>{t(tool.capabilities[index])}</Button>)}</div>:

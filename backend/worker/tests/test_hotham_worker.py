@@ -42,9 +42,7 @@ class HotHamExecutionMode(unittest.TestCase):
         cases = [
             ("hotham.datasets", "generate_dataset.py", [sys.executable, "generate_dataset.py"]),
             ("hotham.train", "hotham-input.yaml", launcher),
-            ("hotham.eval", "hotham-input.yaml", launcher),
-            ("hotham.export", "hotham-input.yaml", launcher),
-            ("hotham.diagonalize", "diagonal.py", [sys.executable, "diagonal.py", "-diag"]),
+            ("hotham.band", "diagonal.py", [sys.executable, "diagonal.py", "-diag"]),
         ]
         for engine, name, expected in cases:
             with self.subTest(engine=engine):
@@ -59,10 +57,7 @@ class HotHamExecutionMode(unittest.TestCase):
 
     def test_local_submit_validates_the_selected_operation_without_optional_validation(self):
         for i, (engine, mode, valid) in enumerate([
-            ("hotham.train", "0", True), ("hotham.train", "-1", True),
-            ("hotham.eval", "1", True), ("hotham.export", "2", True),
-            ("hotham.eval", "0", False), ("hotham.train", "2", False),
-            ("hotham.export", '"2"', False), ("hotham.eval", "true", False),
+            ("hotham.train", "0", True), ("hotham.train", "2", False), ("hotham.train", "-1", True),
         ]):
             with self.subTest(engine=engine, mode=mode):
                 self.input_file.write_text(f"prediction: {mode}\n", encoding="utf-8")
@@ -78,10 +73,10 @@ class HotHamExecutionMode(unittest.TestCase):
                     self.assertEqual(run["status"], "draft")
                     self.assertEqual(run["execution_check"]["status"], "failed")
 
-    def test_cluster_allocation_rejects_train_yaml_for_an_evaluation(self):
+    def test_cluster_allocation_rejects_export_yaml_for_training(self):
         clusters = self.service.clusters
-        self.input_file.write_text("prediction: 0\n", encoding="utf-8")
-        run = clusters.prepare({**self.spec, "engine": "hotham.eval", "idempotency_key": "allocation"})
+        self.input_file.write_text("prediction: 2\n", encoding="utf-8")
+        run = clusters.prepare({**self.spec, "engine": "hotham.train", "idempotency_key": "allocation"})
         sandbox = self.root / "allocation"
         with tarfile.open(fileobj=io.BytesIO(clusters.archive(clusters.raw(run["id"]))), mode="r:gz") as archive:
             for member in archive:
@@ -92,4 +87,4 @@ class HotHamExecutionMode(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         check = json.loads((sandbox / "execution-check.json").read_text())
         self.assertEqual(check["status"], "failed")
-        self.assertIn("prediction: 1", check["message"])
+        self.assertIn("prediction: -1 or 0", check["message"])
