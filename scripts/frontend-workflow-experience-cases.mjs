@@ -166,7 +166,7 @@ export async function frontendWorkflowExperienceCases({check,out}){
   await captureTransition(page,{from:'work.task_inputs_needed',to:'work.task_inputs_needed',button:'只看缺项 / 搜索流程参数',action:async()=>{
     await page.getByLabel('只看缺项').check();await page.getByLabel('搜索流程参数').fill('hidden by query');assert.equal(await page.locator('.visual-flow-step').count(),0);
   }});
-  const blocker=modules.getByRole('button',{name:/^定位缺项/});await captureTransition(page,{from:'work.task_inputs_needed',to:'work.task_inputs_needed',button:'定位缺项 / 点推荐参数',action:async()=>{
+  const blocker=modules.getByRole('button',{name:/^定位缺项/});await captureTransition(page,{from:'work.task_inputs_needed',to:'work.task_secondary',button:'定位缺项',action:async()=>{
     await blocker.focus();await page.keyboard.press('Enter');
     await page.waitForFunction(()=>document.activeElement?.closest('[data-field]')?.getAttribute('data-field')==='native.options');
   }});

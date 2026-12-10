@@ -42,12 +42,12 @@ export function reviseResources(graph) {
   Object.assign(openNode,{when:'点击现有节点标题打开详情。',gain:'展开该节点的参数与连接，不自动定位缺项。',src:nodeTitle});
   add('work.pygas','work.pygas_node','点击节点 / 定位缺项','nav',
     '激活节点的「定位缺项」按钮，原节点和缺项字段仍可定位。',
-    '展开节点及首个缺项所在分区，只滚动工作区内容，聚焦可用缺项控件（如 input / select），否则聚焦字段。不改图、不保存或执行。',
+    '展开节点及首个缺项所在分区，仅在工作区内滚动；有可操作控件时聚焦该控件，否则定位字段（不保证焦点转移）。不改图、不保存、不执行。',
     pygasComposer('onClick={()=>focusMissing(node)}'),[pygasComposer('function focusMissing(')]);
   add('work.pygas','work.pygas_node','点击节点 / 定位缺项','nav',
     '激活节点的「定位缺项」按钮，原节点仍可定位，但首个缺项没有对应字段（如 GroupVector 不支持组合图的提示）。',
     '选中并展开节点以查看提示，不触发缺项定位滚动，也不另行转移焦点。不改图、不保存或执行。',
-    pygasComposer('onClick={()=>focusMissing(node)}'),[pygasComposer('if(!target)return;'),source('features/pygas/pygas-composer-state.ts',"missing.push('graph_support')")]);
+    pygasComposer('onClick={()=>focusMissing(node)}'),[pygasComposer('if(!target'),source('features/pygas/pygas-composer-state.ts',"missing.push('graph_support')")]);
   add('work.pygas','work.pygas_node','点击节点 / 定位缺项','nav',
     '已核对的 pyGAS 目录声明 EnvSim 的 atoms_path 由图提供，用户打开该节点。',
     '节点只读显示结构来自工作流设置。已有的参数覆盖会显示原值，没有覆盖时隐藏清除按钮。',graphSupplied,[nodeTitle]);
