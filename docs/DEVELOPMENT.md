@@ -47,9 +47,9 @@
   - **本机 / 普通 SSH**：使用脱离进程（`detached: true` / `nohup ... &`）执行。
 - **退出自证与产物交接**：每个包装脚本内置 5 行 `trap` 尾钩，退出时向作业目录写入 `.aimlab-exit.json`；若节点声明偏置校验或显式 AOTI，则在主命令前注入目标环境验证步骤并在不兼容时以非零退出码直接失败。DAG 边声明了 `artifactName` 时，同资源下游节点自动在运行前软链上游产物，跨资源由本地宿主自动复制或流式传输接力。
 - **防重提、离线恢复与断线补齐**（[src/jobs/service.ts](../src/jobs/service.ts)）：
-  - 提交前先持久化唯一 `attemptId` 与 `submitting` 状态；回执丢失记为 `unknown`，通过 `parseReconcileOutput` 按 `aimlab:<attemptId>` / `.aimlab-exit.json` 核对，严禁自动重提。
+  - 提交前先持久化唯一 `attemptId` 与 `submitting` 状态；回执丢失记为 `unknown`，通过 `parseReconcileOutput` 查询调度器中的 `aimlab:<attemptId>` 记录与 `.aimlab-exit.json` 退出文件以查明真实状态，严禁自动重提。
   - 插件宿主启动时若本地数据库存在，非阻塞启动恢复巡检（`pollOnce` + `startMonitor`），自动接续客户端关闭期间仍在运行的本地或远程作业。
-  - 交互式 2FA SSH 断开时静默暂停该资源轮询并保留 `lastObservedAt`；当用户在终端完成重新认证并触发 `ssh.status = connected` 时，`onResourceReconnected` 自动核对 `unknown` 任务并立即执行全量状态同步。
+  - 交互式 2FA SSH 断开时静默暂停该资源轮询并保留 `lastObservedAt`；当用户在终端完成重新认证并触发 `ssh.status = connected` 时，`onResourceReconnected` 自动查询并恢复 `unknown` 任务的真实状态，并立即执行全量状态同步。
 - **单连接合并轮询与远端抽样**：同一集群多个活跃作业合并为一条 `squeue` + `sacct` + `.aimlab-exit.json`（或 `bjobs`）查询；大日志只读 `tail -n`，数值曲线在远端通过 `awk` 均匀抽样至最多 500 点再回传渲染 SVG。
 
 ## 5. 跨平台 SSH 复用与内置终端

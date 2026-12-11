@@ -15,7 +15,7 @@ description: pyGAS 集体变量 (CV)、偏置势 (Bias) 构建与验证、WTMeta
 2. **CoordNum 切片规则**：`CoordNum(n_atoms, switch)` 输出长度为 `n_atoms` 的向量；过滤中心后 `mean` 仍除以 `n_atoms`，取单中心时按对应索引切片。
 3. **周期性**：`pdl` 与 `cv_wrap` 按真实定义域设置；配位数通常无周期域。
 4. **WTMetaD / OPES 区分**：
-   - `WTMetaDGaussianBias` 需显式核对 `sigma`、`weight`、`scale`、`temp`、`bias_factor`（按完整 CV 顺序对齐）。
+   - `WTMetaDGaussianBias` 需显式确认 `sigma`、`weight`、`scale`、`temp`、`bias_factor` 与完整 CV 顺序逐一对齐。
    - `FlexibleWallBias` 用于固定谐波伞窗时上下限设同中心、两侧刚度一致、步进与增长置零。
    - OPES 使用独立过程、核状态文件、续跑与重加权接口。
 5. **一级参数建议**：CV 定义/索引、`sigma`、`bias_factor` / `barrier`、`temp`、`pace`、AOTI 开关。

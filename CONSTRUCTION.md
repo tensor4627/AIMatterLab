@@ -25,7 +25,7 @@
 
 - [x] **M3: 作业提交、调度器依赖接续与本地批量 `JobMonitor`**
   - [x] `src/jobs/scripts.ts`：本地/SSH 直跑、Slurm (`--dependency=afterok`)、LSF (`-w "done(...)"`) 批提交脚本、5 行 `.aimlab-exit.json` 自证尾钩、偏置与显式 AOTI 门禁
-  - [x] `src/jobs/service.ts`：防重提 `attemptId` / `unknown` 核对、跨资源接续推进、单连接合并轮询、2FA 断线静默暂停与重连恢复、日志尾部分页与远端 `awk` 抽样曲线
+  - [x] `src/jobs/service.ts`：防重提 `attemptId` / `unknown` 真实状态查明、跨资源接续推进、单连接合并轮询、2FA 断线静默暂停与重连恢复、日志尾部分页与远端 `awk` 抽样曲线
 
 - [x] **M4: DSH Host 入口、3 个高内聚 Agent 工具、HTTP+SSE 接口与 `/aimlab` 命令**
   - [x] `src/host/dsh-types.ts`：DSH Cordis 结构化契约
@@ -52,7 +52,7 @@
 ## 实测验证回执 (M6 & 边界加固 & 运行时 AGENTS.md)
 - 规范与开发文档分离：`SPEC.md` 已剥离全部实现细节，技术设计迁至 `docs/DEVELOPMENT.md`。
 - 四处边界实现加固与 5 项缺漏补齐：
-  1. 重启自动恢复监控 + 断线 2FA 重连自动核对 `unknown` 与补齐状态。
+  1. 重启自动恢复监控 + 断线 2FA 重连自动查明 `unknown` 真实状态并补齐状态。
   2. 确定形式双向同步跳过注释行 + `FileConflictError` (`409 FILE_CONFLICT`) + 前端「重新加载磁盘最新内容」入口。
   3. 作业面板三级排序精确生命周期：已完成点击即沉底，异常须 `ack_error` 处理后沉底；前端补齐 `job.alert` 悬浮 Toast 通知与 `notifyOnJobDone` 开关。
   4. 新增 `AGENTS.md`（零旧版引用，严格锚定 `SPEC.md`、`docs/DEVELOPMENT.md` 与工具手册，严禁生造词汇）并随包注入 `systemPrompt`。

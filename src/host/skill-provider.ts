@@ -41,7 +41,7 @@ const SKILL_SPECS: readonly SkillSpec[] = [
   },
   {
     name: 'hpc-schedulers',
-    description: 'Slurm / LSF 集群提交、原生 DAG 依赖接续、状态同步与 unknown 核对规范。',
+    description: 'Slurm / LSF 集群提交、原生 DAG 依赖接续、状态同步与未知作业排查规范。',
     fileUrl: new URL('../../skills/hpc-schedulers/SKILL.md', import.meta.url),
   },
 ]

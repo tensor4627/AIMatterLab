@@ -79,7 +79,7 @@ function statusLabel(job: JobRecord): string {
   }
   if (job.status === 'unknown') {
     if (job.errorHandled) return '状态未知 · 已处理'
-    return job.lastViewedAt ? '状态未知 · 待核对' : '状态未知 · 未查看'
+    return job.lastViewedAt ? '状态未知 · 待查明' : '状态未知 · 未查看'
   }
   if (job.status === 'running') return '运行中'
   if (job.status === 'queued') return '排队中'
@@ -262,7 +262,7 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
                 ? h('button', { type: 'button', className: 'aml-btn aml-btn-danger', onClick: () => void clientApi.controlJob(selectedJob.id, 'cancel') }, '取消作业')
                 : null,
               selectedJob.status === 'unknown'
-                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'reconcile') }, '核对状态 (不重提)')
+                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'reconcile') }, '查询队列与退出记录 (不重提)')
                 : null,
               (selectedJob.status === 'failed' || selectedJob.status === 'unknown')
                 ? h(

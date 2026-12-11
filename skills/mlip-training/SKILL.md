@@ -9,7 +9,7 @@ description: HotPP、HotHam 与 TorchNEP 机器学习势/电子哈密顿量的�
 - **安装名区分**：Python 包名为 `miaonet`，CLI/导入名为 `hotpp`。
 - **关键配置层级**：保留 `Data`、`Model`、`Train`、`cutoff` 原字段名：
   - `Data.trainSet` / `Data.testSet`（注意：`testSet` 用于训练期验证与选点，不能替代独立封存测试集）。
-  - `Train.targetProp`（如 `["energy", "forces"]`，含 virial 时核对符号转换 `virial = -volume * stress`）与 `Train.weight`。
+  - `Train.targetProp`（如 `["energy", "forces"]`，含 virial 时确认符号转换 `virial = -volume * stress`）与 `Train.weight`。
   - `cutoff`（Å）为顶层必填字段；`Train.maxEpoch` / `Train.maxStep` 须按预算设定（试算用小步数）。
 - **导出消费端区分**：`hotpp freeze` 面向 ASE/PyDyn（原子序数语义）与 LAMMPS（类型索引语义）产物**不可互换**；导出与目标环境重载须分开验证。
 

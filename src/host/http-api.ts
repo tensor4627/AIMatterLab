@@ -58,7 +58,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
     if (!webServer) return () => {}
 
     const rejectIfUnauthorized = (req: DshHttpIncomingRequest, res: DshHttpServerResponse): boolean => {
-      const code = connection?.requestRejection({ headers: req.headers })
+      const code = connection?.requestRejection(req)
       if (code === 401 || code === 403) {
         sendJson(res, code, { error: 'Unauthorized' })
         return true

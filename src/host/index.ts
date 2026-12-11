@@ -86,7 +86,7 @@ export function apply(ctx: DshPluginContext): void {
               '/aimlab status — 查看当前计算资源、未读/运行中作业汇总',
               '/aimlab resources — 列出已配置的本地与 SSH 计算资源',
               '/aimlab jobs — 列出全局作业状态（未读置顶）',
-              '/aimlab recover — 立即同步一次活跃作业状态并核对 unknown 任务',
+              '/aimlab recover — 立即同步活跃作业状态，并向队列与退出记录查询 unknown 任务的真实状态',
             ].join('\n'),
           }
         }
