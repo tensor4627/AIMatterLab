@@ -26,7 +26,7 @@ def serve(nonce):
     nonlocal seq;seq+=1
     sys.stdout.buffer.write(pfx+json.dumps((seq,*m),separators=(',',':')).encode()+b':__AML_E__\\r\\n');sys.stdout.buffer.flush()
   def send_out(ch,d):
-    for i in range(0,len(d),256): send('data',ch,base64.b64encode(d[i:i+256]).decode())
+    for i in range(0,len(d),2048): send('data',ch,base64.b64encode(d[i:i+2048]).decode())
   def rsz(fd,c,r): fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',max(2,min(300,r)),max(10,min(500,c)),0,0))
   def reap():
     for pid,ch in list(kids.items()):
@@ -207,7 +207,10 @@ export function openWinRelay(
   let handoffResolve: ((ok: boolean) => void) | null = null
   let relayWait: { resolve: () => void; reject: (err: Error) => void } | null = null
   let relayCfg: { nonce: string; prefix: string; exitMarker: string; seq: number; tail: string } | null = null
-  let pingWait: { id: string; resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null
+  const pendingPings = new Map<string, { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>()
+  let inFlightPing: Promise<void> | null = null
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null
+  let consecutiveKeepaliveFailures = 0
   let serial = 0
   const exitCallbacks = new Set<(ev: { exitCode: number | null }) => void>()
 
@@ -230,15 +233,20 @@ export function openWinRelay(
   const failAll = (reason: string): void => {
     if (phase === 'closed') return
     phase = 'closed'
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer)
+      keepaliveTimer = null
+    }
+    inFlightPing = null
     handoffResolve?.(false)
     handoffResolve = null
     relayWait?.reject(new Error(reason))
     relayWait = null
-    if (pingWait) {
-      clearTimeout(pingWait.timer)
-      pingWait.reject(new Error(reason))
-      pingWait = null
+    for (const p of pendingPings.values()) {
+      clearTimeout(p.timer)
+      p.reject(new Error(reason))
     }
+    pendingPings.clear()
     for (const ch of channels.values()) {
       if (!ch.ended) {
         ch.ended = true
@@ -253,10 +261,11 @@ export function openWinRelay(
   const dispatch = (msg: unknown[]): void => {
     const [type, id, val] = msg as [string, unknown, unknown]
     if (type === 'pong') {
-      if (pingWait && pingWait.id === id) {
-        clearTimeout(pingWait.timer)
-        pingWait.resolve()
-        pingWait = null
+      const pending = pendingPings.get(String(id))
+      if (pending) {
+        pendingPings.delete(String(id))
+        clearTimeout(pending.timer)
+        pending.resolve()
       }
       return
     }
@@ -310,13 +319,35 @@ export function openWinRelay(
         relayCfg.tail = buf.slice(start)
         return
       }
-      const parsed = JSON.parse(buf.slice(payloadAt, endAt).replace(/[\r\n]/g, '')) as [number, ...unknown[]]
+      let parsed: [number, ...unknown[]]
+      try {
+        parsed = JSON.parse(buf.slice(payloadAt, endAt).replace(/[\r\n]/g, '')) as [number, ...unknown[]]
+      } catch {
+        buf = buf.slice(endAt + ':__AML_E__'.length)
+        continue
+      }
       buf = buf.slice(endAt + ':__AML_E__'.length)
       const [seq, ...rest] = parsed
       if (seq <= relayCfg.seq) continue
       relayCfg.seq = seq
+      consecutiveKeepaliveFailures = 0
       if (phase === 'starting' && rest[0] === 'ready' && rest[1] === relayCfg.nonce) {
         phase = 'ready'
+        if (!keepaliveTimer) {
+          keepaliveTimer = setInterval(() => {
+            if (phase !== 'ready' || inFlightPing) return
+            void sessionApi.check().then(
+              () => { consecutiveKeepaliveFailures = 0 },
+              () => {
+                consecutiveKeepaliveFailures += 1
+                if (consecutiveKeepaliveFailures >= 2) {
+                  failAll('ssh_keepalive_timeout')
+                }
+              },
+            )
+          }, 45_000)
+          keepaliveTimer.unref?.()
+        }
         relayWait?.resolve()
         relayWait = null
       } else {
@@ -428,7 +459,7 @@ export function openWinRelay(
     })
   }
 
-  return {
+  const sessionApi: WinRelaySession = {
     writeAuth: (data) => {
       if (phase === 'prompt') term.write(data)
     },
@@ -459,15 +490,25 @@ export function openWinRelay(
     async check() {
       if (phase === 'closed' || phase === 'prompt') throw new Error('Not authenticated')
       if (phase !== 'ready') return
+      if (inFlightPing) return inFlightPing
       const id = randomUUID()
-      return new Promise<void>((resolve, reject) => {
+      inFlightPing = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
-          pingWait = null
+          pendingPings.delete(id)
           reject(new Error('SSH relay ping timeout'))
-        }, 5000)
-        pingWait = { id, resolve, reject, timer }
-        sendFrame(['ping', id])
+        }, 12_000)
+        pendingPings.set(id, { resolve, reject, timer })
+        try {
+          sendFrame(['ping', id])
+        } catch (err) {
+          clearTimeout(timer)
+          pendingPings.delete(id)
+          reject(err instanceof Error ? err : new Error(String(err)))
+        }
+      }).finally(() => {
+        inFlightPing = null
       })
+      return inFlightPing
     },
     async exec(command, timeoutMs = 60000) {
       const ch = await openChannel(false, command)
@@ -494,4 +535,5 @@ export function openWinRelay(
       else exitCallbacks.add(fn)
     },
   }
+  return sessionApi
 }

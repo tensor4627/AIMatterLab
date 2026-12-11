@@ -266,7 +266,14 @@ test('openWinRelay completes handoff, survives echoing PTY without false ssh_rel
     const ok = await relay.confirmAuthenticated()
     assert.equal(ok, true, 'Expected shell confirmation over echoing PTY')
     await relay.startRelay()
-    await relay.check()
+    const [, , , concurrentOut] = await Promise.all([
+      relay.check(),
+      relay.check(),
+      relay.check(),
+      relay.exec('echo CONCURRENT_OK'),
+    ])
+    assert.equal(concurrentOut.exitCode, 0)
+    assert.match(concurrentOut.stdout, /CONCURRENT_OK/)
     const out = await relay.exec('echo RELAY_E2E_OK; uname -s')
     assert.equal(out.exitCode, 0)
     assert.match(out.stdout, /RELAY_E2E_OK/)
