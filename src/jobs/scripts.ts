@@ -1,10 +1,25 @@
-import type { JobNodeState, JobStatus, ResourceRecord, SchedulerKind } from '../shared/types.ts'
+import type { JobNodeState, JobStatus, PluginSettings, ResourceRecord, SchedulerKind } from '../shared/types.ts'
 import { shellQuote } from '../ssh/transport.ts'
+
+export function resolveSchedulerDefaults(
+  resource: ResourceRecord,
+  settings: PluginSettings,
+): ResourceRecord['schedulerDefaults'] {
+  return {
+    partition: resource.schedulerDefaults?.partition || settings.defaultSlurmPartition || undefined,
+    queue: resource.schedulerDefaults?.queue || settings.defaultLsfQueue || undefined,
+    account: resource.schedulerDefaults?.account,
+    walltime: resource.schedulerDefaults?.walltime,
+    gpus: resource.schedulerDefaults?.gpus,
+    cpus: resource.schedulerDefaults?.cpus,
+  }
+}
 
 export function buildRunWrapperScript(opts: {
   readonly attemptId: string
   readonly command: string
   readonly envActivate?: string
+  readonly preCommands?: readonly string[]
   readonly biasValidation?: { readonly required: boolean; readonly explicitAoti?: boolean }
 }): string {
   const gateCmd = opts.biasValidation?.required
@@ -27,6 +42,9 @@ export function buildRunWrapperScript(opts: {
   ]
   if (opts.envActivate?.trim()) {
     lines.push(opts.envActivate.trim())
+  }
+  for (const pre of opts.preCommands ?? []) {
+    if (pre.trim()) lines.push(pre.trim())
   }
   if (gateCmd) {
     lines.push(gateCmd)

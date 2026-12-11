@@ -1,12 +1,13 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type {
   AimlabEvent,
   JobNodeState,
   JobRecord,
   JobStatus,
+  PluginSettings,
   ResourceRecord,
   WorkflowRecord,
 } from '../shared/types.ts'
@@ -22,6 +23,7 @@ import {
   buildSlurmHeader,
   parseBatchedPollOutput,
   parseReconcileOutput,
+  resolveSchedulerDefaults,
 } from './scripts.ts'
 
 export interface SubmitJobInput {
@@ -185,6 +187,40 @@ export class JobService {
     return this.dispatchSingleNode(initial, node, resource, command)
   }
 
+  private writeNodeExecutionScript(
+    node: JobNodeState,
+    resource: ResourceRecord,
+    command: string,
+    settings: PluginSettings,
+    opts?: {
+      readonly envActivate?: string
+      readonly preCommands?: readonly string[]
+      readonly biasValidation?: { readonly required: boolean; readonly explicitAoti?: boolean }
+    },
+  ): string {
+    const wrapper = buildRunWrapperScript({
+      attemptId: node.attemptId,
+      command,
+      envActivate: opts?.envActivate,
+      preCommands: opts?.preCommands,
+      biasValidation: opts?.biasValidation,
+    })
+    writeFileSync(join(node.localDir, 'run.sh'), wrapper, 'utf8')
+    if (resource.kind === 'local') return 'run.sh'
+
+    const defaults = resolveSchedulerDefaults(resource, settings)
+    const workDir = node.remoteDir!
+    const scriptName = resource.scheduler === 'slurm' ? 'job.slurm' : resource.scheduler === 'lsf' ? 'job.lsf' : 'run.sh'
+    if (resource.scheduler === 'slurm') {
+      const header = buildSlurmHeader({ jobName: `aml-${node.nodeId}`, attemptId: node.attemptId, workDir, defaults })
+      writeFileSync(join(node.localDir, scriptName), header + wrapper.replace(/^#!.*\n/, ''), 'utf8')
+    } else if (resource.scheduler === 'lsf') {
+      const header = buildLsfHeader({ attemptId: node.attemptId, workDir, defaults })
+      writeFileSync(join(node.localDir, scriptName), header + wrapper.replace(/^#!.*\n/, ''), 'utf8')
+    }
+    return scriptName
+  }
+
   private async dispatchSingleNode(
     job: JobRecord,
     node: JobNodeState,
@@ -192,15 +228,14 @@ export class JobService {
     command: string,
     envActivate?: string,
     biasValidation?: { readonly required: boolean; readonly explicitAoti?: boolean },
+    preCommands?: readonly string[],
   ): Promise<JobRecord> {
     const now = new Date().toISOString()
-    const wrapper = buildRunWrapperScript({
-      attemptId: node.attemptId,
-      command,
+    const scriptName = this.writeNodeExecutionScript(node, resource, command, this.db.getSettings(), {
       envActivate,
+      preCommands,
       biasValidation,
     })
-    writeFileSync(join(node.localDir, 'run.sh'), wrapper, 'utf8')
 
     if (resource.kind === 'local') {
       const pid = this.spawnDetachedLocal(node.localDir, command, node.attemptId)
@@ -216,23 +251,6 @@ export class JobService {
     }
 
     const remoteDir = node.remoteDir!
-    const scriptName = resource.scheduler === 'slurm' ? 'job.slurm' : resource.scheduler === 'lsf' ? 'job.lsf' : 'run.sh'
-    if (resource.scheduler === 'slurm') {
-      const header = buildSlurmHeader({
-        jobName: `aml-${node.nodeId}`,
-        attemptId: node.attemptId,
-        workDir: remoteDir,
-        defaults: resource.schedulerDefaults,
-      })
-      writeFileSync(join(node.localDir, scriptName), header + wrapper.replace(/^#!.*\n/, ''), 'utf8')
-    } else if (resource.scheduler === 'lsf') {
-      const header = buildLsfHeader({
-        attemptId: node.attemptId,
-        workDir: remoteDir,
-        defaults: resource.schedulerDefaults,
-      })
-      writeFileSync(join(node.localDir, scriptName), header + wrapper.replace(/^#!.*\n/, ''), 'utf8')
-    }
 
     try {
       await this.ssh.transfer(resource.id, { direction: 'upload', localPath: node.localDir, remotePath: remoteDir })
@@ -348,29 +366,22 @@ export class JobService {
         parentMap.set(e.toNodeId, list)
       }
 
-      const scriptName = primaryRes.scheduler === 'slurm' ? 'job.slurm' : 'job.lsf'
+      const settings = this.db.getSettings()
       const submitEntries = ordered.map((n, i) => {
         const st = nodeStates[i]
         const envBinding = primaryRes.toolEnvs[n.toolId]
-        const wrapper = buildRunWrapperScript({
-          attemptId: st.attemptId,
-          command: n.command,
+        const incomingArtifactCmds = wf.edges
+          .filter((e) => e.toNodeId === n.id && e.artifactName?.trim())
+          .map((e) => {
+            const art = e.artifactName!.trim()
+            const src = `../${e.fromNodeId}/${art}`
+            return `if [ -e ${shellQuote(src)} ]; then ln -sf ${shellQuote(src)} ${shellQuote(art)}; fi`
+          })
+        const scriptName = this.writeNodeExecutionScript(st, primaryRes, n.command, settings, {
           envActivate: envBinding?.envActivate,
+          preCommands: incomingArtifactCmds,
           biasValidation: n.biasValidation,
         })
-        const header = primaryRes.scheduler === 'slurm'
-          ? buildSlurmHeader({
-              jobName: `aml-${n.id}`,
-              attemptId: st.attemptId,
-              workDir: st.remoteDir!,
-              defaults: primaryRes.schedulerDefaults,
-            })
-          : buildLsfHeader({
-              attemptId: st.attemptId,
-              workDir: st.remoteDir!,
-              defaults: primaryRes.schedulerDefaults,
-            })
-        writeFileSync(join(st.localDir, scriptName), header + wrapper.replace(/^#!.*\n/, ''), 'utf8')
         return {
           nodeId: n.id,
           workDir: st.remoteDir!,
@@ -418,6 +429,54 @@ export class JobService {
     return job
   }
 
+  private async stageIncomingArtifacts(
+    job: JobRecord,
+    wf: WorkflowRecord,
+    targetNode: JobNodeState,
+    targetRes: ResourceRecord,
+  ): Promise<string[]> {
+    const preCommands: string[] = []
+    for (const edge of wf.edges) {
+      if (edge.toNodeId !== targetNode.nodeId || !edge.artifactName?.trim()) continue
+      const art = edge.artifactName.trim()
+      const parentState = job.nodes.find((n) => n.nodeId === edge.fromNodeId)
+      const parentRes = parentState ? this.db.getResource(parentState.resourceId) : null
+      if (!parentState || !parentRes) continue
+
+      if (parentRes.kind === 'local' && targetRes.kind === 'local') {
+        const src = join(parentState.localDir, art)
+        const dst = join(targetNode.localDir, art)
+        if (existsSync(src)) {
+          mkdirSync(dirname(dst), { recursive: true })
+          copyFileSync(src, dst)
+        }
+      } else if (parentRes.kind === 'ssh' && parentState.remoteDir) {
+        if (parentRes.id === targetRes.id && targetRes.kind === 'ssh') {
+          const src = `../${parentState.nodeId}/${art}`
+          preCommands.push(`if [ -e ${shellQuote(src)} ]; then ln -sf ${shellQuote(src)} ${shellQuote(art)}; fi`)
+        } else {
+          // Cross-resource remote -> local staging (dispatchSingleNode uploads localDir if target is SSH)
+          const dst = join(targetNode.localDir, art)
+          await this.ssh.transfer(parentRes.id, {
+            direction: 'download',
+            localPath: dst,
+            remotePath: `${parentState.remoteDir}/${art}`,
+          }).catch(() => {})
+        }
+      }
+      // Note: parent local -> target remote SSH is staged directly into targetNode.localDir (already uploaded by dispatchSingleNode)
+      if (parentRes.kind === 'local' && targetRes.kind === 'ssh') {
+        const src = join(parentState.localDir, art)
+        const dst = join(targetNode.localDir, art)
+        if (existsSync(src)) {
+          mkdirSync(dirname(dst), { recursive: true })
+          copyFileSync(src, dst)
+        }
+      }
+    }
+    return preCommands
+  }
+
   private async advanceReadyWorkflowNodes(job: JobRecord, wf: WorkflowRecord): Promise<JobRecord> {
     let curJob = job
     for (const wfNode of wf.nodes) {
@@ -430,6 +489,7 @@ export class JobService {
       const res = this.db.getResource(nodeState.resourceId)
       if (!res) continue
       const envBinding = res.toolEnvs[wfNode.toolId]
+      const preCommands = await this.stageIncomingArtifacts(curJob, wf, nodeState, res)
       curJob = await this.dispatchSingleNode(
         curJob,
         nodeState,
@@ -437,6 +497,7 @@ export class JobService {
         wfNode.command,
         envBinding?.envActivate,
         wfNode.biasValidation,
+        preCommands,
       )
     }
     return curJob

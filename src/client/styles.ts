@@ -33,11 +33,36 @@ export const AIMLAB_CSS = `
 }
 
 [data-aml-session-view] {
+  position: relative;
   display: flex;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
 }
+.aml-toast-stack {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 600;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+}
+.aml-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--aml-card);
+  border: 1px solid var(--aml-border);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+  font-size: 12px;
+}
+.aml-toast.is-ok { border-left: 3px solid var(--aml-ok); }
+.aml-toast.is-err { border-left: 3px solid var(--aml-err); }
 
 /* Collapse native DSH left sidebar and float bottom composer with hover reveal */
 [data-conversation-scroll]:has(> [data-slot="conversation.session"] [data-aml-session-view]) {

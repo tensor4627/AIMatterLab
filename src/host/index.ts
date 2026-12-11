@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { JobService } from '../jobs/service.ts'
 import type { AimlabEvent } from '../shared/types.ts'
@@ -131,7 +131,15 @@ export function apply(ctx: DshPluginContext): void {
     disposers.push(registerAimlabTools(ctx, toolDeps))
   }
 
-  // 4. Compact systemPrompt summary (~150-250 tokens, preserves KV cache)
+  // 4. Runtime AGENTS.md static rules + compact dynamic state (~80 tokens, preserves KV cache)
+  const runtimeAgentsText = (() => {
+    try {
+      return readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8').trim()
+    } catch {
+      return ''
+    }
+  })()
+
   const mountPrompt = (pCtx: DshPluginContext): (() => void) => {
     const sp = resolveHostService(pCtx, 'systemPrompt')
     if (!sp) return () => {}
@@ -148,13 +156,13 @@ export function apply(ctx: DshPluginContext): void {
         const allJobs = database.listJobs()
         const active = allJobs.filter((j) => isActiveJobStatus(j.status)).length
         const unread = allJobs.filter((j) => j.needsAttention).length
-        return [
-          '[AIMatterLab 科学工作流插件]',
-          `可用工具: aimlab_workflow / aimlab_job / aimlab_ssh（需要各引擎参数细节时读取 skill: aimlab-core, gpumd, pygas, pydyn, mlip-training, hpc-schedulers）。`,
-          `计算资源: ${resources || 'local'}`,
-          latestWf ? `当前会话流程图: ${latestWf.title} (${latestWf.id}, 节点=${latestWf.nodes.length}, 待处理批注=${openAnns})` : '当前会话流程图: 暂无',
-          `全局作业: 运行中=${active}, 待查看完成/异常=${unread}`,
+        const dynamicLines = [
+          '## 当前运行态摘要',
+          `- 计算资源: ${resources || 'local'}`,
+          latestWf ? `- 当前会话计算流程: ${latestWf.title} (${latestWf.id}, 节点=${latestWf.nodes.length}, 待处理批注=${openAnns})` : '- 当前会话计算流程: 暂无',
+          `- 全局作业: 运行/排队=${active}, 未查看完成或待处理异常=${unread}`,
         ].join('\n')
+        return runtimeAgentsText ? `${runtimeAgentsText}\n\n${dynamicLines}` : dynamicLines
       },
     })
   }

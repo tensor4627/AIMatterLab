@@ -12,18 +12,18 @@
   - `plugins.bundle.config`（`key: 'aimatterlab'`）：DSH 插件管理页内嵌配置卡。
   - `conversation.view`：注册 `流程`（`aimlab-flow`）、`作业`（`aimlab-jobs`）、`连接`（`aimlab-connections`）三个可切换页签。
   - `conversation.input.dock` + `:has([data-aml-session-view])` CSS 规则（[src/client/styles.ts](../src/client/styles.ts)）：自动收起宿主左侧会话栏，并将底部对话输入区保持为默认缩进的悬停展开条。
-- **轻量零重型前端策略**：不引入 Monaco、ECharts、React Flow 等重型库；使用纯 SVG + DOM 实现可缩放/可收起小图的 [dag-canvas.ts](../src/client/dag-canvas.ts)（编辑态/小图态/作业状态三合一）、原生等宽源文件直编器、轻量 SVG 折线图，以及按需实例化的 `xterm.js` 终端。
+- **轻量零重型前端策略**：不引入 Monaco、ECharts、React Flow 等重型库；使用纯 SVG + DOM 实现可缩放/可收起小图的 [dag-canvas.ts](../src/client/dag-canvas.ts)（编辑态/小图态/作业状态三合一）、原生等宽源文件直编器、轻量 SVG 折线图、完成/异常 Toast 通知条（响应 `job.alert` 与 `notifyOnJobDone`），以及按需实例化的 `xterm.js` 终端。
 
 ## 2. 持久化存储模型 (`node:sqlite`)
 
 [src/storage/db.ts](../src/storage/db.ts) 使用 Node >= 24.9 内置 `node:sqlite`（WAL 模式），数据目录默认为 `~/.dsh/plugin-data/aimatterlab`（支持 `AIMLAB_DATA_DIR` 覆盖）：
 
-1. **`resources` 表**：本机及 SSH 计算资源配置与工具环境绑定。
+1. **`resources` 表**：本机及 SSH 计算资源配置与工具环境绑定（`toolEnvs`），支持单资源调度默认参数（分区/队列/GPU）并回退至全局设置。
 2. **`workflows` 表**：按会话索引的计算流程图、节点、边、参数分层、确定形式文件索引与批注（单行 JSON 原子读写）。
 3. **`jobs` 表**：全局作业记录、提交标识 `attemptId`、节点状态快照、未查看/异常处理状态及提交时间。
-4. **`settings.json` / `tools.json`**：插件全局设置与用户自定义工具模板。
+4. **`settings.json` / `tools.json`**：插件全局设置与用户/Agent 保存的可复用工具模板。
 
-作业面板三级排序（`sortJobsForPanel`，服务端与客户端一致）：
+作业面板三级排序（共享于 [src/shared/job-sort.ts](../src/shared/job-sort.ts)，服务端与客户端共用单一实现）：
 - **Tier 0（置顶）**：未查看的已完成作业（`completed && needsAttention && !lastViewedAt`）或未处理的异常作业（`(failed | unknown) && !errorHandled`），异常优先于完成。
 - **Tier 1（中段）**：`pending` / `submitting` / `queued` / `running`。
 - **Tier 2（底部）**：已查看的已完成作业、已处理的异常作业（`errorHandled === true`）及 `cancelled`。
@@ -45,7 +45,7 @@
   - **Slurm**：生成带 `#SBATCH --comment=aimlab:<attemptId>` 的脚本，通过单条复合 SSH 命令按拓扑序提交并使用 `--dependency=afterok:<parentIds>` 串联。
   - **LSF**：生成带 `#BSUB -J aimlab_<attemptId>` 的脚本，使用 `bsub -w "done(<id1>) && done(<id2>)"` 串联。
   - **本机 / 普通 SSH**：使用脱离进程（`detached: true` / `nohup ... &`）执行。
-- **退出自证与门禁**：每个包装脚本内置 5 行 `trap` 尾钩，退出时向作业目录写入 `.aimlab-exit.json`；若节点声明偏置校验或显式 AOTI，则在主命令前注入目标环境验证步骤并在不兼容时以非零退出码直接失败。
+- **退出自证与产物交接**：每个包装脚本内置 5 行 `trap` 尾钩，退出时向作业目录写入 `.aimlab-exit.json`；若节点声明偏置校验或显式 AOTI，则在主命令前注入目标环境验证步骤并在不兼容时以非零退出码直接失败。DAG 边声明了 `artifactName` 时，同资源下游节点自动在运行前软链上游产物，跨资源由本地宿主自动复制或流式传输接力。
 - **防重提、离线恢复与断线补齐**（[src/jobs/service.ts](../src/jobs/service.ts)）：
   - 提交前先持久化唯一 `attemptId` 与 `submitting` 状态；回执丢失记为 `unknown`，通过 `parseReconcileOutput` 按 `aimlab:<attemptId>` / `.aimlab-exit.json` 核对，严禁自动重提。
   - 插件宿主启动时若本地数据库存在，非阻塞启动恢复巡检（`pollOnce` + `startMonitor`），自动接续客户端关闭期间仍在运行的本地或远程作业。
@@ -60,9 +60,13 @@
   - **Windows（无 WSL 纯 Windows 兼容）**：自动降级为 [src/ssh/win-relay.ts](../src/ssh/win-relay.ts)，在内置终端完成一次 2FA 登录后启动单连接复用 Relay，对外提供一致的 `exec`、`transfer` 与复用 shell 能力。
 - **流式传输与 PTY 合帧**：目录传输采用单通道 `tar czf - | ssh ... tar xzf -`；[src/ssh/terminal.ts](../src/ssh/terminal.ts) 优先加载 `@lydell/node-pty`（缺失时降级 Python PTY/pipe），终端输出按 16ms 合帧后通过单一 `/aimlab/events` SSE 长连接推送至前端。
 
-## 6. Agent 工具、技能与常用命令
+## 6. Agent 工具、运行时准则与常用命令
 
-- **3 个高内聚工具**（[src/host/tools.ts](../src/host/tools.ts)）：`aimlab_workflow`、`aimlab_job`、`aimlab_ssh`。
+- **运行时准则**：[AGENTS.md](../AGENTS.md) 随包分发并作为静态前缀注入 `systemPrompt`，约束 Agent 严格基于 `SPEC.md`、`docs/DEVELOPMENT.md` 与工具手册交流，禁止生造词汇或臆造参数/功能。
+- **3 个高内聚工具**（[src/host/tools.ts](../src/host/tools.ts)）：
+  - `aimlab_workflow`（`get` / `upsert` / `sync_file` / `list_tools` / `save_tool`）
+  - `aimlab_job`（`submit` / `list` / `inspect` / `control`）
+  - `aimlab_ssh`（`status` / `exec` / `transfer` / `bind_env`）
 - **内置科学技能**（`skills/`）：`aimlab-core`、`gpumd`、`pygas`、`pydyn`、`mlip-training`、`hpc-schedulers`。
 - **人类斜杠命令**：`/aimlab [status | resources | jobs | recover | help]`。
 - **构建与打包**：

@@ -1,6 +1,8 @@
+import { sortJobsForPanel } from '../shared/job-sort.ts'
 import type {
   AimlabEvent,
   JobRecord,
+  JobStatus,
   PluginSettings,
   ResourceRecord,
   ResourceStatusSnapshot,
@@ -29,6 +31,13 @@ export interface BootstrapPayload {
   readonly terminals: readonly TerminalSnapshot[]
 }
 
+export interface JobAlertItem {
+  readonly id: string
+  readonly jobId: string
+  readonly status: JobStatus
+  readonly title: string
+}
+
 export interface ClientStoreState {
   readonly loaded: boolean
   readonly loading: boolean
@@ -41,6 +50,7 @@ export interface ClientStoreState {
   readonly workflows: readonly WorkflowRecord[]
   readonly jobs: readonly JobRecord[]
   readonly terminals: readonly TerminalSnapshot[]
+  readonly alerts: readonly JobAlertItem[]
 }
 
 let store: ClientStoreState = {
@@ -55,6 +65,7 @@ let store: ClientStoreState = {
   workflows: [],
   jobs: [],
   terminals: [],
+  alerts: [],
 }
 
 const listeners = new Set<() => void>()
@@ -66,23 +77,9 @@ function emitStore(): void {
   for (const fn of listeners) fn()
 }
 
-function sortJobsClient(jobs: readonly JobRecord[]): JobRecord[] {
-  const tier = (j: JobRecord): number => {
-    if (j.status === 'completed' && j.needsAttention && !j.lastViewedAt) return 0
-    if ((j.status === 'failed' || j.status === 'unknown') && !j.errorHandled) return 0
-    if (j.status === 'running' || j.status === 'queued' || j.status === 'submitting' || j.status === 'pending') return 1
-    return 2
-  }
-  return [...jobs].sort((a, b) => {
-    const td = tier(a) - tier(b)
-    if (td !== 0) return td
-    if (td === 0 && tier(a) === 0) {
-      const ae = a.status === 'failed' || a.status === 'unknown' ? 0 : 1
-      const be = b.status === 'failed' || b.status === 'unknown' ? 0 : 1
-      if (ae !== be) return ae - be
-    }
-    return b.submittedAt.localeCompare(a.submittedAt)
-  })
+export function dismissAlert(alertId: string): void {
+  store = { ...store, alerts: store.alerts.filter((a) => a.id !== alertId) }
+  emitStore()
 }
 
 export class ApiError extends Error {
@@ -121,8 +118,17 @@ function applyEvent(ev: AimlabEvent): void {
     emitStore()
   } else if (ev.type === 'job.updated') {
     const rest = store.jobs.filter((j) => j.id !== ev.job.id)
-    store = { ...store, jobs: sortJobsClient([ev.job, ...rest]) }
+    store = { ...store, jobs: sortJobsForPanel([ev.job, ...rest]) }
     emitStore()
+  } else if (ev.type === 'job.alert') {
+    if (store.settings?.notifyOnJobDone !== false) {
+      const id = `${ev.jobId}-${Date.now()}`
+      store = {
+        ...store,
+        alerts: [{ id, jobId: ev.jobId, status: ev.status, title: ev.title }, ...store.alerts].slice(0, 4),
+      }
+      emitStore()
+    }
   } else if (ev.type === 'ssh.status') {
     store = { ...store, sshStatuses: { ...store.sshStatuses, [ev.status.resourceId]: ev.status } }
     emitStore()
@@ -181,8 +187,9 @@ export async function refreshBootstrap(sessionId?: string): Promise<void> {
       resources: data.resources,
       sshStatuses: statusMap,
       workflows: data.workflows,
-      jobs: sortJobsClient(data.jobs),
+      jobs: sortJobsForPanel(data.jobs),
       terminals: data.terminals,
+      alerts: store.alerts,
     }
   } catch (err) {
     store = {

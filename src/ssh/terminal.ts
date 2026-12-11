@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -330,9 +329,4 @@ export class TerminalPool {
       this.close(id)
     }
   }
-}
-
-export function isSshClientAvailable(): boolean {
-  if (process.platform !== 'win32') return true
-  return existsSync('C:\\Windows\\System32\\OpenSSH\\ssh.exe') || existsSync('C:\\Windows\\System32\\wsl.exe')
 }

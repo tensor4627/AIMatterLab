@@ -87,6 +87,8 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
     proxyJump: string
     scheduler: SchedulerKind
     remoteWorkspaceRoot: string
+    queueOrPartition: string
+    gpus: string
   } | null>(null)
   const [transferForm, setTransferForm] = React.useState<{
     resourceId: string
@@ -128,6 +130,8 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
       proxyJump: r?.ssh?.proxyJump ?? '',
       scheduler: r?.scheduler ?? 'slurm',
       remoteWorkspaceRoot: r?.ssh?.remoteWorkspaceRoot ?? '~/aimatterlab',
+      queueOrPartition: r?.schedulerDefaults?.partition || r?.schedulerDefaults?.queue || '',
+      gpus: r?.schedulerDefaults?.gpus !== undefined ? String(r.schedulerDefaults.gpus) : '',
     })
   }
 
@@ -136,11 +140,18 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
       setNotice('请填写主机地址与用户名')
       return
     }
+    const qp = editing.queueOrPartition.trim()
+    const gpusNum = editing.gpus.trim() ? Number(editing.gpus.trim()) : undefined
     await clientApi.saveResource({
       id: editing.id,
       name: editing.name.trim() || `${editing.username}@${editing.host}`,
       kind: 'ssh',
       scheduler: editing.scheduler,
+      schedulerDefaults: {
+        partition: editing.scheduler === 'slurm' && qp ? qp : undefined,
+        queue: editing.scheduler === 'lsf' && qp ? qp : undefined,
+        gpus: gpusNum && Number.isFinite(gpusNum) ? gpusNum : undefined,
+      },
       ssh: {
         host: editing.host.trim(),
         port: Number(editing.port) || 22,
@@ -306,6 +317,8 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
               ),
               h('label', null, '私钥路径 (可选)', h('input', { className: 'aml-input', value: editing.identityFile, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, identityFile: e.target.value }) })),
               h('label', null, '跳板机 ProxyJump (可选)', h('input', { className: 'aml-input', value: editing.proxyJump, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, proxyJump: e.target.value }) })),
+              h('label', null, '默认分区 / 队列 (可选)', h('input', { className: 'aml-input', value: editing.queueOrPartition, placeholder: '留空使用全局默认', onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, queueOrPartition: e.target.value }) })),
+              h('label', null, '默认 GPU 数 (可选)', h('input', { className: 'aml-input', type: 'number', min: 0, value: editing.gpus, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, gpus: e.target.value }) })),
               h('label', { className: 'aml-span-2' }, '远端工作根目录', h('input', { className: 'aml-input', value: editing.remoteWorkspaceRoot, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, remoteWorkspaceRoot: e.target.value }) })),
             ),
             h(

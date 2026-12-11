@@ -107,6 +107,16 @@ export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
                   onChange: (e: { target: HTMLInputElement }) => void updateSetting({ defaultLsfQueue: e.target.value }),
                 }),
               ),
+              h(
+                'label',
+                { className: 'aml-span-2 aml-check-row' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: settings.notifyOnJobDone,
+                  onChange: (e: { target: HTMLInputElement }) => void updateSetting({ notifyOnJobDone: e.target.checked }),
+                }),
+                h('span', null, '作业完成或发生异常时弹出通知提示'),
+              ),
             ),
           ),
           h(

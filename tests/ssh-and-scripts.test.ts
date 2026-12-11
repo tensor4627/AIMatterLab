@@ -6,8 +6,9 @@ import {
   buildRunWrapperScript,
   parseBatchedPollOutput,
   parseReconcileOutput,
+  resolveSchedulerDefaults,
 } from '../src/jobs/scripts.ts'
-import type { JobNodeState, SshConfig } from '../src/shared/types.ts'
+import type { JobNodeState, PluginSettings, ResourceRecord, SshConfig } from '../src/shared/types.ts'
 import {
   buildControlMasterArgs,
   buildMuxExecArgs,
@@ -52,11 +53,33 @@ test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit
     attemptId: 'att-123',
     command: 'gpu-sampling',
     envActivate: 'conda activate pygas',
+    preCommands: ["if [ -e '../n1/restart.xyz' ]; then ln -sf '../n1/restart.xyz' 'restart.xyz'; fi"],
     biasValidation: { required: true, explicitAoti: true },
   })
   assert.match(wrapper, /trap aimlab_write_exit EXIT/)
   assert.match(wrapper, /\.aimlab-exit\.json/)
+  assert.match(wrapper, /ln -sf '\.\.\/n1\/restart\.xyz'/)
   assert.match(wrapper, /no fallback allowed/i)
+
+  const settings: PluginSettings = {
+    defaultResourceId: 'local',
+    pollIntervalSec: 15,
+    defaultSlurmPartition: 'a100-gpu',
+    defaultLsfQueue: 'gpu_normal',
+    notifyOnJobDone: true,
+  }
+  const resWithFallback: ResourceRecord = {
+    id: 'c1',
+    name: 'Cluster',
+    kind: 'ssh',
+    scheduler: 'slurm',
+    toolEnvs: {},
+    createdAt: '2026-12-11T00:00:00Z',
+    updatedAt: '2026-12-11T00:00:00Z',
+  }
+  const resolved = resolveSchedulerDefaults(resWithFallback, settings)
+  assert.equal(resolved?.partition, 'a100-gpu')
+  assert.equal(resolved?.queue, 'gpu_normal')
 
   const slurmCmd = buildBatchedDagSubmitCommand('slurm', [
     { nodeId: 'n1', workDir: '/work/n1', scriptName: 'job.slurm', parentNodeIds: [] },

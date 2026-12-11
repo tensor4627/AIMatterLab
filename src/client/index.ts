@@ -1,4 +1,5 @@
 import xtermCss from '@xterm/xterm/css'
+import { dismissAlert, getStoreSnapshot, subscribeStore } from './api.ts'
 import { ConnectionsView } from './connections-view.ts'
 import { FlowView } from './flow-view.ts'
 import { JobsView } from './jobs-view.ts'
@@ -27,6 +28,28 @@ function injectStylesheet(): () => void {
   return () => { style.remove() }
 }
 
+function AimlabAlertToasts({ sessionId }: { readonly sessionId: string }) {
+  const [snap, setSnap] = React.useState(getStoreSnapshot)
+  React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot()), sessionId), [sessionId])
+  if (snap.alerts.length === 0) return null
+  return h(
+    'div',
+    { className: 'aml-toast-stack', role: 'status' },
+    snap.alerts.map((a) =>
+      h(
+        'div',
+        { key: a.id, className: `aml-toast ${a.status === 'completed' ? 'is-ok' : 'is-err'}` },
+        h(
+          'span',
+          null,
+          a.status === 'completed' ? `作业已完成：${a.title}` : `作业异常 (${a.status})：${a.title}`,
+        ),
+        h('button', { type: 'button', className: 'aml-btn-link', onClick: () => dismissAlert(a.id) }, '×'),
+      ),
+    ),
+  )
+}
+
 function AimlabSessionView(props: {
   readonly viewKey: 'flow' | 'jobs' | 'connections'
   readonly ctx: ClientContext
@@ -39,7 +62,7 @@ function AimlabSessionView(props: {
         ? h(JobsView, { ctx: props.ctx, sessionId: props.sessionId })
         : h(ConnectionsView, { ctx: props.ctx, sessionId: props.sessionId })
 
-  return h('div', { 'data-aml-session-view': props.viewKey }, child)
+  return h('div', { 'data-aml-session-view': props.viewKey }, child, h(AimlabAlertToasts, { sessionId: props.sessionId }))
 }
 
 function AimlabComposerDisclosure({ session }: { readonly session?: { readonly running?: unknown } }) {

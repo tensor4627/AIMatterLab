@@ -1,8 +1,9 @@
 import type { JobService } from '../jobs/service.ts'
-import type { AimlabEvent, ParamSpec, WorkflowEdge } from '../shared/types.ts'
+import type { AimlabEvent, ParamSpec, ToolEnvBinding, ToolTemplate, WorkflowEdge } from '../shared/types.ts'
 import type { SshManager } from '../ssh/transport.ts'
 import type { WorkflowService } from '../workflows/service.ts'
 import { resolveHostService, type DshAgentLike, type DshPluginContext, type DshToolDefinition } from './dsh-types.ts'
+import { getBundledSkillList } from './skill-provider.ts'
 
 export interface HostServicesAccessor {
   readonly workflows: () => WorkflowService
@@ -33,11 +34,11 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
   const defs: DshToolDefinition[] = [
     {
       name: 'aimlab_workflow',
-      description: 'Manage AIMatterLab scientific calculation workflows (DAG), Tier 1/2 parameters, concrete executable files, and user review annotations.',
+      description: 'Manage AIMatterLab scientific calculation workflows (DAG), Tier 1/2 parameters, concrete executable files, review annotations, and reusable tool templates.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['get', 'upsert', 'sync_file'] },
+          action: { type: 'string', enum: ['get', 'upsert', 'sync_file', 'list_tools', 'save_tool'] },
           workflowId: { type: 'string', description: 'Workflow ID (optional for get/upsert).' },
           nodeId: { type: 'string', description: 'Target node ID (for sync_file).' },
           title: { type: 'string', description: 'Workflow title (for upsert).' },
@@ -56,17 +57,40 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             type: 'boolean',
             description: 'Set true when this upsert resolves pending user review annotations.',
           },
+          tool: {
+            type: 'object',
+            description: 'Reusable custom ToolTemplate definition (for action=save_tool).',
+          },
         },
         required: ['action'],
         additionalProperties: false,
       },
       output: { schema: { type: 'object' }, render: renderJson },
-      isConcurrencySafe: (args) => (args as { action?: string })?.action === 'get',
+      isConcurrencySafe: (args) => {
+        const a = (args as { action?: string })?.action
+        return a === 'get' || a === 'list_tools'
+      },
       async execute(rawArgs, exec) {
         const args = (rawArgs ?? {}) as Record<string, unknown>
         const { sessionId, workspaceRoot } = resolveSessionContext(ctx, exec.agent)
         const wfSvc = services.workflows()
         const action = String(args.action || 'get')
+
+        if (action === 'list_tools') {
+          return {
+            skills: getBundledSkillList(),
+            customTools: wfSvc.db.listCustomTools(),
+          }
+        }
+
+        if (action === 'save_tool') {
+          const tool = args.tool as ToolTemplate | undefined
+          if (!tool || typeof tool.id !== 'string' || !tool.id.trim()) {
+            throw new Error('Valid tool object with id is required for save_tool')
+          }
+          const customTools = wfSvc.db.upsertCustomTool(tool)
+          return { customTools }
+        }
 
         if (action === 'get') {
           if (typeof args.workflowId === 'string' && args.workflowId) {
@@ -197,17 +221,23 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
     },
     {
       name: 'aimlab_ssh',
-      description: 'Check SSH compute resource status, execute commands via multiplexed ControlMaster/Relay channel, or transfer files/directories.',
+      description: 'Check compute resource/SSH status, bind reusable tool execution environments, execute commands via multiplexed channels, or transfer files/directories.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['status', 'exec', 'transfer'] },
+          action: { type: 'string', enum: ['status', 'exec', 'transfer', 'bind_env'] },
           resourceId: { type: 'string', description: 'Target resource ID (e.g. "local" or SSH resource ID).' },
           command: { type: 'string', description: 'Shell command for action=exec.' },
           cwd: { type: 'string', description: 'Working directory for action=exec.' },
           direction: { type: 'string', enum: ['upload', 'download'] },
           localPath: { type: 'string' },
           remotePath: { type: 'string' },
+          toolId: { type: 'string', description: 'Tool ID (for action=bind_env).' },
+          executable: { type: 'string', description: 'Resolved executable path on resource (for bind_env).' },
+          envActivate: { type: 'string', description: 'Shell activation snippet e.g. conda/module load (for bind_env).' },
+          variables: { type: 'object', description: 'Environment variables map (for bind_env).' },
+          verifiedStatus: { type: 'string', enum: ['passed', 'failed', 'not_run'] },
+          note: { type: 'string' },
         },
         required: ['action'],
         additionalProperties: false,
@@ -228,6 +258,28 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           return { resources: snapshots }
         }
         const resourceId = typeof args.resourceId === 'string' ? args.resourceId : 'local'
+        if (action === 'bind_env') {
+          const toolId = typeof args.toolId === 'string' ? args.toolId.trim() : ''
+          if (!toolId) throw new Error('toolId is required for bind_env')
+          const resRec = sshMgr.getResourceOrThrow(resourceId)
+          const now = new Date().toISOString()
+          const verifiedStatus = (args.verifiedStatus as ToolEnvBinding['verifiedStatus']) || 'not_run'
+          const binding: ToolEnvBinding = {
+            toolId,
+            executable: typeof args.executable === 'string' ? args.executable : undefined,
+            envActivate: typeof args.envActivate === 'string' ? args.envActivate : undefined,
+            variables: args.variables && typeof args.variables === 'object' ? (args.variables as Record<string, string>) : undefined,
+            verifiedStatus,
+            verifiedAt: verifiedStatus === 'not_run' ? undefined : now,
+            note: typeof args.note === 'string' ? args.note : undefined,
+          }
+          const updated = sshMgr.db.upsertResource({
+            ...resRec,
+            toolEnvs: { ...resRec.toolEnvs, [toolId]: binding },
+          })
+          services.emit({ type: 'resource.updated' })
+          return { resource: updated }
+        }
         if (action === 'exec') {
           if (typeof args.command !== 'string' || !args.command) throw new Error('command is required for exec')
           return sshMgr.exec(resourceId, args.command, {

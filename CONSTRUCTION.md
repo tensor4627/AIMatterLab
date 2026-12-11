@@ -49,14 +49,16 @@
   - [x] `tests/host-api-and-tools.test.ts`
   - [x] 运行 `typecheck`、`build`、`test`、`pack:release` 并记录实测结果
 
-## 实测验证回执 (M6 & 边界加固)
+## 实测验证回执 (M6 & 边界加固 & 运行时 AGENTS.md)
 - 规范与开发文档分离：`SPEC.md` 已剥离全部实现细节，技术设计迁至 `docs/DEVELOPMENT.md`。
-- 四处边界实现加固：
-  1. 重启自动恢复监控 + 断线 2FA 重连自动核对 `unknown` 与补齐状态（`parseReconcileOutput` + `onResourceReconnected` + 前端断线提示条）。
-  2. 确定形式双向同步跳过注释行（保留 `#SBATCH`/`#BSUB`）+ `FileConflictError` (`409 FILE_CONFLICT`) + 前端「重新加载磁盘最新内容」入口（`/aimlab/workflows/sync`）。
-  3. 作业面板三级排序精确生命周期：已完成点击即沉底，异常须 `ack_error` 处理后沉底。
-- `pnpm run typecheck` (`tsc --noEmit && tsc -p tsconfig.client.json --noEmit`): 退出码 0（Host 与 Client 全量零错误）
+- 四处边界实现加固与 5 项缺漏补齐：
+  1. 重启自动恢复监控 + 断线 2FA 重连自动核对 `unknown` 与补齐状态。
+  2. 确定形式双向同步跳过注释行 + `FileConflictError` (`409 FILE_CONFLICT`) + 前端「重新加载磁盘最新内容」入口。
+  3. 作业面板三级排序精确生命周期：已完成点击即沉底，异常须 `ack_error` 处理后沉底；前端补齐 `job.alert` 悬浮 Toast 通知与 `notifyOnJobDone` 开关。
+  4. 新增 `AGENTS.md`（零旧版引用，严格锚定 `SPEC.md`、`docs/DEVELOPMENT.md` 与工具手册，严禁生造词汇）并随包注入 `systemPrompt`。
+  5. 补齐 `aimlab_ssh(bind_env)`、`aimlab_workflow(list_tools/save_tool)`、DAG `artifactName` 上下游自动交接、全局 Slurm/LSF 默认分区回退与单连接配置字段；抽离共享 `src/shared/job-sort.ts` 并清理死代码。
+- `pnpm run typecheck` (`tsc --noEmit && tsc -p tsconfig.client.json --noEmit`): 退出码 0
 - `pnpm run build`: 退出码 0，生成 `dist/host/index.js` 与 `dist/client/client.js`
-- `node --test "tests/**/*.test.ts"`: 13/13 全部通过（263ms）
-- `pnpm run pack:release`: 退出码 0，产出 `release/aimatterlab-0.1.0.tgz`（148,467 bytes，SHA-256 `fb45fe3979cee456961d43d47b3502912817461eb4be8906f0562e9b81b7d3a9`）
+- `node --test "tests/**/*.test.ts"`: 13/13 全部通过（279ms）
+- `pnpm run pack:release`: 退出码 0，产出 `release/aimatterlab-0.1.0.tgz`（152,153 bytes，SHA-256 `2ccc2d9f25034277ee7b2b387d342c105ffd675d0890b2b819b3e526e6aa6318`，已验证内含 `AGENTS.md` 与 `dist/shared/job-sort.js`）
 

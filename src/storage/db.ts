@@ -23,40 +23,8 @@ export function resolveDefaultDataDir(): string {
   return process.env.AIMLAB_DATA_DIR?.trim() || join(homedir(), '.dsh', 'plugin-data', 'aimatterlab')
 }
 
-export function jobSortTier(job: JobRecord): 0 | 1 | 2 {
-  if (job.status === 'completed' && job.needsAttention && !job.lastViewedAt) {
-    return 0
-  }
-  if ((job.status === 'failed' || job.status === 'unknown') && !job.errorHandled) {
-    return 0
-  }
-  if (
-    job.status === 'running' ||
-    job.status === 'queued' ||
-    job.status === 'submitting' ||
-    job.status === 'pending'
-  ) {
-    return 1
-  }
-  return 2
-}
-
-export function sortJobsForPanel(jobs: readonly JobRecord[]): JobRecord[] {
-  return [...jobs].sort((a, b) => {
-    const tierDiff = jobSortTier(a) - jobSortTier(b)
-    if (tierDiff !== 0) return tierDiff
-    if (tierDiff === 0 && jobSortTier(a) === 0) {
-      const aErr = a.status === 'failed' || a.status === 'unknown' ? 0 : 1
-      const bErr = b.status === 'failed' || b.status === 'unknown' ? 0 : 1
-      if (aErr !== bErr) return aErr - bErr
-    }
-    return b.submittedAt.localeCompare(a.submittedAt)
-  })
-}
-
-export function isActiveJobStatus(status: JobStatus): boolean {
-  return status === 'pending' || status === 'submitting' || status === 'queued' || status === 'running'
-}
+import { isActiveJobStatus, jobSortTier, sortJobsForPanel } from '../shared/job-sort.ts'
+export { isActiveJobStatus, jobSortTier, sortJobsForPanel }
 
 export class StateDatabase {
   readonly dataDir: string

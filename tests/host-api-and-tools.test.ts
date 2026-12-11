@@ -218,6 +218,47 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     assert.equal(syncRes.statusCode, 200)
     assert.equal(syncRes.json().workflow.nodes[0].params[0].value, 4321)
 
+    // Verify runtime AGENTS.md prompt injection (strict spec/docs grounding, zero legacy terms)
+    const promptFn = mock.promptSections[0].text as (ctx: { agent: unknown }) => string
+    const promptText = promptFn({ agent })
+    assert.match(promptText, /SPEC\.md/)
+    assert.match(promptText, /docs\/DEVELOPMENT\.md/)
+    assert.match(promptText, /严禁生造/)
+    assert.doesNotMatch(promptText, /preset_overlay|workflow-plan|studio-worker|scientific_skill_catalog/)
+
+    // Verify aimlab_ssh bind_env & aimlab_workflow save_tool/list_tools
+    const sshTool = mock.tools.get('aimlab_ssh')!
+    const bound = (await sshTool.execute({
+      action: 'bind_env',
+      resourceId: 'local',
+      toolId: 'gpumd.md',
+      executable: '/opt/gpumd/gpumd',
+      envActivate: 'module load gpumd',
+      verifiedStatus: 'passed',
+    }, { callId: 'call_env', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal })) as { resource: any }
+    assert.equal(bound.resource.toolEnvs['gpumd.md'].executable, '/opt/gpumd/gpumd')
+    assert.equal(bound.resource.toolEnvs['gpumd.md'].verifiedStatus, 'passed')
+
+    await wfTool.execute({
+      action: 'save_tool',
+      tool: {
+        id: 'custom.rdf',
+        name: 'RDF Analyzer',
+        category: 'analysis',
+        description: 'Compute radial distribution function',
+        manual: 'Run python rdf.py traj.xyz',
+        command: 'python rdf.py',
+        inputs: [{ name: 'traj', required: true }],
+        outputs: [{ name: 'rdf.dat' }],
+        params: [],
+      },
+    }, { callId: 'call_save_tool', name: 'aimlab_workflow', arguments: {}, agent, signal: new AbortController().signal })
+    const toolList = (await wfTool.execute({ action: 'list_tools' }, {
+      callId: 'call_list_tools', name: 'aimlab_workflow', arguments: {}, agent, signal: new AbortController().signal,
+    })) as { skills: any[]; customTools: any[] }
+    assert.equal(toolList.skills.length, 6)
+    assert.ok(toolList.customTools.some((t) => t.id === 'custom.rdf'))
+
     // Submit custom local job via aimlab_job tool
     const jobTool = mock.tools.get('aimlab_job')!
     const submitted = (await jobTool.execute({
