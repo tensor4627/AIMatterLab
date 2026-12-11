@@ -21,10 +21,11 @@ export type PtySpawner = (
 const RELAY_PY = `
 import base64,fcntl,json,os,pty,selectors,signal,struct,sys,termios
 def serve(nonce):
-  sel=selectors.DefaultSelector();chs={};kids={};buf=bytearray();pfx=('__AML_R_'+nonce+'__:').encode();seq=0
+  sel=selectors.DefaultSelector();chs={};kids={};buf=bytearray();out_buf=bytearray();out_reg=False;pfx=('__AML_R_'+nonce+'__:').encode();seq=0
   def send(*m):
-    nonlocal seq;seq+=1
-    sys.stdout.buffer.write(pfx+json.dumps((seq,*m),separators=(',',':')).encode()+b':__AML_E__\\r\\n');sys.stdout.buffer.flush()
+    nonlocal seq,out_reg;seq+=1
+    out_buf.extend(pfx+json.dumps((seq,*m),separators=(',',':')).encode()+b':__AML_E__\\r\\n')
+    if not out_reg: sel.register(1,selectors.EVENT_WRITE,-1);out_reg=True
   def send_out(ch,d):
     for i in range(0,len(d),2048): send('data',ch,base64.b64encode(d[i:i+2048]).decode())
   def rsz(fd,c,r): fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',max(2,min(300,r)),max(10,min(500,c)),0,0))
@@ -39,8 +40,12 @@ def serve(nonce):
   def stop(ch,rep=True):
     row=chs.pop(ch,None)
     if not row: return
-    if not row['done']: sel.unregister(row['fd']);row['done']=True
-    os.close(row['fd'])
+    if not row['done']:
+      try: sel.unregister(row['fd'])
+      except Exception: pass
+      row['done']=True
+    try: os.close(row['fd'])
+    except OSError: pass
     if row['pid'] in kids:
       try: os.killpg(row['pid'],signal.SIGHUP)
       except OSError: pass
@@ -48,55 +53,79 @@ def serve(nonce):
   def open_ch(op,ch,args):
     reap()
     if ch in chs or len(chs)>=16: return send('error',ch,'channel_refused')
-    if op=='open':
-      pid,fd=pty.fork()
-      if pid==0:
-        rsz(0,args[0],args[1]);sh=os.environ.get('SHELL') or '/bin/sh'
-        os.execl('/bin/sh','sh','-c',args[2]) if args[2] else os.execl(sh,'-'+os.path.basename(sh))
-    else:
-      rfd,wfd=os.pipe();pid=os.fork()
-      if pid==0:
-        os.close(rfd);os.setsid()
-        with open(os.devnull,'rb') as dn: os.dup2(dn.fileno(),0)
-        os.dup2(wfd,1);os.dup2(wfd,2);os.close(wfd);os.execl('/bin/sh','sh','-c',args[0])
-      os.close(wfd);fd=rfd
-    kids[pid]=ch;os.set_blocking(fd,False)
-    chs[ch]={'pid':pid,'fd':fd,'code':None,'pty':op=='open','pend':bytearray(),'done':False}
-    sel.register(fd,selectors.EVENT_READ,ch);send('opened',ch,pid)
+    try:
+      if op=='open':
+        pid,fd=pty.fork()
+        if pid==0:
+          rsz(0,args[0],args[1]);sh=os.environ.get('SHELL') or '/bin/sh'
+          os.execl('/bin/sh','sh','-c',args[2]) if args[2] else os.execl(sh,'-'+os.path.basename(sh))
+      else:
+        rfd,wfd=os.pipe();pid=os.fork()
+        if pid==0:
+          os.close(rfd);os.setsid()
+          with open(os.devnull,'rb') as dn: os.dup2(dn.fileno(),0)
+          os.dup2(wfd,1);os.dup2(wfd,2);os.close(wfd);os.execl('/bin/sh','sh','-c',args[0])
+        os.close(wfd);fd=rfd
+      kids[pid]=ch;os.set_blocking(fd,False)
+      chs[ch]={'pid':pid,'fd':fd,'code':None,'pty':op=='open','pend':bytearray(),'done':False}
+      sel.register(fd,selectors.EVENT_READ,ch);send('opened',ch,pid)
+    except Exception as e:
+      send('error',ch,str(e))
   try:
     a=termios.tcgetattr(0);a[3]&=~(termios.ECHO|termios.ICANON);termios.tcsetattr(0,termios.TCSANOW,a)
   except Exception: pass
   os.set_blocking(0,False);sel.register(0,selectors.EVENT_READ,0);send('ready',nonce)
   while True:
     for key,_ in sel.select(0.2):
-      if key.data==0:
-        d=os.read(0,4096)
-        if not d: return
-        buf.extend(d)
-        while b'\\n' in buf:
-          ln,_,rest=buf.partition(b'\\n');buf=bytearray(rest);s=ln.strip()
-          if not s: continue
-          op,ch,*args=json.loads(s)
-          if op=='ping': send('pong',ch)
-          elif op in ('open','exec'): open_ch(op,ch,args)
-          elif ch in chs:
-            if op=='close': stop(ch)
-            elif op=='write' and chs[ch]['pty']:
-              chs[ch]['pend'].extend(base64.b64decode(args[0]));sel.modify(chs[ch]['fd'],selectors.EVENT_READ|selectors.EVENT_WRITE,ch)
-            elif op=='resize' and chs[ch]['pty']: rsz(chs[ch]['fd'],*args)
+      if key.data==-1:
+        if out_buf:
+          try: n=os.write(1,out_buf[:16384]);del out_buf[:n]
+          except BlockingIOError: pass
+          except OSError: return
+        if not out_buf and out_reg:
+          try: sel.unregister(1)
+          except Exception: pass
+          out_reg=False
+      elif key.data==0:
+        try: d=os.read(0,4096)
+        except BlockingIOError: d=None
+        except OSError: return
+        if d==b'': return
+        if d:
+          buf.extend(d)
+          while b'\\n' in buf:
+            ln,_,rest=buf.partition(b'\\n');buf=bytearray(rest);s=ln.strip()
+            if not s: continue
+            ch_cur=0
+            try:
+              op,ch_cur,*args=json.loads(s)
+              if op=='ping': send('pong',ch_cur)
+              elif op in ('open','exec'): open_ch(op,ch_cur,args)
+              elif ch_cur in chs:
+                if op=='close': stop(ch_cur)
+                elif op=='write' and chs[ch_cur]['pty']:
+                  chs[ch_cur]['pend'].extend(base64.b64decode(args[0]));sel.modify(chs[ch_cur]['fd'],selectors.EVENT_READ|selectors.EVENT_WRITE,ch_cur)
+                elif op=='resize' and chs[ch_cur]['pty']: rsz(chs[ch_cur]['fd'],*args)
+            except Exception as e:
+              try: send('error',ch_cur,str(e))
+              except Exception: pass
       else:
         ch=key.data;row=chs.get(ch)
         if not row: continue
         try:
           if row['pend']:
-            n=os.write(row['fd'],bytes(row['pend']));del row['pend'][:n]
+            n=os.write(row['fd'],bytes(row['pend'][:4096]));del row['pend'][:n]
             if not row['pend']: sel.modify(row['fd'],selectors.EVENT_READ,ch)
           else:
             d=os.read(row['fd'],4096)
             if d: send_out(ch,d)
             else: sel.unregister(row['fd']);row['done']=True;fin(ch,row)
+        except BlockingIOError:
+          pass
         except OSError:
-          sel.unregister(row['fd']);row['done']=True;fin(ch,row)
+          try: sel.unregister(row['fd'])
+          except Exception: pass
+          row['done']=True;fin(ch,row)
     reap()
 serve(sys.argv[1])
 `.trim()

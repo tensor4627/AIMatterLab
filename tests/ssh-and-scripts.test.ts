@@ -277,6 +277,24 @@ test('openWinRelay completes handoff, survives echoing PTY without false ssh_rel
     const out = await relay.exec('echo RELAY_E2E_OK; uname -s')
     assert.equal(out.exitCode, 0)
     assert.match(out.stdout, /RELAY_E2E_OK/)
+
+    // Heavy 100 KB stdout burst stress test (verifies non-blocking fd 1 queue in RELAY_PY)
+    const burst = await relay.exec("python3 -c \"print('A'*102400)\"")
+    assert.equal(burst.exitCode, 0)
+    assert.equal(burst.stdout.trim().length, 102400)
+
+    // Large 24 KB input payload stress test (verifies non-blocking write queue in POSIX_PTY_SHIM)
+    const bigInput = await relay.exec(`python3 -c "s='${'B'.repeat(24000)}'; print(len(s))"`)
+    assert.equal(bigInput.exitCode, 0)
+    assert.equal(bigInput.stdout.trim(), '24000')
+
+    // Sequential post-stress commands + health check (must stay alive cleanly)
+    for (let i = 0; i < 5; i += 1) {
+      const seqOut = await relay.exec(`echo SEQ_${i}`)
+      assert.equal(seqOut.exitCode, 0)
+      assert.equal(seqOut.stdout.trim(), `SEQ_${i}`)
+    }
+    await relay.check()
     assert.deepEqual(lostReasons, [])
   } finally {
     relay.close()

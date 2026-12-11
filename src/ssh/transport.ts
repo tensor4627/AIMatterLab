@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type {
@@ -433,6 +433,20 @@ export class SshManager {
     }
   }
 
+  private async uploadBase64ViaRelay(resourceId: string, b64: string, remoteTmp: string): Promise<void> {
+    const init = await this.exec(resourceId, `: > ${shellQuote(remoteTmp)}`, { timeoutMs: 30000 })
+    if (init.exitCode !== 0) throw new Error(`Remote temp init failed: ${init.output}`)
+    const CHUNK = 16384
+    for (let i = 0; i < b64.length; i += CHUNK) {
+      const slice = b64.slice(i, i + CHUNK)
+      const r = await this.exec(resourceId, `printf %s ${shellQuote(slice)} >> ${shellQuote(remoteTmp)}`, { timeoutMs: 30000 })
+      if (r.exitCode !== 0) {
+        await this.exec(resourceId, `rm -f ${shellQuote(remoteTmp)}`).catch(() => {})
+        throw new Error(`Remote chunked upload failed at offset ${i}: ${r.output}`)
+      }
+    }
+  }
+
   async transfer(
     resourceId: string,
     opts: { readonly direction: 'upload' | 'download'; readonly localPath: string; readonly remotePath: string },
@@ -449,12 +463,19 @@ export class SshManager {
       const st = statSync(opts.localPath)
       if (st.isDirectory()) {
         if (mode === 'win_relay') {
-          // Tar to temp buffer or stream via tar -> base64 over relay
           const tarBuf = execFileSync('tar', ['-czf', '-', '-C', opts.localPath, '.'], { maxBuffer: 32 * 1024 * 1024 })
           const b64 = tarBuf.toString('base64')
-          const cmd = `mkdir -p ${shellQuote(opts.remotePath)} && printf %s ${shellQuote(b64)} | base64 -d | tar xzf - -C ${shellQuote(opts.remotePath)}`
-          const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
-          if (r.exitCode !== 0) throw new Error(`Remote tar extract failed: ${r.output}`)
+          if (b64.length <= 12000) {
+            const cmd = `mkdir -p ${shellQuote(opts.remotePath)} && printf %s ${shellQuote(b64)} | base64 -d | tar xzf - -C ${shellQuote(opts.remotePath)}`
+            const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
+            if (r.exitCode !== 0) throw new Error(`Remote tar extract failed: ${r.output}`)
+          } else {
+            const remoteTmp = `/tmp/.aml-up-${randomUUID().slice(0, 8)}.b64`
+            await this.uploadBase64ViaRelay(resourceId, b64, remoteTmp)
+            const cmd = `mkdir -p ${shellQuote(opts.remotePath)} && base64 -d ${shellQuote(remoteTmp)} | tar xzf - -C ${shellQuote(opts.remotePath)} ; rc=$?; rm -f ${shellQuote(remoteTmp)}; exit $rc`
+            const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
+            if (r.exitCode !== 0) throw new Error(`Remote tar extract failed: ${r.output}`)
+          }
           return { ok: true, bytes: tarBuf.byteLength, method: 'relay-tar-pipe' }
         }
         const tarBuf = execFileSync('tar', ['-czf', '-', '-C', opts.localPath, '.'], { maxBuffer: 64 * 1024 * 1024 })
@@ -469,9 +490,17 @@ export class SshManager {
       const fileBuf = readFileSync(opts.localPath)
       if (mode === 'win_relay') {
         const b64 = fileBuf.toString('base64')
-        const cmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && printf %s ${shellQuote(b64)} | base64 -d > ${shellQuote(opts.remotePath)}`
-        const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
-        if (r.exitCode !== 0) throw new Error(`Remote file write failed: ${r.output}`)
+        if (b64.length <= 12000) {
+          const cmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && printf %s ${shellQuote(b64)} | base64 -d > ${shellQuote(opts.remotePath)}`
+          const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
+          if (r.exitCode !== 0) throw new Error(`Remote file write failed: ${r.output}`)
+        } else {
+          const remoteTmp = `/tmp/.aml-up-${randomUUID().slice(0, 8)}.b64`
+          await this.uploadBase64ViaRelay(resourceId, b64, remoteTmp)
+          const cmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && base64 -d ${shellQuote(remoteTmp)} > ${shellQuote(opts.remotePath)} ; rc=$?; rm -f ${shellQuote(remoteTmp)}; exit $rc`
+          const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
+          if (r.exitCode !== 0) throw new Error(`Remote file write failed: ${r.output}`)
+        }
         return { ok: true, bytes: fileBuf.byteLength, method: 'relay-base64' }
       }
       const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)

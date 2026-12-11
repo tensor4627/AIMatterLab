@@ -46,19 +46,39 @@ pid,fd=pty.fork()
 if pid==0: os.execvp(cmd[0],cmd)
 fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',rows,cols,0,0))
 sel=selectors.DefaultSelector();os.set_blocking(fd,False);os.set_blocking(0,False)
-sel.register(fd,selectors.EVENT_READ,1);sel.register(0,selectors.EVENT_READ,0)
+to_pty=bytearray();fd_m=selectors.EVENT_READ
+sel.register(fd,fd_m,1);sel.register(0,selectors.EVENT_READ,0)
+def write_all(f,d):
+  mv=memoryview(d)
+  while mv:
+    n=os.write(f,mv)
+    mv=mv[n:]
 while True:
-  for k,_ in sel.select():
+  for k,ev in sel.select():
     if k.data==1:
-      try: d=os.read(fd,4096)
-      except OSError: d=b''
-      if not d: _,st=os.waitpid(pid,0);sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1)
-      os.write(1,d)
+      if ev&selectors.EVENT_READ:
+        try: d=os.read(fd,4096)
+        except BlockingIOError: d=None
+        except OSError: d=b''
+        if d==b'': _,st=os.waitpid(pid,0);sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1)
+        if d: write_all(1,d)
+      if ev&selectors.EVENT_WRITE and to_pty:
+        try: n=os.write(fd,to_pty[:4096]);del to_pty[:n]
+        except BlockingIOError: pass
+        except OSError: to_pty.clear()
+        if not to_pty and fd_m!=selectors.EVENT_READ:
+          fd_m=selectors.EVENT_READ;sel.modify(fd,fd_m,1)
     else:
       try: d=os.read(0,4096)
+      except BlockingIOError: d=None
       except OSError: d=b''
-      if not d: break
-      os.write(fd,d)
+      if d==b'':
+        try: sel.unregister(0)
+        except Exception: pass
+      elif d:
+        to_pty.extend(d)
+        if fd_m!=(selectors.EVENT_READ|selectors.EVENT_WRITE):
+          fd_m=selectors.EVENT_READ|selectors.EVENT_WRITE;sel.modify(fd,fd_m,1)
 `.trim()
 
 export function buildWslPtyArgs(cols: number, rows: number, remoteCmdArgs: readonly string[]): string[] {
