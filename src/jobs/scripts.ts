@@ -1,5 +1,5 @@
 import type { JobNodeState, JobStatus, PluginSettings, ResourceRecord, SchedulerKind } from '../shared/types.ts'
-import { shellQuote } from '../ssh/transport.ts'
+import { remotePathQuote, shellQuote } from '../ssh/transport.ts'
 
 export function resolveSchedulerDefaults(
   resource: ResourceRecord,
@@ -60,13 +60,16 @@ export function buildSlurmHeader(opts: {
   readonly defaults?: ResourceRecord['schedulerDefaults']
 }): string {
   const d = opts.defaults
+  // The submit command has already entered the run directory. Scheduler
+  // directives do not expand a home-relative path such as ~/aimatterlab.
+  const workDir = opts.workDir.startsWith('/') ? opts.workDir : '.'
   const lines = [
     '#!/usr/bin/env bash',
     `#SBATCH --job-name=${opts.jobName}`,
     `#SBATCH --comment=aimlab:${opts.attemptId}`,
-    `#SBATCH --chdir=${opts.workDir}`,
-    `#SBATCH --output=${opts.workDir}/stdout.log`,
-    `#SBATCH --error=${opts.workDir}/stderr.log`,
+    `#SBATCH --chdir=${workDir}`,
+    `#SBATCH --output=${workDir}/stdout.log`,
+    `#SBATCH --error=${workDir}/stderr.log`,
   ]
   if (d?.partition) lines.push(`#SBATCH --partition=${d.partition}`)
   if (d?.account) lines.push(`#SBATCH --account=${d.account}`)
@@ -82,12 +85,13 @@ export function buildLsfHeader(opts: {
   readonly defaults?: ResourceRecord['schedulerDefaults']
 }): string {
   const d = opts.defaults
+  const workDir = opts.workDir.startsWith('/') ? opts.workDir : '.'
   const lines = [
     '#!/usr/bin/env bash',
     `#BSUB -J aimlab_${opts.attemptId}`,
-    `#BSUB -cwd ${opts.workDir}`,
-    `#BSUB -o ${opts.workDir}/stdout.log`,
-    `#BSUB -e ${opts.workDir}/stderr.log`,
+    `#BSUB -cwd ${workDir}`,
+    `#BSUB -o ${workDir}/stdout.log`,
+    `#BSUB -e ${workDir}/stderr.log`,
   ]
   if (d?.queue) lines.push(`#BSUB -q ${d.queue}`)
   if (d?.walltime) lines.push(`#BSUB -W ${d.walltime}`)
@@ -118,7 +122,11 @@ export function buildBatchedDagSubmitCommand(
         ? `--dependency=afterok:${parentIndices.map((idx) => `$JID_${idx}`).join(':')}`
         : ''
       lines.push(
-        `JID_${i}=$(cd ${shellQuote(entry.workDir)} && sbatch --parsable ${depFlag} ${shellQuote(entry.scriptName)} | cut -d';' -f1)`,
+        // Capture sbatch before parsing so a successful parser cannot mask a
+        // failed submission and let downstream jobs run without a dependency.
+        `OUT_${i}=$(cd ${remotePathQuote(entry.workDir)} && sbatch --parsable ${depFlag} ${shellQuote(entry.scriptName)})`,
+        `JID_${i}=\${OUT_${i}%%;*}`,
+        `case "$JID_${i}" in ''|*[!0-9]*) printf '%s\\n' 'Invalid Slurm job receipt' >&2; exit 1;; esac`,
       )
     })
     const pairs = entries.map((e, i) => `"${e.nodeId}":"'"$JID_${i}"'"`).join(',')
@@ -136,7 +144,7 @@ export function buildBatchedDagSubmitCommand(
       const depExpr = parentIndices.map((idx) => `done($JID_${idx})`).join(' && ')
       const depFlag = depExpr ? `-w "${depExpr}"` : ''
       lines.push(
-        `OUT_${i}=$(cd ${shellQuote(entry.workDir)} && bsub ${depFlag} < ${shellQuote(entry.scriptName)})`,
+        `OUT_${i}=$(cd ${remotePathQuote(entry.workDir)} && bsub ${depFlag} < ${shellQuote(entry.scriptName)})`,
         `JID_${i}=$(printf '%s' "$OUT_${i}" | sed -n 's/.*Job <\\([0-9]*\\)>.*/\\1/p')`,
         `test -n "$JID_${i}"`,
       )
@@ -150,7 +158,7 @@ export function buildBatchedDagSubmitCommand(
   const lines = [
     'set -e',
     'nohup bash -c ' + shellQuote(
-      entries.map((e) => `(cd ${shellQuote(e.workDir)} && bash ${shellQuote(e.scriptName)} > stdout.log 2> stderr.log)`).join(' && '),
+      entries.map((e) => `(cd ${remotePathQuote(e.workDir)} && bash ${shellQuote(e.scriptName)} > stdout.log 2> stderr.log)`).join(' && '),
     ) + ' >/dev/null 2>&1 &',
     'PID=$!',
   ]
@@ -189,7 +197,7 @@ export function buildBatchedPollCommand(
   parts.push('echo "===EXITS==="')
   for (const n of nodes) {
     parts.push(
-      `if [ -f ${shellQuote(n.workDir + '/.aimlab-exit.json')} ]; then printf "%s|" ${shellQuote(n.nodeId)}; cat ${shellQuote(n.workDir + '/.aimlab-exit.json')}; fi`,
+      `if [ -f ${remotePathQuote(n.workDir + '/.aimlab-exit.json')} ]; then printf "%s|" ${shellQuote(n.nodeId)}; cat ${remotePathQuote(n.workDir + '/.aimlab-exit.json')}; fi`,
     )
   }
   return parts.join('\n')
@@ -248,15 +256,16 @@ export function parseBatchedPollOutput(
     }
   }
 
-  const exitByNode = new Map<string, { exitCode: number; startedAt?: string; finishedAt?: string }>()
+  const exitByNode = new Map<string, { attemptId: string; exitCode: number; startedAt?: string; finishedAt?: string }>()
   for (const line of sections.EXITS ?? []) {
     const sep = line.indexOf('|')
     if (sep <= 0) continue
     const nodeId = line.slice(0, sep)
     try {
-      const parsed = JSON.parse(line.slice(sep + 1)) as { exitCode?: number; startedAt?: string; finishedAt?: string }
-      if (typeof parsed.exitCode === 'number') {
+      const parsed = JSON.parse(line.slice(sep + 1)) as { attemptId?: string; exitCode?: number; startedAt?: string; finishedAt?: string }
+      if (typeof parsed.attemptId === 'string' && typeof parsed.exitCode === 'number' && Number.isInteger(parsed.exitCode)) {
         exitByNode.set(nodeId, {
+          attemptId: parsed.attemptId,
           exitCode: parsed.exitCode,
           startedAt: parsed.startedAt,
           finishedAt: parsed.finishedAt,
@@ -306,7 +315,7 @@ export function parseBatchedPollOutput(
   const updates = new Map<string, ParsedPollNodeUpdate>()
   for (const node of nodes) {
     const exitInfo = exitByNode.get(node.nodeId)
-    if (exitInfo) {
+    if (exitInfo?.attemptId === node.attemptId) {
       updates.set(node.nodeId, {
         status: exitInfo.exitCode === 0 ? 'completed' : 'failed',
         exitCode: exitInfo.exitCode,
@@ -392,7 +401,7 @@ export function parseReconcileOutput(
           startedAt?: string
           finishedAt?: string
         }
-        if (typeof parsed.exitCode === 'number' && (!parsed.attemptId || parsed.attemptId === attemptId)) {
+        if (typeof parsed.exitCode === 'number' && Number.isInteger(parsed.exitCode) && parsed.attemptId === attemptId) {
           result.status = parsed.exitCode === 0 ? 'completed' : 'failed'
           result.exitCode = parsed.exitCode
           result.startedAt = parsed.startedAt

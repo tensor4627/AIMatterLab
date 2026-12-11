@@ -1,14 +1,15 @@
 import xtermCss from '@xterm/xterm/css'
 import { dismissAlert, getStoreSnapshot, subscribeStore } from './api.ts'
+import { AimlabComposerPill, PILL_LOCALE, pillDictionaries } from './composer-pill.ts'
 import { ConnectionsView } from './connections-view.ts'
 import { FlowView } from './flow-view.ts'
 import { JobsView } from './jobs-view.ts'
 import { h, React, type ClientContext } from './runtime.ts'
-import { AimlabBundleConfig, AimlabComposerPill, AimlabMainPage, AimlabSidebarIcon } from './settings-view.ts'
+import { AimlabBundleConfig, AimlabMainPage, AimlabSidebarIcon } from './settings-view.ts'
 import { AIMLAB_CSS } from './styles.ts'
 
 export const name = 'aimatterlab-client'
-export const inject = ['slots'] as const
+export const inject = ['slots', 'locale'] as const
 
 const STYLE_ID = 'aimatterlab/client.css'
 
@@ -119,9 +120,17 @@ function AimlabComposerDisclosure({ session }: { readonly session?: { readonly r
       'data-aml-composer-disclosure': expanded ? 'expanded' : 'collapsed',
       'aria-expanded': expanded,
       'aria-label': expanded ? '收起对话栏' : session?.running ? '展开对话栏 · 运行中' : '展开对话栏',
-      onClick: () => {
+      onClick: (event: { readonly detail: number }) => {
         pinned.current = !expanded
         setExpanded(!expanded)
+        if (!expanded && event.detail === 0) {
+          const seat = btn?.closest('[data-composer-seat]')
+          window.requestAnimationFrame(() => {
+            if (document.activeElement === btn || document.activeElement === document.body) {
+              seat?.querySelector<HTMLElement>('[data-composer-card] textarea, [data-composer-card] [contenteditable="true"]')?.focus({ preventScroll: true })
+            }
+          })
+        }
       },
     },
     h('span', { className: 'aml-composer-chevron', 'aria-hidden': true }),
@@ -129,7 +138,7 @@ function AimlabComposerDisclosure({ session }: { readonly session?: { readonly r
 }
 
 export function apply(ctx: ClientContext): void {
-  const disposers: Array<() => void> = [injectStylesheet()]
+  const disposers: Array<() => void> = [injectStylesheet(), ctx.locale.register(PILL_LOCALE, pillDictionaries)]
 
   // 1. Sidebar entry + main settings page (like CodeRuler)
   disposers.push(
@@ -163,7 +172,7 @@ export function apply(ctx: ClientContext): void {
           name: 'conversation.input.left',
           id: 'aimlab-quick-pill',
           order: 110,
-          inject: () => ({ ctx }),
+          locale: PILL_LOCALE,
         },
         AimlabComposerPill,
       ),

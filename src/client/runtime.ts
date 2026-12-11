@@ -10,6 +10,7 @@ export interface SlotRegistrationOptions {
   readonly key?: string
   readonly order?: number
   readonly label?: string | (() => string)
+  readonly locale?: string
   readonly inject?: (...args: any[]) => Record<string, unknown>
 }
 
@@ -26,6 +27,9 @@ export interface ClientSessionsService {
 
 export interface ClientContext {
   readonly slots: ClientSlotsService
+  readonly locale: {
+    register(namespace: string, dictionaries: Record<'zh' | 'en', Record<string, string>>): () => void
+  }
   readonly sessions?: ClientSessionsService
   readonly layout?: {
     selectPanel?(panelId: string): void

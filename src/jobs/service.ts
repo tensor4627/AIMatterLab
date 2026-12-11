@@ -15,7 +15,7 @@ import type {
 } from '../shared/types.ts'
 import type { StateDatabase } from '../storage/db.ts'
 import { isActiveJobStatus } from '../storage/db.ts'
-import { shellQuote, type SshManager } from '../ssh/transport.ts'
+import { remotePathQuote, shellQuote, type SshManager } from '../ssh/transport.ts'
 import { topoSortNodes } from '../workflows/concrete-sync.ts'
 import {
   buildBatchedDagSubmitCommand,
@@ -350,6 +350,7 @@ export class JobService {
       resourceId: resource.id,
       scheduler: resource.scheduler,
       attemptId,
+      command,
       localDir,
       remoteDir,
       status: 'submitting',
@@ -426,11 +427,16 @@ export class JobService {
     preCommands?: readonly string[],
   ): Promise<JobRecord> {
     const now = new Date().toISOString()
-    const scriptName = this.writeNodeExecutionScript(node, resource, command, this.db.getSettings(), {
-      envActivate,
-      preCommands,
-      biasValidation,
-    })
+    let scriptName: string
+    try {
+      scriptName = this.writeNodeExecutionScript(node, resource, command, this.db.getSettings(), {
+        envActivate,
+        preCommands,
+        biasValidation,
+      })
+    } catch (err) {
+      return this.recordSubmissionError(job, [node.nodeId], false, err)
+    }
 
     if (resource.kind === 'local') {
       const pid = this.spawnDetachedLocal(node.localDir, command, node.attemptId)
@@ -451,11 +457,14 @@ export class JobService {
 
     const remoteDir = node.remoteDir!
 
+    let dispatched = false
     try {
       await this.ssh.transfer(resource.id, { direction: 'upload', localPath: node.localDir, remotePath: remoteDir })
+      if (this.isDeleted(job.id) || this.db.getJob(job.id)?.status === 'cancelled') return this.db.getJob(job.id) ?? job
       const submitCmd = buildBatchedDagSubmitCommand(resource.scheduler, [
         { nodeId: node.nodeId, workDir: remoteDir, scriptName, parentNodeIds: [] },
       ])
+      dispatched = true
       const res = await this.ssh.exec(resource.id, submitCmd, { timeoutMs: 45000 })
       if (res.exitCode !== 0) throw new Error(res.output || `Submit exited ${res.exitCode}`)
       const parsed = JSON.parse(res.stdout.trim()) as Record<string, string>
@@ -479,21 +488,29 @@ export class JobService {
         updatedAt: new Date().toISOString(),
       }, job)
     } catch (err) {
-      if (this.isDeleted(job.id)) {
-        return job
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const nextNode: JobNodeState = { ...node, status: 'unknown', errorSummary: msg }
-      return this.saveAndEmit({
-        ...job,
-        status: 'unknown',
-        needsAttention: true,
-        errorSummary: msg,
-        nodes: job.nodes.map((n) => (n.nodeId === node.nodeId ? nextNode : n)),
-        lastObservedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      }, job)
+      return this.recordSubmissionError(job, [node.nodeId], dispatched, err)
     }
+  }
+
+  private recordSubmissionError(job: JobRecord, nodeIds: readonly string[], dispatched: boolean, err: unknown): JobRecord {
+    const current = this.db.getJob(job.id)
+    if (this.isDeleted(job.id) || current?.status === 'cancelled') return current ?? job
+    const before = current ?? job
+    const detail = err instanceof Error ? err.message : String(err)
+    const errorSummary = dispatched ? `提交回执待核对：${detail}` : `提交前准备或上传失败，未调用调度提交：${detail}`
+    const status: JobStatus = dispatched ? 'unknown' : 'failed'
+    const nodes: JobNodeState[] = before.nodes.map((n) => nodeIds.includes(n.nodeId) ? { ...n, status, errorSummary } : n)
+    const now = new Date().toISOString()
+    return this.saveAndEmit({
+      ...before,
+      status: aggregateWorkflowJobStatus(nodes).status,
+      needsAttention: true,
+      errorHandled: false,
+      errorSummary,
+      nodes,
+      lastObservedAt: now,
+      updatedAt: now,
+    }, before)
   }
 
   private async submitWorkflowJob(
@@ -574,32 +591,34 @@ export class JobService {
       }
 
       const settings = this.db.getSettings()
-      const submitEntries = ordered.map((n, i) => {
-        const st = nodeStates[i]
-        const envBinding = primaryRes.toolEnvs[n.toolId]
-        const incomingArtifactCmds = wf.edges
-          .filter((e) => e.toNodeId === n.id && e.artifactName?.trim())
-          .map((e) => {
-            const art = e.artifactName!.trim()
-            const src = `../${e.fromNodeId}/${art}`
-            return `if [ -e ${shellQuote(src)} ]; then ln -sf ${shellQuote(src)} ${shellQuote(art)}; fi`
-          })
-        const scriptName = this.writeNodeExecutionScript(st, primaryRes, n.command, settings, {
-          envActivate: envBinding?.envActivate,
-          preCommands: incomingArtifactCmds,
-          biasValidation: n.biasValidation,
-        })
-        return {
-          nodeId: n.id,
-          workDir: st.remoteDir!,
-          scriptName,
-          parentNodeIds: parentMap.get(n.id) ?? [],
-        }
-      })
-
+      let dispatched = false
       try {
+        const submitEntries = ordered.map((n, i) => {
+          const st = nodeStates[i]
+          const envBinding = primaryRes.toolEnvs[n.toolId]
+          const incomingArtifactCmds = wf.edges
+            .filter((e) => e.toNodeId === n.id && e.artifactName?.trim())
+            .map((e) => {
+              const art = e.artifactName!.trim()
+              const src = `../${e.fromNodeId}/${art}`
+              return `if [ -e ${shellQuote(src)} ]; then ln -sf ${shellQuote(src)} ${shellQuote(art)}; fi`
+            })
+          const scriptName = this.writeNodeExecutionScript(st, primaryRes, n.command, settings, {
+            envActivate: envBinding?.envActivate,
+            preCommands: incomingArtifactCmds,
+            biasValidation: n.biasValidation,
+          })
+          return {
+            nodeId: n.id,
+            workDir: st.remoteDir!,
+            scriptName,
+            parentNodeIds: parentMap.get(n.id) ?? [],
+          }
+        })
         await this.ssh.transfer(primaryRes.id, { direction: 'upload', localPath: runRoot, remotePath: job.remoteDir! })
+        if (this.isDeleted(job.id) || this.db.getJob(job.id)?.status === 'cancelled') return this.db.getJob(job.id) ?? job
         const submitCmd = buildBatchedDagSubmitCommand(primaryRes.scheduler, submitEntries)
+        dispatched = true
         const res = await this.ssh.exec(primaryRes.id, submitCmd, { timeoutMs: 60000 })
         if (res.exitCode !== 0) throw new Error(res.output || `DAG submit exited ${res.exitCode}`)
         const idMap = JSON.parse(res.stdout.trim()) as Record<string, string>
@@ -618,24 +637,14 @@ export class JobService {
           ...job,
           schedulerJobId: idMap[ordered[0].id],
           status: agg.status,
+          needsAttention: agg.status === 'unknown',
+          errorSummary: agg.errorSummary,
           nodes: nextNodes,
           lastObservedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         }, job)
       } catch (err) {
-        if (this.isDeleted(job.id)) {
-          return job
-        }
-        const msg = err instanceof Error ? err.message : String(err)
-        return this.saveAndEmit({
-          ...job,
-          status: 'unknown',
-          needsAttention: true,
-          errorSummary: msg,
-          nodes: nodeStates.map((ns) => ({ ...ns, status: 'unknown', errorSummary: msg })),
-          lastObservedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }, job)
+        return this.recordSubmissionError(job, nodeStates.map((n) => n.nodeId), dispatched, err)
       }
     }
 
@@ -705,7 +714,14 @@ export class JobService {
       const res = this.db.getResource(nodeState.resourceId)
       if (!res) continue
       const envBinding = res.toolEnvs[wfNode.toolId]
-      const preCommands = await this.stageIncomingArtifacts(curJob, wf, nodeState, res)
+      let preCommands: string[]
+      try {
+        preCommands = await this.stageIncomingArtifacts(curJob, wf, nodeState, res)
+      } catch (err) {
+        curJob = this.recordSubmissionError(curJob, [nodeState.nodeId], false, err)
+        continue
+      }
+      if (this.isDeleted(curJob.id) || this.db.getJob(curJob.id)?.status === 'cancelled') return this.db.getJob(curJob.id) ?? curJob
       curJob = await this.dispatchSingleNode(
         curJob,
         nodeState,
@@ -782,7 +798,8 @@ export class JobService {
             const exitPath = join(node.localDir, '.aimlab-exit.json')
             if (existsSync(exitPath)) {
               try {
-                const parsed = JSON.parse(readFileSync(exitPath, 'utf8')) as { exitCode: number; startedAt?: string; finishedAt?: string }
+                const parsed = JSON.parse(readFileSync(exitPath, 'utf8')) as { attemptId?: string; exitCode: number; startedAt?: string; finishedAt?: string }
+                if (parsed.attemptId !== node.attemptId || !Number.isInteger(parsed.exitCode)) continue
                 nextNodes[i] = {
                   ...node,
                   status: parsed.exitCode === 0 ? 'completed' : 'failed',
@@ -999,8 +1016,8 @@ export class JobService {
         }
         if (!node.remoteDir) continue
         const cmd = res.scheduler === 'slurm'
-          ? `squeue -h -o "%i|%T|%k" 2>/dev/null | grep ${shellQuote(node.attemptId)} || true; sacct -n -P -X -o JobID,State,ExitCode,Comment 2>/dev/null | grep ${shellQuote(node.attemptId)} || true; cat ${shellQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
-          : `bjobs -noheader -J ${shellQuote('aimlab_' + node.attemptId)} -o "jobid stat" 2>/dev/null || true; cat ${shellQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
+          ? `squeue -h -o "%i|%T|%k" 2>/dev/null | grep ${shellQuote(node.attemptId)} || true; sacct -n -P -X -o JobID,State,ExitCode,Comment 2>/dev/null | grep ${shellQuote(node.attemptId)} || true; cat ${remotePathQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
+          : `bjobs -noheader -J ${shellQuote('aimlab_' + node.attemptId)} -o "jobid stat" 2>/dev/null || true; cat ${remotePathQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
         const out = await this.ssh.exec(res.id, cmd, { timeoutMs: 20000 }).catch(() => null)
         if (out) {
           const match = parseReconcileOutput(res.scheduler, out.stdout, node.attemptId)
@@ -1025,23 +1042,35 @@ export class JobService {
       return this.db.getJob(jobId)!
     }
 
-    // retry from failed/unknown node
-    const targetNode = nodeId ? job.nodes.find((n) => n.nodeId === nodeId) : job.nodes.find((n) => n.status === 'failed' || n.status === 'unknown')
-    if (!targetNode) throw new Error('No failed or target node found to retry')
+    // A missing scheduler receipt cannot authorize another submit. Only an
+    // observed failure (including failure before dispatch) permits a retry.
+    const targetNode = nodeId ? job.nodes.find((n) => n.nodeId === nodeId) : job.nodes.find((n) => n.status === 'failed')
+    if (targetNode?.status === 'unknown' || (!targetNode && job.status === 'unknown')) {
+      throw new Error('提交回执待核对；请先查询调度器队列和退出记录，不能重试状态未知的节点。')
+    }
+    if (targetNode?.status !== 'failed') throw new Error('只有明确失败的节点可以重试。')
     const res = this.db.getResource(targetNode.resourceId)
     if (!res) throw new Error(`Resource not found: ${targetNode.resourceId}`)
     const wf = job.workflowId ? this.db.getWorkflow(job.workflowId) : null
     const wfNode = wf?.nodes.find((n) => n.id === targetNode.nodeId)
-    const command = wfNode?.command || 'bash run.sh'
+    if (wf?.edges.some((e) => e.toNodeId === targetNode.nodeId && !job.nodes.some((n) => n.nodeId === e.fromNodeId && n.status === 'completed'))) {
+      throw new Error('请先完成此节点的上游作业，再重试该节点。')
+    }
+    const command = wfNode?.command ?? targetNode.command
+    if (!command) throw new Error('旧记录未保留原始命令；请核对原输入后发起新的作业。')
     const resetNode: JobNodeState = {
       ...targetNode,
       attemptId: `att-${randomUUID().slice(0, 12)}`,
       status: 'submitting',
+      schedulerJobId: undefined,
       errorSummary: undefined,
       exitCode: undefined,
+      startedAt: undefined,
+      finishedAt: undefined,
     }
     const updated = this.saveAndEmit({
       ...job,
+      schedulerJobId: targetNode.nodeId === job.nodes[0]?.nodeId ? undefined : job.schedulerJobId,
       status: 'submitting',
       needsAttention: false,
       errorHandled: false,
@@ -1049,7 +1078,14 @@ export class JobService {
       nodes: job.nodes.map((n) => (n.nodeId === targetNode.nodeId ? resetNode : n)),
       updatedAt: now,
     })
-    return this.dispatchSingleNode(updated, resetNode, res, command, res.toolEnvs[targetNode.toolId]?.envActivate, wfNode?.biasValidation)
+    let preCommands: string[] | undefined
+    try {
+      if (wf && wfNode) preCommands = await this.stageIncomingArtifacts(updated, wf, resetNode, res)
+    } catch (err) {
+      return this.recordSubmissionError(updated, [resetNode.nodeId], false, err)
+    }
+    if (this.isDeleted(job.id) || this.db.getJob(job.id)?.status === 'cancelled') return this.db.getJob(job.id) ?? updated
+    return this.dispatchSingleNode(updated, resetNode, res, command, res.toolEnvs[targetNode.toolId]?.envActivate, wfNode?.biasValidation, preCommands)
   }
 
   async inspectLogs(jobId: string, nodeId?: string, tailLines = 200): Promise<{
@@ -1085,7 +1121,7 @@ export class JobService {
       }
     }
 
-    const dir = shellQuote(node.remoteDir)
+    const dir = remotePathQuote(node.remoteDir)
     const cmd = [
       'echo "===STDOUT==="',
       `tail -n ${Math.max(10, Math.min(2000, tailLines))} ${dir}/stdout.log 2>/dev/null || true`,
@@ -1120,7 +1156,7 @@ export class JobService {
       if (!existsSync(abs)) throw new Error(`Output file not found: ${cleanName}`)
       rawText = readFileSync(abs, 'utf8')
     } else {
-      const remoteFile = shellQuote(`${node.remoteDir}/${cleanName}`)
+      const remoteFile = remotePathQuote(`${node.remoteDir}/${cleanName}`)
       const awkCmd = `total=$(wc -l < ${remoteFile} 2>/dev/null || echo 0); step=$(( total / ${maxPoints} + 1 )); awk -v s="$step" 'NR==1 || NR%s==0' ${remoteFile}`
       const out = await this.ssh.exec(res.id, awkCmd, { timeoutMs: 20000 })
       if (out.exitCode !== 0) throw new Error(out.output || `Failed to read ${cleanName}`)

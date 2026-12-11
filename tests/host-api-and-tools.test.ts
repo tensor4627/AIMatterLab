@@ -14,15 +14,17 @@ import type {
   DshToolDefinition,
 } from '../src/host/dsh-types.ts'
 import { apply as applyHost } from '../src/host/index.ts'
+import { StateDatabase } from '../src/storage/db.ts'
 
-function createMockContext() {
+function createMockContext({ withConnection = true } = {}) {
   const commands = new Map<string, DshCommandDefinition>()
   const tools = new Map<string, DshToolDefinition>()
   const skillFactories: Array<() => DshSkillProvider> = []
   const routes: Array<{ kind: string; path: string; handler: (req: any, res: any) => Promise<void> | void }> = []
-  const promptSections: Array<{ name: string; text: unknown }> = []
+  const promptContexts: Parameters<NonNullable<DshPluginContext['systemPrompt']>['context']>[0][] = []
   const disposeCallbacks: Array<() => void> = []
   let authRejection: 401 | 403 | undefined
+  let principalKind = 'owner'
 
   const ctx: DshPluginContext = {
     commands: {
@@ -47,8 +49,8 @@ function createMockContext() {
       get: (s) => s.header.cwd || process.cwd(),
     },
     systemPrompt: {
-      section(def) {
-        promptSections.push(def)
+      context(def) {
+        promptContexts.push(def)
         return () => {}
       },
     },
@@ -58,9 +60,12 @@ function createMockContext() {
         return () => {}
       },
     },
-    connection: {
+    connection: withConnection ? {
       requestRejection: () => authRejection,
-    },
+      admit: () => authRejection === undefined
+        ? { peer: { principal: { kind: principalKind } } }
+        : { rejection: authRejection },
+    } : undefined,
     on(_event, fn) {
       disposeCallbacks.push(fn)
       return () => {}
@@ -73,8 +78,9 @@ function createMockContext() {
     tools,
     skillFactories,
     routes,
-    promptSections,
+    promptContexts,
     setAuthRejection: (code?: 401 | 403) => { authRejection = code },
+    setPrincipalKind: (kind: string) => { principalKind = kind },
     dispose: () => { for (const fn of disposeCallbacks) fn() },
   }
 }
@@ -105,6 +111,126 @@ async function invokeHttp(
   return { statusCode, headers, body: outText, json: () => JSON.parse(outText) as Record<string, any> }
 }
 
+test('Session mode is owner-only, off by default, and refreshes guidance per session', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'aml-mode-'))
+  const prevDataDir = process.env.AIMLAB_DATA_DIR
+  process.env.AIMLAB_DATA_DIR = tmpDir
+  const request = (mock: ReturnType<typeof createMockContext>, method: string, sessionId: string, enabled?: unknown) =>
+    method === 'GET'
+      ? invokeHttp(mock.routes, method, `/aimlab/mode?sessionId=${encodeURIComponent(sessionId)}`)
+      : invokeHttp(mock.routes, method, '/aimlab/mode', { sessionId, enabled })
+  const assembleFor = (sessionId: string) => ({ agent: { id: sessionId, session: { id: sessionId, header: { id: sessionId } } } })
+  const sessionA = 'test-session-A'
+  const sessionB = 'test-session-B'
+
+  const mock = createMockContext()
+  const reloaded = createMockContext()
+  const noConnection = createMockContext({ withConnection: false })
+  try {
+    applyHost(noConnection.ctx)
+    assert.deepEqual(noConnection.routes, [], 'must not mount HTTP routes without Connection')
+    noConnection.dispose()
+
+    applyHost(mock.ctx)
+    const [context] = mock.promptContexts
+    assert.equal(context.name, 'aimatterlab-context')
+    assert.equal(context.required, true, 'must survive host suppression of optional runtime context')
+    assert.equal(context.interpolate, false)
+    assert.equal(context.text({}), '')
+    assert.equal(context.text(assembleFor(sessionA)), '')
+    const initial = await request(mock, 'GET', sessionA)
+    assert.equal(initial.statusCode, 200)
+    assert.equal(initial.headers['cache-control'], 'no-store')
+    assert.deepEqual(initial.json(), { enabled: false })
+
+    for (const code of [401, 403] as const) {
+      mock.setAuthRejection(code)
+      assert.equal((await request(mock, 'GET', sessionA)).statusCode, code)
+      assert.equal((await request(mock, 'POST', sessionA, true)).statusCode, code)
+    }
+    mock.setAuthRejection(undefined)
+    mock.setPrincipalKind('viewer')
+    assert.equal((await request(mock, 'GET', sessionA)).statusCode, 403)
+    assert.equal((await request(mock, 'POST', sessionA, true)).statusCode, 403)
+    mock.setPrincipalKind('owner')
+    assert.deepEqual((await request(mock, 'GET', sessionA)).json(), { enabled: false })
+
+    const enable = await request(mock, 'POST', sessionA, true)
+    assert.equal(enable.statusCode, 200)
+    assert.deepEqual(enable.json(), { enabled: true })
+    assert.deepEqual((await request(mock, 'GET', sessionA)).json(), { enabled: true })
+    const enabledText = context.text(assembleFor(sessionA))
+    for (const expected of ['SPEC.md', 'docs/DEVELOPMENT.md', '严禁生造', '不输出防御性声明', '当前运行态摘要']) {
+      assert.ok(enabledText.includes(expected), `Missing runtime guidance: ${expected}`)
+    }
+    assert.equal(context.text(assembleFor(sessionB)), '')
+    assert.deepEqual((await request(mock, 'GET', sessionB)).json(), { enabled: false })
+    assert.equal((await request(mock, 'POST', sessionA, 'false')).statusCode, 400)
+    assert.equal((await request(mock, 'POST', sessionA)).statusCode, 400)
+    assert.equal((await request(mock, 'POST', ' ', true)).statusCode, 400)
+    assert.equal((await request(mock, 'GET', '\0')).statusCode, 400)
+    assert.equal((await invokeHttp(mock.routes, 'GET', '/aimlab/mode')).statusCode, 400)
+
+    mock.dispose()
+    applyHost(reloaded.ctx)
+    assert.deepEqual((await request(reloaded, 'GET', sessionA)).json(), { enabled: true })
+    assert.deepEqual((await request(reloaded, 'POST', sessionB, true)).json(), { enabled: true })
+    assert.deepEqual((await request(reloaded, 'POST', sessionA, false)).json(), { enabled: false })
+    const [reloadedContext] = reloaded.promptContexts
+    assert.equal(reloadedContext.text(assembleFor(sessionA)), '')
+    assert.match(reloadedContext.text(assembleFor(sessionB)), /当前运行态摘要/)
+    assert.deepEqual((await request(reloaded, 'GET', sessionA)).json(), { enabled: false })
+    assert.deepEqual([...reloaded.tools.keys()], ['aimlab_workflow', 'aimlab_job', 'aimlab_ssh'])
+    assert.equal(reloaded.commands.has('aimlab'), true)
+  } finally {
+    noConnection.dispose()
+    mock.dispose()
+    reloaded.dispose()
+    if (prevDataDir === undefined) delete process.env.AIMLAB_DATA_DIR
+    else process.env.AIMLAB_DATA_DIR = prevDataDir
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('GET /aimlab/jobs optionally filters by session without narrowing the global list', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'aml-jobs-api-'))
+  const prevDataDir = process.env.AIMLAB_DATA_DIR
+  process.env.AIMLAB_DATA_DIR = tmpDir
+  const mock = createMockContext()
+  try {
+    const db = new StateDatabase(tmpDir)
+    const now = '2026-12-11T00:00:00.000Z'
+    try {
+      for (const sessionId of ['job-session-A', 'job-session-B']) {
+        db.upsertJob({
+          id: `job-in-${sessionId}`, attemptId: `attempt-${sessionId}`, sessionId, kind: 'single',
+          title: `Job in ${sessionId}`, resourceId: 'local', scheduler: 'direct', status: 'completed',
+          localDir: tmpDir, nodes: [], submittedAt: now, updatedAt: now, lastObservedAt: now,
+          needsAttention: false, errorHandled: false, lastViewedAt: null,
+        })
+      }
+    } finally {
+      db.close()
+    }
+    applyHost(mock.ctx)
+    const global = await invokeHttp(mock.routes, 'GET', '/aimlab/jobs')
+    assert.equal(global.statusCode, 200)
+    assert.deepEqual(global.json().jobs.map((j: { sessionId: string }) => j.sessionId).sort(), ['job-session-A', 'job-session-B'])
+    const scoped = await invokeHttp(mock.routes, 'GET', '/aimlab/jobs?sessionId=job-session-A')
+    assert.equal(scoped.statusCode, 200)
+    assert.deepEqual(scoped.json().jobs.map((j: { sessionId: string }) => j.sessionId), ['job-session-A'])
+    assert.equal(global.json().sshStatuses, undefined)
+    assert.deepEqual(scoped.json().sshStatuses.map(({ resourceId, state }: { resourceId: string; state: string }) => ({ resourceId, state })), [{ resourceId: 'local', state: 'connected' }])
+    assert.deepEqual((await invokeHttp(mock.routes, 'GET', '/aimlab/jobs?sessionId=other')).json(), { jobs: [], sshStatuses: [] })
+    assert.equal((await invokeHttp(mock.routes, 'GET', '/aimlab/jobs?sessionId=')).statusCode, 400)
+  } finally {
+    mock.dispose()
+    if (prevDataDir === undefined) delete process.env.AIMLAB_DATA_DIR
+    else process.env.AIMLAB_DATA_DIR = prevDataDir
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
 test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authenticated HTTP+SSE routes', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'aml-host-'))
   const wsDir = join(tmpDir, 'workspace')
@@ -118,7 +244,7 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.ok(mock.commands.has('aimlab'))
     assert.deepEqual([...mock.tools.keys()], ['aimlab_workflow', 'aimlab_job', 'aimlab_ssh'])
     assert.equal(mock.skillFactories.length, 1)
-    assert.equal(mock.promptSections.length, 1)
+    assert.equal(mock.promptContexts.length, 1)
 
     // Verify skills load cleanly
     const skillProvider = mock.skillFactories[0]()
@@ -239,14 +365,8 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.equal(syncRes.statusCode, 200)
     assert.equal(syncRes.json().workflow.nodes[0].params[0].value, 4321)
 
-    // Verify runtime AGENTS.md prompt injection (strict spec/docs grounding, zero legacy terms)
-    const promptFn = mock.promptSections[0].text as (ctx: { agent: unknown }) => string
-    const promptText = promptFn({ agent })
-    assert.match(promptText, /SPEC\.md/)
-    assert.match(promptText, /docs\/DEVELOPMENT\.md/)
-    assert.match(promptText, /严禁生造/)
-    assert.match(promptText, /不输出防御性声明/)
-    assert.doesNotMatch(promptText, /preset_overlay|workflow-plan|studio-worker|scientific_skill_catalog/)
+    // Existing workflow/SSH/job tools remain callable in a mode-off session.
+    assert.equal(mock.promptContexts[0].text({ agent }), '')
 
     // Verify aimlab_ssh bind_env & aimlab_workflow save_tool/list_tools
     const sshTool = mock.tools.get('aimlab_ssh')!
@@ -443,9 +563,16 @@ test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH
     throw new Error(`Unexpected hostRequire(${id})`)
   })
 
-  const registeredSlots: Array<{ name: string; id?: string; key?: string; label?: string; component?: any }> = []
+  const registeredSlots: Array<{ name: string; id?: string; key?: string; label?: string; locale?: string; component?: any }> = []
+  const registeredLocales = new Set<string>()
   const disposers: Array<() => void> = []
   mod.apply({
+    locale: {
+      register(namespace: string) {
+        registeredLocales.add(namespace)
+        return () => registeredLocales.delete(namespace)
+      },
+    },
     slots: {
       inject(_name: string, fn: () => () => void) {
         const d = fn()
@@ -458,6 +585,7 @@ test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH
           id: opts.id,
           key: opts.key,
           label: typeof opts.label === 'function' ? opts.label() : opts.label,
+          locale: opts.locale,
           component,
         })
         return () => {}
@@ -483,7 +611,12 @@ test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH
 
   assert.ok(registeredSlots.some((s) => s.name === 'main' && s.key === 'aimatterlab'))
   assert.ok(registeredSlots.some((s) => s.name === 'plugins.bundle.config' && s.key === 'aimatterlab'))
-  assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.left' && s.id === 'aimlab-quick-pill'))
+  const pillSlot = registeredSlots.find((s) => s.name === 'conversation.input.left' && s.id === 'aimlab-quick-pill')
+  assert.ok(pillSlot?.locale && registeredLocales.has(pillSlot.locale))
+  assert.equal(pillSlot.component({}), null)
+  const pillTree = pillSlot.component({ sessionId: 'pill-session' })
+  assert.equal(pillTree[1].sessionId, 'pill-session')
+  assert.equal(pillTree[1].key, 'pill-session')
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.dock' && s.id === 'aimlab-composer-disclosure'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-flow' && s.label === '流程'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-jobs' && s.label === '作业'))

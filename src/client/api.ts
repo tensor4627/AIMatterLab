@@ -81,6 +81,9 @@ let store: ClientStoreState = {
 }
 
 const listeners = new Set<() => void>()
+type WorkflowActivityEvent = Extract<AimlabEvent, { type: 'ready' | 'workflow.updated' | 'job.updated' | 'job.deleted' | 'ssh.status' }>
+  | { readonly type: 'disconnected' }
+const workflowActivityListeners = new Set<(event: WorkflowActivityEvent) => void>()
 const terminalDataListeners = new Set<(termId: string, data: string) => void>()
 let eventSource: EventSource | null = null
 let activeSessionId: string | undefined
@@ -189,11 +192,16 @@ function ensureSse(): void {
   eventSource = new EventSource('/aimlab/events')
   eventSource.onmessage = (msg) => {
     try {
-      applyEvent(JSON.parse(msg.data) as AimlabEvent)
+      const event = JSON.parse(msg.data) as AimlabEvent
+      applyEvent(event)
+      if (event.type === 'ready' || event.type === 'workflow.updated' || event.type === 'job.updated' || event.type === 'job.deleted' || event.type === 'ssh.status') {
+        for (const listener of workflowActivityListeners) listener(event)
+      }
     } catch {}
   }
   eventSource.onerror = () => {
-    // EventSource auto-reconnects; keep quiet.
+    // EventSource auto-reconnects. The session pill retains the last snapshot without animation.
+    for (const listener of workflowActivityListeners) listener({ type: 'disconnected' })
   }
 }
 
@@ -243,6 +251,14 @@ export function subscribeStore(listener: () => void, sessionId?: string): () => 
   return () => { listeners.delete(listener) }
 }
 
+// Composer state uses the same SSE stream but does not change the panel store's active session.
+export function subscribeWorkflowActivity(listener: (event: WorkflowActivityEvent) => void): () => void {
+  workflowActivityListeners.add(listener)
+  ensureSse()
+  if (!eventSource || eventSource.readyState !== EventSource.OPEN) listener({ type: 'disconnected' })
+  return () => { workflowActivityListeners.delete(listener) }
+}
+
 export function subscribeTerminalData(fn: (termId: string, data: string) => void): () => void {
   terminalDataListeners.add(fn)
   return () => { terminalDataListeners.delete(fn) }
@@ -252,7 +268,32 @@ export function getStoreSnapshot(): ClientStoreState {
   return store
 }
 
+async function readModeResponse(query: string, init?: RequestInit): Promise<boolean> {
+  const result = await apiFetch<{ enabled?: unknown }>(`/aimlab/mode${query}`, init)
+  if (typeof result?.enabled !== 'boolean') throw new Error('Invalid AIMatterLab mode response')
+  return result.enabled
+}
+
 export const clientApi = {
+  getSessionMode: (sessionId: string, signal: AbortSignal) =>
+    readModeResponse(`?sessionId=${encodeURIComponent(sessionId)}`, { signal }),
+
+  setSessionMode: (sessionId: string, enabled: boolean, signal: AbortSignal) =>
+    readModeResponse('', { method: 'POST', signal, body: JSON.stringify({ sessionId, enabled }) }),
+
+  getSessionWorkflowActivity: async (sessionId: string, signal: AbortSignal) => {
+    const query = `?sessionId=${encodeURIComponent(sessionId)}`
+    const [{ workflows }, { jobs, sshStatuses }] = await Promise.all([
+      apiFetch<{ workflows: WorkflowRecord[] }>(`/aimlab/workflows${query}`, { signal }),
+      apiFetch<{ jobs: JobRecord[]; sshStatuses?: ResourceStatusSnapshot[] }>(`/aimlab/jobs${query}`, { signal }),
+    ])
+    return {
+      workflows: workflows.filter((workflow) => workflow.sessionId === sessionId),
+      jobs: jobs.filter((job) => job.sessionId === sessionId && job.kind === 'workflow'),
+      sshStatuses: new Map((sshStatuses ?? []).map((state) => [state.resourceId, state.state])),
+    }
+  },
+
   updateSettings: async (patch: Partial<PluginSettings>) => {
     const res = await apiFetch<{ settings: PluginSettings }>('/aimlab/settings', {
       method: 'POST',
@@ -378,11 +419,17 @@ export const clientApi = {
     }),
 
   openTerminal: async (kind: 'local' | 'ssh-login' | 'ssh-shell', resourceId: string) => {
-    const out = await apiFetch<{ terminal: TerminalSnapshot }>('/aimlab/terminals/open', {
+    const out = await apiFetch<{ terminal: TerminalSnapshot; status?: ResourceStatusSnapshot }>('/aimlab/terminals/open', {
       method: 'POST',
       body: JSON.stringify({ kind, resourceId }),
     })
-    store = { ...store, terminals: [...store.terminals.filter((t) => t.termId !== out.terminal.termId), out.terminal] }
+    // Recover the login state from the same reply as the terminal. It may
+    // have been opened before the SSE connection was ready to receive it.
+    store = {
+      ...store,
+      terminals: [...store.terminals.filter((t) => t.termId !== out.terminal.termId), out.terminal],
+      sshStatuses: out.status ? { ...store.sshStatuses, [out.status.resourceId]: out.status } : store.sshStatuses,
+    }
     emitStore()
     return out.terminal
   },

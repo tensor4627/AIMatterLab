@@ -168,6 +168,8 @@ export interface JobNodeState {
   readonly scheduler: SchedulerKind
   readonly schedulerJobId?: string
   readonly attemptId: string
+  /** Original command for single/custom jobs; old records may omit it. */
+  readonly command?: string
   readonly localDir: string
   readonly remoteDir?: string
   readonly status: JobStatus

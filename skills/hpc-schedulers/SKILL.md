@@ -20,6 +20,6 @@ description: Slurm 与 LSF 集群作业提交、原生 DAG 依赖串联、状态
 - 确认完成后调用 `aimlab_ssh(action: "save_skill", kind: "cluster", resourceId, defaultPartition/defaultQueue, content)` 沉淀为该集群的可复用 Skill 并写回 `schedulerDefaults`。
 
 ## 4. 断线与 `unknown` 保护铁律
-- 提交前先持久化唯一 `attemptId`；若提交时断网未获得作业号，状态置 `unknown`。
-- **严禁自动重新提交 `unknown` 作业**，必须先按 `aimlab:<attemptId>` 标识查询调度器与工作目录 `.aimlab-exit.json`。
+- 提交前先持久化唯一 `attemptId`。若在准备输入或上传阶段失败且未调用调度提交，作业记为明确失败；若调用提交后未取得回执，记为 `unknown`。
+- **不重试状态未知的节点**。先用 `aimlab_job(action="control", controlAction="reconcile")` 查询原调度记录及作业目录的 `.aimlab-exit.json`；查询没有找到记录也不等于作业未提交。只重试已明确失败且上游已完成的节点。
 - 禁止把本机 Windows 用户名推断为远程 SSH 用户名。

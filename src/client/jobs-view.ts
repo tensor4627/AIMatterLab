@@ -112,10 +112,12 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
     [snap.jobs, selectedJobId],
   )
 
-  const selectedNode: JobNodeState | null = React.useMemo(() => {
-    if (!selectedJob) return null
-    return selectedJob.nodes.find((n) => n.nodeId === selectedNodeId) ?? selectedJob.nodes[0] ?? null
-  }, [selectedJob, selectedNodeId])
+  const selectedGraphNode = selectedJob?.nodes.find((node) => node.nodeId === selectedNodeId)
+  const selectedNode = selectedGraphNode ?? selectedJob?.nodes[0] ?? null
+  const retryNode = selectedGraphNode
+    ? selectedGraphNode.status === 'failed' ? selectedGraphNode : undefined
+    : selectedJob?.nodes.find((node) => node.status === 'failed')
+  const hasUnknown = selectedJob?.status === 'unknown' || selectedJob?.nodes.some((node) => node.status === 'unknown')
 
   const linkedWorkflow = React.useMemo(() => {
     if (!selectedJob?.workflowId) return null
@@ -143,9 +145,18 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
 
   const handleSelectJob = async (job: JobRecord) => {
     setSelectedJobId(job.id)
-    setSelectedNodeId(job.nodes[0]?.nodeId ?? '')
+    setSelectedNodeId('')
     if (job.needsAttention && !job.lastViewedAt) {
       await clientApi.markJobViewed(job.id).catch(() => {})
+    }
+  }
+
+  const handleJobControl = async (jobId: string, action: 'cancel' | 'ack_error' | 'retry' | 'reconcile', nodeId?: string) => {
+    setNotice(null)
+    try {
+      await clientApi.controlJob(jobId, action, nodeId)
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -410,19 +421,25 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
               { className: 'aml-job-actions' },
               h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void loadLogs(selectedJob.id, selectedNode?.nodeId) }, loadingLogs ? '刷新中...' : '刷新日志'),
               (selectedJob.status === 'running' || selectedJob.status === 'queued' || selectedJob.status === 'submitting')
-                ? h('button', { type: 'button', className: 'aml-btn aml-btn-danger', onClick: () => void clientApi.controlJob(selectedJob.id, 'cancel') }, '取消作业')
+                ? h('button', { type: 'button', className: 'aml-btn aml-btn-danger', onClick: () => void handleJobControl(selectedJob.id, 'cancel') }, '取消作业')
                 : null,
-              selectedJob.status === 'unknown'
-                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'reconcile') }, '查询队列与退出记录 (不重提)')
+              hasUnknown
+                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void handleJobControl(selectedJob.id, 'reconcile') }, '查询队列与退出记录 (不重提)')
                 : null,
               (selectedJob.status === 'failed' || selectedJob.status === 'unknown')
                 ? h(
                     React.Fragment,
                     null,
-                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'ack_error') }, '标记已处理'),
-                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'retry', selectedNode?.nodeId) }, '重试该节点'),
+                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void handleJobControl(selectedJob.id, 'ack_error') }, '标记已处理'),
                     h('button', { type: 'button', className: 'aml-btn aml-btn-primary', onClick: () => void handleAskAgentDiagnose(selectedJob, selectedNode) }, '交给 Agent 诊断修复'),
                   )
+                : null,
+              retryNode
+                ? h('button', {
+                    type: 'button',
+                    className: 'aml-btn aml-btn-ghost',
+                    onClick: () => void handleJobControl(selectedJob.id, 'retry', retryNode.nodeId),
+                  }, `重试节点「${retryNode.label}」`)
                 : null,
               h(
                 'button',

@@ -135,7 +135,7 @@ export function apply(ctx: DshPluginContext): void {
     disposers.push(registerAimlabTools(ctx, toolDeps))
   }
 
-  // 4. Runtime AGENTS.md static rules + compact dynamic state (~80 tokens, preserves KV cache)
+  // 4. Session-scoped AIMatterLab guidance and status, refreshed at request admission.
   const runtimeAgentsText = (() => {
     try {
       return readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8').trim()
@@ -147,15 +147,20 @@ export function apply(ctx: DshPluginContext): void {
   const mountPrompt = (pCtx: DshPluginContext): (() => void) => {
     const sp = resolveHostService(pCtx, 'systemPrompt')
     if (!sp) return () => {}
-    return sp.section({
+    return sp.context({
       name: 'aimatterlab-context',
       order: 65,
+      interpolate: false,
+      // This user's opt-in must be honored even if the preset suppresses optional context.
+      // DSH restores required registrations at admission; empty text contributes nothing.
+      required: true,
       text: ({ agent }) => {
-        const database = getDb()
         const sessionId = agent?.session?.id
+        if (!sessionId) return ''
+        const database = getDb()
+        if (!database.getSessionMode(sessionId)) return ''
         const resources = database.listResources().map((r) => `${r.id}(${r.scheduler}:${getSsh().getStatus(r.id).state})`).join(', ')
-        const wfs = sessionId ? database.listWorkflows(sessionId) : []
-        const latestWf = wfs[0]
+        const latestWf = database.listWorkflows(sessionId)[0]
         const openAnns = latestWf ? latestWf.annotations.filter((a) => a.status !== 'resolved').length : 0
         const allJobs = database.listJobs()
         const active = allJobs.filter((j) => isActiveJobStatus(j.status)).length

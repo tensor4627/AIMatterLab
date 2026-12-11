@@ -1,8 +1,9 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { Readable, Writable } from 'node:stream'
 import type { AimlabEvent, ResourceStatusSnapshot } from '../shared/types.ts'
 import {
   buildControlMasterArgs,
@@ -45,63 +46,91 @@ os.environ['TERM']='xterm-256color'
 pid,fd=pty.fork()
 if pid==0: os.execvp(cmd[0],cmd)
 fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',rows,cols,0,0))
-sel=selectors.DefaultSelector();os.set_blocking(fd,False);os.set_blocking(0,False)
-to_pty=bytearray();fd_m=selectors.EVENT_READ
-sel.register(fd,fd_m,1);sel.register(0,selectors.EVENT_READ,0)
-def write_all(f,d):
-  mv=memoryview(d)
-  while mv:
-    n=os.write(f,mv)
-    mv=mv[n:]
-while True:
+sel=selectors.DefaultSelector()
+for f in (0,1,fd): os.set_blocking(f,False)
+limit=65536;to_pty=bytearray();to_out=bytearray();stdin_eof=False;pty_eof=False
+# Register read and write readiness separately for stdin/stdout, and use a
+# combined mask for the one PTY master descriptor shared by both directions.
+def watch(f,ev):
+  try: key=sel.get_key(f)
+  except KeyError: key=None
+  if not ev:
+    if key: sel.unregister(f)
+  elif not key: sel.register(f,ev)
+  elif key.events!=ev: sel.modify(f,ev)
+while not pty_eof or to_out:
+  watch(0,selectors.EVENT_READ if not stdin_eof and not pty_eof and len(to_pty)<limit else 0)
+  watch(1,selectors.EVENT_WRITE if to_out else 0)
+  watch(fd,(selectors.EVENT_READ if not pty_eof and len(to_out)<limit else 0) | (selectors.EVENT_WRITE if not pty_eof and to_pty else 0))
   for k,ev in sel.select():
-    if k.data==1:
+    if k.fd==1:
+      try: n=os.write(1,to_out[:16384]);del to_out[:n]
+      except BlockingIOError: pass
+    elif k.fd==fd:
       if ev&selectors.EVENT_READ:
         try: d=os.read(fd,4096)
         except BlockingIOError: d=None
         except OSError: d=b''
-        if d==b'': _,st=os.waitpid(pid,0);sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1)
-        if d: write_all(1,d)
-      if ev&selectors.EVENT_WRITE and to_pty:
+        if d==b'': pty_eof=True
+        if d: to_out.extend(d)
+      if ev&selectors.EVENT_WRITE and not pty_eof:
         try: n=os.write(fd,to_pty[:4096]);del to_pty[:n]
         except BlockingIOError: pass
         except OSError: to_pty.clear()
-        if not to_pty and fd_m!=selectors.EVENT_READ:
-          fd_m=selectors.EVENT_READ;sel.modify(fd,fd_m,1)
     else:
       try: d=os.read(0,4096)
       except BlockingIOError: d=None
       except OSError: d=b''
-      if d==b'':
-        try: sel.unregister(0)
-        except Exception: pass
-      elif d:
-        to_pty.extend(d)
-        if fd_m!=(selectors.EVENT_READ|selectors.EVENT_WRITE):
-          fd_m=selectors.EVENT_READ|selectors.EVENT_WRITE;sel.modify(fd,fd_m,1)
+      if d==b'': stdin_eof=True
+      if d: to_pty.extend(d)
+_,st=os.waitpid(pid,0);sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1)
 `.trim()
 
 export function buildWslPtyArgs(cols: number, rows: number, remoteCmdArgs: readonly string[]): string[] {
   return ['--', 'python3', '-u', '-c', POSIX_PTY_SHIM, String(cols), String(rows), ...remoteCmdArgs]
 }
 
-export function spawnWslPty(cols: number, rows: number, remoteCmdArgs: readonly string[]): PtyHandle {
-  const child = spawn('wsl.exe', buildWslPtyArgs(cols, rows, remoteCmdArgs), {
-    windowsHide: true,
-    stdio: ['pipe', 'pipe', 'pipe'],
+function wrapPtyChild(child: ChildProcessByStdio<Writable, Readable, Readable>): PtyHandle {
+  const listeners = new Set<(ev: { exitCode: number | null }) => void>()
+  let exited = false
+  let exitCode: number | null = null
+  const finish = (code: number | null) => {
+    if (exited) return
+    exited = true
+    exitCode = code
+    for (const cb of listeners) cb({ exitCode })
+    listeners.clear()
+  }
+  child.stdout.setEncoding('utf8')
+  child.stderr.setEncoding('utf8')
+  child.on('close', finish)
+  child.on('error', () => finish(null))
+  child.stdin.on('error', () => {
+    try { child.kill() } catch {}
+    finish(null)
   })
   return {
-    write: (d) => { try { child.stdin.write(d) } catch {} },
+    write: (d) => { if (!exited) child.stdin.write(d) },
     resize: () => {},
     kill: () => { try { child.kill() } catch {} },
     onData: (cb) => {
-      child.stdout.on('data', (b: Buffer) => cb(b.toString('utf8')))
-      child.stderr.on('data', (b: Buffer) => cb(b.toString('utf8')))
+      child.stdout.on('data', cb)
+      child.stderr.on('data', cb)
     },
     onExit: (cb) => {
-      child.on('close', (code) => cb({ exitCode: code }))
+      if (exited) cb({ exitCode })
+      else listeners.add(cb)
     },
   }
+}
+
+export function spawnWslPty(cols: number, rows: number, remoteCmdArgs: readonly string[]): PtyHandle {
+  const bin = process.platform === 'win32' ? 'wsl.exe' : 'python3'
+  const args = buildWslPtyArgs(cols, rows, remoteCmdArgs)
+  return wrapPtyChild(spawn(bin, process.platform === 'win32' ? args : args.slice(2), {
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  }))
 }
 
 function createFallbackPtySpawner(): PtySpawner {
@@ -126,18 +155,7 @@ function createFallbackPtySpawner(): PtySpawner {
           env: { ...process.env, ...opts.env, TERM: 'xterm-256color' },
           stdio: ['pipe', 'pipe', 'pipe'],
         })
-    return {
-      write: (d) => { try { child.stdin.write(d) } catch {} },
-      resize: () => {},
-      kill: () => { try { child.kill() } catch {} },
-      onData: (cb) => {
-        child.stdout.on('data', (b: Buffer) => cb(b.toString('utf8')))
-        child.stderr.on('data', (b: Buffer) => cb(b.toString('utf8')))
-      },
-      onExit: (cb) => {
-        child.on('close', (code) => cb({ exitCode: code }))
-      },
-    }
+    return wrapPtyChild(child)
   }
 }
 
@@ -364,6 +382,9 @@ export class TerminalPool {
       throw new Error('尚未检测到目标节点 Shell 响应，请先在终端完成 2FA 并选定资产进入集群命令行后再点击「确认登录（转交连接）」。')
     }
     await relay.startRelay()
+    if (this.ssh.getRelay(resourceId) !== relay || !relay.isReady()) {
+      throw new Error('登录终端已退出或被替换，请从当前终端重新转交 SSH 连接。')
+    }
     this.ssh.markAuthenticated(resourceId, 'win_relay')
     for (const entry of this.terminals.values()) {
       if (entry.info.resourceId === resourceId && entry.info.kind === 'ssh-login' && entry.alive) {
