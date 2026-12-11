@@ -27,6 +27,10 @@ function renderJson(_args: unknown, value: unknown): Array<{ readonly type: 'tex
   return [{ type: 'text', text: JSON.stringify(value) }]
 }
 
+function toJsonSafe<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
 export function registerAimlabTools(ctx: DshPluginContext, services: HostServicesAccessor): () => void {
   const tools = resolveHostService(ctx, 'tools')
   if (!tools) return () => {}
@@ -77,10 +81,10 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
         const action = String(args.action || 'get')
 
         if (action === 'list_tools') {
-          return {
+          return toJsonSafe({
             skills: getAllSkillList(),
             customTools: wfSvc.db.listCustomTools(),
-          }
+          })
         }
 
         if (action === 'save_tool') {
@@ -89,14 +93,14 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             throw new Error('Valid tool object with id is required for save_tool')
           }
           const customTools = wfSvc.db.upsertCustomTool(tool)
-          return { customTools }
+          return toJsonSafe({ customTools })
         }
 
         if (action === 'get') {
           if (typeof args.workflowId === 'string' && args.workflowId) {
-            return { workflow: wfSvc.getWorkflow(args.workflowId) }
+            return toJsonSafe({ workflow: wfSvc.getWorkflow(args.workflowId) })
           }
-          return { workflows: wfSvc.listWorkflows(sessionId) }
+          return toJsonSafe({ workflows: wfSvc.listWorkflows(sessionId) })
         }
 
         if (action === 'sync_file') {
@@ -108,7 +112,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             typeof args.nodeId === 'string' ? args.nodeId : undefined,
           )
           services.emit({ type: 'workflow.updated', workflow: updated })
-          return { workflow: updated }
+          return toJsonSafe({ workflow: updated })
         }
 
         if (action === 'upsert') {
@@ -145,7 +149,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             resolveAnnotations: args.resolveAnnotations === true,
           })
           services.emit({ type: 'workflow.updated', workflow: saved })
-          return { workflow: saved }
+          return toJsonSafe({ workflow: saved })
         }
 
         throw new Error(`Unsupported aimlab_workflow action: ${action}`)
@@ -184,7 +188,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
         const action = String(args.action || 'list')
 
         if (action === 'list') {
-          return { jobs: jobSvc.listJobs() }
+          return toJsonSafe({ jobs: jobSvc.listJobs() })
         }
         if (action === 'submit') {
           const job = await jobSvc.submitJob({
@@ -196,15 +200,15 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             command: typeof args.command === 'string' ? args.command : undefined,
             workDir: typeof args.workDir === 'string' ? args.workDir : undefined,
           })
-          return { job }
+          return toJsonSafe({ job })
         }
         if (action === 'inspect') {
           if (typeof args.jobId !== 'string' || !args.jobId) throw new Error('jobId is required for inspect')
-          return jobSvc.inspectLogs(
+          return toJsonSafe(await jobSvc.inspectLogs(
             args.jobId,
             typeof args.nodeId === 'string' ? args.nodeId : undefined,
             typeof args.tailLines === 'number' ? args.tailLines : 200,
-          )
+          ))
         }
         if (action === 'control') {
           if (typeof args.jobId !== 'string' || !args.jobId) throw new Error('jobId is required for control')
@@ -214,7 +218,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             ca,
             typeof args.nodeId === 'string' ? args.nodeId : undefined,
           )
-          return { job }
+          return toJsonSafe({ job })
         }
         throw new Error(`Unsupported aimlab_job action: ${action}`)
       },
@@ -266,7 +270,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             ...r,
             status: r.kind === 'ssh' ? await sshMgr.checkAlive(r.id).catch(() => sshMgr.getStatus(r.id)) : sshMgr.getStatus(r.id),
           })))
-          return { resources: snapshots }
+          return toJsonSafe({ resources: snapshots })
         }
         const resourceId = typeof args.resourceId === 'string' ? args.resourceId : 'local'
         if (action === 'bind_env') {
@@ -289,14 +293,14 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             toolEnvs: { ...resRec.toolEnvs, [toolId]: binding },
           })
           services.emit({ type: 'resource.updated' })
-          return { resource: updated }
+          return toJsonSafe({ resource: updated })
         }
         if (action === 'probe') {
           const out = await sshMgr.probeResource(resourceId)
-          return {
+          return toJsonSafe({
             ...out,
             nextStep: '请结合探测到的作业系统、队列/分区和已有软件环境，与用户确认常用队列或工具安装路径后，用 action="save_skill" 沉淀为可复用 Skill。',
-          }
+          })
         }
         if (action === 'save_skill') {
           const content = typeof args.content === 'string' ? args.content.trim() : ''
@@ -369,25 +373,25 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             })
           }
           services.emit({ type: 'resource.updated' })
-          return { skill: savedSkill, resource: updatedResource }
+          return toJsonSafe({ skill: savedSkill, resource: updatedResource })
         }
         if (action === 'exec') {
           if (typeof args.command !== 'string' || !args.command) throw new Error('command is required for exec')
-          return sshMgr.exec(resourceId, args.command, {
+          return toJsonSafe(await sshMgr.exec(resourceId, args.command, {
             cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
             maxOutputBytes: 8192,
-          })
+          }))
         }
         if (action === 'transfer') {
           if (typeof args.localPath !== 'string' || typeof args.remotePath !== 'string') {
             throw new Error('localPath and remotePath are required for transfer')
           }
           const direction = args.direction === 'download' ? 'download' : 'upload'
-          return sshMgr.transfer(resourceId, {
+          return toJsonSafe(await sshMgr.transfer(resourceId, {
             direction,
             localPath: args.localPath,
             remotePath: args.remotePath,
-          })
+          }))
         }
         throw new Error(`Unsupported aimlab_ssh action: ${action}`)
       },

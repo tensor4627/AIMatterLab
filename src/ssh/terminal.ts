@@ -3,10 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { AimlabEvent } from '../shared/types.ts'
+import type { AimlabEvent, ResourceStatusSnapshot } from '../shared/types.ts'
 import {
   buildControlMasterArgs,
   buildMuxExecArgs,
+  detectWslAvailable,
   getControlSocketPath,
   resolveTransportMode,
   type SshManager,
@@ -230,9 +231,16 @@ export class TerminalPool {
     if (opts.kind === 'ssh-login') {
       if (mode === 'win_relay') {
         let entryRef: ActiveTerminal | null = null
-        const relay: WinRelaySession = this.ssh.startRelaySession(res.id, this.spawnPty, (d) => {
-          if (entryRef) this.pushOutput(entryRef, d)
-        })
+        const useWslRelay = process.platform === 'win32' && detectWslAvailable()
+        const relaySpawner: PtySpawner = useWslRelay
+          ? (file, args, o) => spawnWslPty(o.cols, o.rows, [file, ...args])
+          : this.spawnPty
+        const relay: WinRelaySession = this.ssh.startRelaySession(
+          res.id,
+          relaySpawner,
+          (d) => { if (entryRef) this.pushOutput(entryRef, d) },
+          { useWsl: useWslRelay },
+        )
         const entry: ActiveTerminal = {
           info: { termId, kind: 'ssh-login', resourceId: res.id, title: `登录 · ${res.name}`, buffer: '', alive: true },
           buffer: '',
@@ -244,16 +252,10 @@ export class TerminalPool {
         }
         entryRef = entry
         this.terminals.set(termId, entry)
-        // Poll handoff lightly after user types Enter
-        entry.pollTimer = setInterval(async () => {
-          if (!entry.alive || relay.isReady()) return
-          const ok = await relay.confirmAuthenticated().catch(() => false)
-          if (ok) {
-            if (entry.pollTimer) { clearInterval(entry.pollTimer); entry.pollTimer = undefined }
-            this.ssh.markAuthenticated(res.id, 'win_relay')
-            this.pushOutput(entry, '\r\n\x1b[32m[AIMatterLab] SSH 登录成功，复用通道已激活！\x1b[0m\r\n')
-          }
-        }, 2500)
+        this.pushOutput(
+          entry,
+          '\x1b[36m[AIMatterLab] 请在终端完成 2FA 登录并选择目标资产进入集群 Shell；出现命令行提示符后，点击上方「确认登录（转交连接）」即可转交并激活复用通道。\x1b[0m\r\n',
+        )
         relay.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
         return { ...entry.info }
       }
@@ -330,6 +332,25 @@ export class TerminalPool {
     pty.onData((d) => this.pushOutput(entry, d))
     pty.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
     return { ...entry.info }
+  }
+
+  async activateRelay(resourceId: string): Promise<{ readonly activated: true; readonly status: ResourceStatusSnapshot }> {
+    const relay = this.ssh.getRelay(resourceId)
+    if (!relay) {
+      throw new Error('当前没有待转交的终端登录会话，请先点击「终端登录 (2FA)」打开终端。')
+    }
+    const ok = await relay.confirmAuthenticated()
+    if (!ok) {
+      throw new Error('尚未检测到目标节点 Shell 响应，请先在终端完成 2FA 并选定资产进入集群命令行后再点击「确认登录（转交连接）」。')
+    }
+    await relay.startRelay()
+    this.ssh.markAuthenticated(resourceId, 'win_relay')
+    for (const entry of this.terminals.values()) {
+      if (entry.info.resourceId === resourceId && entry.info.kind === 'ssh-login' && entry.alive) {
+        this.pushOutput(entry, '\r\n\x1b[32m[AIMatterLab] 已确认登录并转交连接！复用通道已激活。\x1b[0m\r\n')
+      }
+    }
+    return { activated: true, status: this.ssh.getStatus(resourceId) }
   }
 
   writeInput(termId: string, data: string): void {

@@ -44,6 +44,7 @@ export function resolveTransportMode(
   platform: NodeJS.Platform = process.platform,
   hasWsl: boolean = detectWslAvailable(),
 ): SshTransportMode {
+  if (ssh.bastionMenu) return 'win_relay'
   if (platform !== 'win32') return 'controlmaster'
   if (ssh.preferWslControlMaster !== false && hasWsl) return 'wsl_controlmaster'
   return 'win_relay'
@@ -219,12 +220,12 @@ export function parseClusterProbeOutput(stdout: string): ClusterProbeResult {
 
   return {
     probedAt: new Date().toISOString(),
-    hostname: hostLines[0] || undefined,
+    ...(hostLines[0] ? { hostname: hostLines[0] } : {}),
     scheduler,
     queues: [...queuesSet],
     queuesRaw: queueLines.join('\n'),
-    gpuSummary: gpuLines.join('\n') || undefined,
-    envSummary: envLines.join('\n') || undefined,
+    ...(gpuLines.length > 0 ? { gpuSummary: gpuLines.join('\n') } : {}),
+    ...(envLines.length > 0 ? { envSummary: envLines.join('\n') } : {}),
   }
 }
 
@@ -276,6 +277,7 @@ export class SshManager {
     resourceId: string,
     spawnPty: PtySpawner,
     onAuthOutput: (data: string) => void,
+    relayOpts?: { readonly useWsl?: boolean },
   ): WinRelaySession {
     const res = this.getResourceOrThrow(resourceId)
     if (res.kind !== 'ssh' || !res.ssh) throw new Error(`Resource ${resourceId} is not SSH`)
@@ -292,7 +294,7 @@ export class SshManager {
           error: reason === 'ssh_disconnected_by_user' ? undefined : reason,
         })
       }
-    })
+    }, relayOpts)
     this.relays.set(resourceId, session)
     return session
   }
@@ -500,10 +502,21 @@ export class SshManager {
   async probeResource(resourceId: string): Promise<{ readonly resource: ResourceRecord; readonly probe: ClusterProbeResult }> {
     const res = this.getResourceOrThrow(resourceId)
     const out = await this.exec(resourceId, CLUSTER_PROBE_COMMAND, { timeoutMs: 20_000 })
+    if (out.exitCode !== 0 || !out.stdout.includes('===SCHED===')) {
+      const detail = (out.output || out.stderr || out.stdout || '').trim()
+      if (/exec request failed|username\/server\/account/i.test(detail)) {
+        throw new Error(
+          `远程命令执行被堡垒机/网关拒绝 (exitCode=${out.exitCode}: ${detail})。请按任一方式处理后重试：` +
+          `① 在「连接 → 编辑」勾选「堡垒机菜单模式」，重新登录后先选定资产再点击「确认登录（转交连接）」；` +
+          `② 或将用户名改为 账号/资产IP/目标账号 直连目标节点。`,
+        )
+      }
+      throw new Error(`集群探测命令执行失败 (exitCode=${out.exitCode})${detail ? `: ${detail}` : '，未收到 ===SCHED=== 输出'}`)
+    }
     const parsed = parseClusterProbeOutput(out.stdout)
     const probe: ClusterProbeResult = {
       ...parsed,
-      skillName: res.clusterProbe?.skillName,
+      ...(res.clusterProbe?.skillName ? { skillName: res.clusterProbe.skillName } : {}),
     }
     const updated = this.db.upsertResource({
       ...res,

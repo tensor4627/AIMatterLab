@@ -324,6 +324,15 @@ export const clientApi = {
   checkSsh: (resourceId: string) =>
     apiFetch<{ status: ResourceStatusSnapshot }>('/aimlab/ssh/check', { method: 'POST', body: JSON.stringify({ resourceId }) }),
 
+  activateRelay: async (resourceId: string) => {
+    const out = await apiFetch<{ activated: true; status: ResourceStatusSnapshot }>('/aimlab/ssh/activate', {
+      method: 'POST',
+      body: JSON.stringify({ resourceId }),
+    })
+    await refreshBootstrap(activeSessionId)
+    return out
+  },
+
   disconnectSsh: (resourceId: string) =>
     apiFetch<{ status: ResourceStatusSnapshot }>('/aimlab/ssh/disconnect', { method: 'POST', body: JSON.stringify({ resourceId }) }),
 

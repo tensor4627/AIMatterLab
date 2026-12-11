@@ -113,11 +113,11 @@ export function resolveWindowsSshExe(): string {
   return 'ssh.exe'
 }
 
-export function buildWinSshArgs(ssh: SshConfig): string[] {
+export function buildRelaySshArgs(ssh: SshConfig, platform: NodeJS.Platform = process.platform): string[] {
   const isKey = ssh.authMode === 'key'
   const args = [
     '-tt',
-    '-F', 'NUL',
+    '-F', platform === 'win32' ? 'NUL' : '/dev/null',
     '-o', `StrictHostKeyChecking=${isKey ? 'yes' : 'ask'}`,
     '-o', `BatchMode=${isKey ? 'yes' : 'no'}`,
     '-o', 'ConnectionAttempts=1',
@@ -140,6 +140,10 @@ export function buildWinSshArgs(ssh: SshConfig): string[] {
   return args
 }
 
+export function buildWinSshArgs(ssh: SshConfig): string[] {
+  return buildRelaySshArgs(ssh, 'win32')
+}
+
 export interface WinRelayChannel {
   write(data: string): void
   resize(cols: number, rows: number): void
@@ -152,6 +156,7 @@ export interface WinRelaySession {
   writeAuth(data: string): void
   resizeAuth(cols: number, rows: number): void
   confirmAuthenticated(): Promise<boolean>
+  startRelay(): Promise<void>
   isReady(): boolean
   isClosed(): boolean
   check(): Promise<void>
@@ -166,20 +171,32 @@ export function openWinRelay(
   ssh: SshConfig,
   onAuthOutput: (data: string) => void,
   onLost: (reason: string) => void,
+  opts?: { readonly useWsl?: boolean },
 ): WinRelaySession {
-  const sshExe = resolveWindowsSshExe()
-  if (sshExe.includes('\\') && !statSync(sshExe, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(`Windows OpenSSH client not found at ${sshExe}`)
+  const useWsl = Boolean(opts?.useWsl)
+  const usePosixSsh = useWsl || process.platform !== 'win32'
+  let sshBin = 'ssh'
+  if (!usePosixSsh) {
+    sshBin = resolveWindowsSshExe()
+    if (sshBin.includes('\\') && !statSync(sshBin, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`Windows OpenSSH client not found at ${sshBin}`)
+    }
   }
 
   const nonce = randomBytes(16).toString('hex')
-  const proof = `__AML_SHELL_${nonce}__`
-  const probe = `printf '\\n%s\\n' '${proof}'\r`
+  const proofA = `__AML_SH_${nonce.slice(0, 8)}`
+  const proofB = `${nonce.slice(8)}__`
+  const proof = proofA + proofB
+  const probe = `printf '\\n%s%s\\n' '${proofA}' '${proofB}'\r`
   const relayZlib = deflateSync(Buffer.from(RELAY_PY, 'utf8')).toString('base64')
   const pyCmd = `import base64,zlib;exec(zlib.decompress(base64.b64decode('${relayZlib}')))`
   const bootstrap = `p=$(command -v python3 || command -v python) && exec "$p" -u -c ${shellQuote(pyCmd)}`
 
-  const term = spawnPty(sshExe, buildWinSshArgs(ssh), { cols: 120, rows: 30 })
+  const term = spawnPty(
+    sshBin,
+    buildRelaySshArgs(ssh, useWsl ? 'linux' : process.platform),
+    { cols: 120, rows: 30 },
+  )
   let phase: 'prompt' | 'authenticated' | 'starting' | 'ready' | 'closed' = 'prompt'
   let authTail = ''
   let probeSent = false
@@ -409,6 +426,7 @@ export function openWinRelay(
     },
     isReady: () => phase === 'authenticated' || phase === 'starting' || phase === 'ready',
     isClosed: () => phase === 'closed',
+    startRelay: () => ensureRelay(),
     async confirmAuthenticated() {
       if (phase === 'closed') return false
       if (phase !== 'prompt') return true

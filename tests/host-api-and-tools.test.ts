@@ -250,6 +250,47 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
 
     // Verify aimlab_ssh bind_env & aimlab_workflow save_tool/list_tools
     const sshTool = mock.tools.get('aimlab_ssh')!
+    const statusOut = (await sshTool.execute({ action: 'status' }, {
+      callId: 'call_status', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal,
+    })) as { resources: Array<Record<string, unknown>> }
+    assert.ok(Array.isArray(statusOut.resources))
+    for (const [k, v] of Object.entries(statusOut.resources[0])) {
+      assert.notEqual(v, undefined, `Expected JSON-clean resource key without undefined: ${k}`)
+    }
+
+    // Verify failed probe (bastion exec rejection) throws actionable error without overwriting scheduler or persisting fake probe
+    const failingRes = (await invokeHttp(mock.routes, 'POST', '/aimlab/resources', {
+      id: 'ssh-bastion-test',
+      name: 'bastion-demo',
+      kind: 'ssh',
+      scheduler: 'slurm',
+      ssh: { host: 'bastion.example.edu', port: 22, username: 'researcher', authMode: 'interactive_2fa', remoteWorkspaceRoot: '~/work' },
+    })).json().resource
+    assert.equal(failingRes.scheduler, 'slurm')
+    await assert.rejects(
+      async () => {
+        const sshMgr = (await import('../src/ssh/transport.ts')).SshManager
+        const origExec = sshMgr.prototype.exec
+        sshMgr.prototype.exec = async () => ({
+          exitCode: 105,
+          stdout: '',
+          stderr: 'exec request failed, try username/server/account as login name.',
+          output: 'exec request failed, try username/server/account as login name.',
+        })
+        try {
+          await sshTool.execute({ action: 'probe', resourceId: 'ssh-bastion-test' }, {
+            callId: 'call_probe_fail', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal,
+          })
+        } finally {
+          sshMgr.prototype.exec = origExec
+        }
+      },
+      /堡垒机|账号\/资产IP\/目标账号/,
+    )
+    const afterFailedProbe = (await invokeHttp(mock.routes, 'GET', '/aimlab/bootstrap')).json().resources.find((r: any) => r.id === 'ssh-bastion-test')
+    assert.equal(afterFailedProbe.scheduler, 'slurm')
+    assert.equal(afterFailedProbe.clusterProbe, undefined)
+
     const bound = (await sshTool.execute({
       action: 'bind_env',
       resourceId: 'local',

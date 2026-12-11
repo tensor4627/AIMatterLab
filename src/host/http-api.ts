@@ -279,15 +279,29 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
             const now = new Date().toISOString()
             const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `ssh-${randomUUID().slice(0, 8)}`
             const prev = deps.db().getResource(id)
+            const nextSsh = body.ssh ? (body.ssh as ResourceRecord['ssh']) : prev?.ssh
+            const sshChanged = Boolean(
+              prev && nextSsh && prev.ssh && (
+                prev.ssh.host !== nextSsh.host
+                || prev.ssh.port !== nextSsh.port
+                || prev.ssh.username !== nextSsh.username
+                || prev.ssh.authMode !== nextSsh.authMode
+                || Boolean(prev.ssh.bastionMenu) !== Boolean(nextSsh.bastionMenu)
+              ),
+            )
+            if (sshChanged) {
+              await deps.ssh().disconnect(id).catch(() => {})
+            }
             const rec: ResourceRecord = {
               id,
               name: String(body.name || id),
               kind: id === 'local' ? 'local' : ((body.kind as 'local' | 'ssh') || 'ssh'),
               scheduler: (body.scheduler as ResourceRecord['scheduler']) || 'direct',
-              ssh: body.ssh ? (body.ssh as ResourceRecord['ssh']) : prev?.ssh,
+              ssh: nextSsh,
               schedulerDefaults: body.schedulerDefaults
                 ? (body.schedulerDefaults as ResourceRecord['schedulerDefaults'])
                 : prev?.schedulerDefaults,
+              ...(sshChanged ? {} : prev?.clusterProbe ? { clusterProbe: prev.clusterProbe } : {}),
               toolEnvs: prev?.toolEnvs ?? {},
               createdAt: prev?.createdAt ?? now,
               updatedAt: now,
@@ -323,6 +337,13 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
             const body = await readJsonBody(req)
             const status = await deps.ssh().checkAlive(String(body.resourceId || ''))
             sendJson(res, 200, { status })
+            return
+          }
+
+          if (pathname === '/aimlab/ssh/activate' && method === 'POST') {
+            const body = await readJsonBody(req)
+            const out = await deps.terminals().activateRelay(String(body.resourceId || ''))
+            sendJson(res, 200, out)
             return
           }
 

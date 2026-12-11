@@ -19,6 +19,7 @@ export interface SshConfig {
   readonly port: number
   readonly username: string
   readonly authMode: SshAuthMode
+  readonly bastionMenu?: boolean
   readonly identityFile?: string
   readonly proxyJump?: string
   readonly remoteWorkspaceRoot: string

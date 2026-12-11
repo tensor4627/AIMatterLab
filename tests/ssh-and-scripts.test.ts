@@ -17,7 +17,7 @@ import {
   resolveTransportMode,
   truncateHeadTail,
 } from '../src/ssh/transport.ts'
-import { buildWinSshArgs } from '../src/ssh/win-relay.ts'
+import { buildRelaySshArgs, buildWinSshArgs } from '../src/ssh/win-relay.ts'
 
 const SAMPLE_SSH: SshConfig = {
   host: 'cluster.nju.edu.cn',
@@ -33,6 +33,8 @@ test('SSH transport resolves ControlMaster on POSIX/WSL and win_relay on pure Wi
   assert.equal(resolveTransportMode(SAMPLE_SSH, 'darwin', false), 'controlmaster')
   assert.equal(resolveTransportMode(SAMPLE_SSH, 'win32', true), 'wsl_controlmaster')
   assert.equal(resolveTransportMode(SAMPLE_SSH, 'win32', false), 'win_relay')
+  assert.equal(resolveTransportMode({ ...SAMPLE_SSH, bastionMenu: true }, 'linux', false), 'win_relay')
+  assert.equal(resolveTransportMode({ ...SAMPLE_SSH, bastionMenu: true }, 'win32', true), 'win_relay')
 
   const cmArgs = buildControlMasterArgs(SAMPLE_SSH, '/tmp/aml.sock')
   assert.ok(cmArgs.includes('-M'))
@@ -48,6 +50,10 @@ test('SSH transport resolves ControlMaster on POSIX/WSL and win_relay on pure Wi
   const winArgs = buildWinSshArgs({ ...SAMPLE_SSH, authMode: 'key', identityFile: 'C:\\keys\\id_ed25519' })
   assert.ok(winArgs.includes('BatchMode=yes'))
   assert.ok(winArgs.includes('-i'))
+  assert.equal(winArgs[winArgs.indexOf('-F') + 1], 'NUL')
+
+  const linuxRelayArgs = buildRelaySshArgs(SAMPLE_SSH, 'linux')
+  assert.equal(linuxRelayArgs[linuxRelayArgs.indexOf('-F') + 1], '/dev/null')
 
   const wslPtyArgs = buildWslPtyArgs(110, 32, ['ssh', '-M', '-l', 'bastion-demo', 'bastion.example.edu'])
   assert.equal(wslPtyArgs[0], '--')

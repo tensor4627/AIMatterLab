@@ -89,6 +89,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
     port: number
     username: string
     authMode: SshAuthMode
+    bastionMenu: boolean
     identityFile: string
     proxyJump: string
     scheduler: SchedulerKind
@@ -103,6 +104,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
     remotePath: string
   } | null>(null)
   const [notice, setNotice] = React.useState<string | null>(null)
+  const [activatingId, setActivatingId] = React.useState<string | null>(null)
 
   React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot()), sessionId), [sessionId])
 
@@ -132,6 +134,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
       port: r?.ssh?.port ?? 22,
       username: r?.ssh?.username ?? '',
       authMode: r?.ssh?.authMode ?? 'interactive_2fa',
+      bastionMenu: r?.ssh?.bastionMenu === true,
       identityFile: r?.ssh?.identityFile ?? '',
       proxyJump: r?.ssh?.proxyJump ?? '',
       scheduler: r?.scheduler ?? 'slurm',
@@ -163,6 +166,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
         port: Number(editing.port) || 22,
         username: editing.username.trim(),
         authMode: editing.authMode,
+        bastionMenu: editing.bastionMenu || undefined,
         identityFile: editing.identityFile.trim() || undefined,
         proxyJump: editing.proxyJump.trim() || undefined,
         remoteWorkspaceRoot: editing.remoteWorkspaceRoot.trim() || '~/aimatterlab',
@@ -180,6 +184,19 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
       setNotice(`集群探测完成：${out.probe.scheduler}${qCount > 0 ? ` · 发现 ${qCount} 个队列/分区 (${out.probe.queues.slice(0, 6).join(', ')})` : ''}`)
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const confirmRelayLogin = async (resourceId: string) => {
+    setNotice(null)
+    setActivatingId(resourceId)
+    try {
+      await clientApi.activateRelay(resourceId)
+      setNotice('已确认登录并转交连接，复用通道已激活（正在自动探测集群信息）。')
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+    } finally {
+      setActivatingId(null)
     }
   }
 
@@ -233,7 +250,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
               ? h(
                   'div',
                   { className: 'aml-muted' },
-                  `${res.ssh.username}@${res.ssh.host}:${res.ssh.port} · ${st?.transportMode || 'ssh'} · ${state === 'connected' ? '已连接(复用)' : state === 'authenticating' ? '等待 2FA...' : state}`,
+                  `${res.ssh.username}@${res.ssh.host}:${res.ssh.port} · ${st?.transportMode || (res.ssh.bastionMenu ? 'win_relay' : 'ssh')} · ${state === 'connected' ? '已连接(复用)' : state === 'authenticating' ? '等待登录/确认...' : state}`,
                 )
               : h('div', { className: 'aml-muted' }, '本机直接执行'),
             res.clusterProbe
@@ -260,6 +277,14 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
                     state !== 'connected'
                       ? h('button', { type: 'button', className: 'aml-btn aml-btn-primary', onClick: () => void openTerm('ssh-login', res.id) }, '终端登录 (2FA)')
                       : h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void openTerm('ssh-shell', res.id) }, '新建复用终端'),
+                    state === 'authenticating' && st?.transportMode === 'win_relay'
+                      ? h('button', {
+                          type: 'button',
+                          className: 'aml-btn aml-btn-primary',
+                          disabled: activatingId === res.id,
+                          onClick: () => void confirmRelayLogin(res.id),
+                        }, activatingId === res.id ? '正在转交...' : '确认登录（转交连接）')
+                      : null,
                     h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.checkSsh(res.id) }, '检查通道'),
                     state === 'connected'
                       ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void runProbeCluster(res.id) }, '探测集群')
@@ -293,6 +318,14 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
           ),
         ),
         h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void openTerm('local', 'local') }, '+ 本机终端'),
+        activeTerm && activeTerm.kind === 'ssh-login' && activeTerm.alive && snap.sshStatuses[activeTerm.resourceId]?.state === 'authenticating' && snap.sshStatuses[activeTerm.resourceId]?.transportMode === 'win_relay'
+          ? h('button', {
+              type: 'button',
+              className: 'aml-btn aml-btn-primary',
+              disabled: activatingId === activeTerm.resourceId,
+              onClick: () => void confirmRelayLogin(activeTerm.resourceId),
+            }, activatingId === activeTerm.resourceId ? '正在转交...' : '确认登录（转交连接）')
+          : null,
       ),
       h(
         'div',
@@ -323,7 +356,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
               h('label', null, '名称', h('input', { className: 'aml-input', value: editing.name, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, name: e.target.value }) })),
               h('label', null, '主机 Host', h('input', { className: 'aml-input', value: editing.host, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, host: e.target.value }) })),
               h('label', null, '端口 Port', h('input', { className: 'aml-input', type: 'number', value: String(editing.port), onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, port: Number(e.target.value) || 22 }) })),
-              h('label', null, '用户名 Username', h('input', { className: 'aml-input', value: editing.username, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, username: e.target.value }) })),
+              h('label', null, '用户名 Username', h('input', { className: 'aml-input', value: editing.username, placeholder: '如 user，或堡垒机直连 user/资产IP/目标账号', onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, username: e.target.value }) })),
               h(
                 'label',
                 null,
@@ -352,6 +385,16 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
               h('label', null, '默认分区 / 队列 (可选)', h('input', { className: 'aml-input', value: editing.queueOrPartition, placeholder: '留空则按集群探测结果由 Agent 与你确认', onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, queueOrPartition: e.target.value }) })),
               h('label', null, '默认 GPU 数 (可选)', h('input', { className: 'aml-input', type: 'number', min: 0, value: editing.gpus, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, gpus: e.target.value }) })),
               h('label', { className: 'aml-span-2' }, '远端工作根目录', h('input', { className: 'aml-input', value: editing.remoteWorkspaceRoot, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, remoteWorkspaceRoot: e.target.value }) })),
+              h(
+                'label',
+                { className: 'aml-span-2 aml-check-row' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: editing.bastionMenu,
+                  onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, bastionMenu: e.target.checked }),
+                }),
+                h('span', null, '堡垒机菜单模式（登录选资产后手动点击「确认登录」转交连接）'),
+              ),
             ),
             h(
               'div',
