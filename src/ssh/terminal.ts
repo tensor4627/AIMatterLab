@@ -133,20 +133,21 @@ export function spawnWslPty(cols: number, rows: number, remoteCmdArgs: readonly 
   }))
 }
 
-function createFallbackPtySpawner(): PtySpawner {
+function createNativePtySpawner(): PtySpawner | null {
   const nodePty = tryLoadNodePty()
-  if (nodePty) {
-    return (file, args, opts) => nodePty(file, args, {
-      name: 'xterm-256color',
-      cols: opts.cols,
-      rows: opts.rows,
-      cwd: opts.cwd || process.cwd(),
-      env: { ...process.env, ...opts.env, TERM: 'xterm-256color' },
-      useConptyDll: process.platform === 'win32',
-    })
-  }
+  if (!nodePty) return null
+  return (file, args, opts) => nodePty(file, args, {
+    name: 'xterm-256color',
+    cols: opts.cols,
+    rows: opts.rows,
+    cwd: opts.cwd || process.cwd(),
+    env: { ...process.env, ...opts.env, TERM: 'xterm-256color' },
+    useConptyDll: process.platform === 'win32',
+  })
+}
 
-  // Fallback without native node-pty: Python pty shim on POSIX, piped child on Windows
+function createFallbackPtySpawner(): PtySpawner {
+  // The Windows pipe fallback is for local shells only.
   return (file, args, opts) => {
     const child = process.platform === 'win32'
       ? spawn(file, args, { cwd: opts.cwd, env: { ...process.env, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'] })
@@ -183,13 +184,23 @@ interface ActiveTerminal {
 export class TerminalPool {
   private readonly ssh: SshManager
   private readonly emit: (ev: AimlabEvent) => void
+  private readonly platform: NodeJS.Platform
+  private readonly hasWsl?: boolean
   private readonly terminals = new Map<string, ActiveTerminal>()
+  private readonly nativePty: PtySpawner | null
   private readonly spawnPty: PtySpawner
 
-  constructor(ssh: SshManager, emit: (ev: AimlabEvent) => void) {
+  constructor(ssh: SshManager, emit: (ev: AimlabEvent) => void, options: {
+    readonly platform?: NodeJS.Platform
+    readonly hasWsl?: boolean
+    readonly nativePty?: PtySpawner | null
+  } = {}) {
     this.ssh = ssh
     this.emit = emit
-    this.spawnPty = createFallbackPtySpawner()
+    this.platform = options.platform ?? process.platform
+    this.hasWsl = options.hasWsl
+    this.nativePty = options.nativePty === undefined ? createNativePtySpawner() : options.nativePty
+    this.spawnPty = this.nativePty ?? createFallbackPtySpawner()
   }
 
   list(): TerminalInfo[] {
@@ -264,15 +275,19 @@ export class TerminalPool {
     }
 
     if (!res.ssh) throw new Error(`SSH config missing on resource ${res.id}`)
-    const mode = resolveTransportMode(res.ssh)
+    const hasWsl = this.platform === 'win32' && (this.hasWsl ?? detectWslAvailable())
+    const mode = resolveTransportMode(res.ssh, this.platform, hasWsl)
 
     if (opts.kind === 'ssh-login') {
       if (mode === 'win_relay') {
         let entryRef: ActiveTerminal | null = null
-        const useWslRelay = process.platform === 'win32' && detectWslAvailable()
-        const relaySpawner: PtySpawner = useWslRelay
+        const useWslRelay = hasWsl
+        const relaySpawner: PtySpawner | null = useWslRelay
           ? (file, args, o) => spawnWslPty(o.cols, o.rows, [file, ...args])
-          : this.spawnPty
+          : this.platform === 'win32' ? this.nativePty : this.spawnPty
+        if (!relaySpawner) {
+          throw new Error('Windows OpenSSH 登录需要 ConPTY。当前无法加载原生终端组件。')
+        }
         const relay: WinRelaySession = this.ssh.startRelaySession(
           res.id,
           relaySpawner,

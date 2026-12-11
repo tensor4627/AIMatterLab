@@ -15,7 +15,11 @@ export interface ConnectionsViewProps {
   readonly sessionId: string
 }
 
-function XtermPane(props: { readonly terminal: TerminalSnapshot; readonly fontSize: number }) {
+function XtermPane(props: {
+  readonly terminal: TerminalSnapshot
+  readonly fontSize: number
+  readonly onInputError: (message: string) => void
+}) {
   const hostRef = React.useRef<HTMLDivElement | null>(null)
   const termRef = React.useRef<Terminal | null>(null)
   const fitRef = React.useRef<FitAddon | null>(null)
@@ -43,7 +47,9 @@ function XtermPane(props: { readonly terminal: TerminalSnapshot; readonly fontSi
     fitRef.current = fit
 
     const d1 = term.onData((data) => {
-      void clientApi.sendTerminalInput(props.terminal.termId, data)
+      void clientApi.sendTerminalInput(props.terminal.termId, data).catch(() => {
+        props.onInputError('终端输入发送失败。请确认当前终端提示，清空尚未提交的输入后重试。')
+      })
     })
     const d2 = term.onResize(({ cols, rows }) => {
       void clientApi.resizeTerminal(props.terminal.termId, cols, rows)
@@ -68,7 +74,7 @@ function XtermPane(props: { readonly terminal: TerminalSnapshot; readonly fontSi
       termRef.current = null
       fitRef.current = null
     }
-  }, [props.terminal.termId])
+  }, [props.terminal.termId, props.onInputError])
 
   React.useEffect(() => {
     if (!termRef.current) return
@@ -331,7 +337,12 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
         'div',
         { className: 'aml-term-stage' },
         activeTerm
-          ? h(XtermPane, { key: activeTerm.termId, terminal: activeTerm, fontSize: snap.settings?.terminalFontSize ?? 13 })
+          ? h(XtermPane, {
+              key: activeTerm.termId,
+              terminal: activeTerm,
+              fontSize: snap.settings?.terminalFontSize ?? 13,
+              onInputError: setNotice,
+            })
           : h(
               'div',
               { className: 'aml-empty-state' },

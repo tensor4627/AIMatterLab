@@ -14,7 +14,7 @@ import {
   resolveSchedulerDefaults,
 } from '../src/jobs/scripts.ts'
 import type { JobNodeState, PluginSettings, ResourceRecord, SshConfig } from '../src/shared/types.ts'
-import { buildWslPtyArgs, spawnWslPty } from '../src/ssh/terminal.ts'
+import { buildWslPtyArgs, spawnWslPty, TerminalPool } from '../src/ssh/terminal.ts'
 import {
   buildControlMasterArgs,
   buildMuxExecArgs,
@@ -80,6 +80,32 @@ test('SSH transport resolves ControlMaster on POSIX/WSL and win_relay on pure Wi
   assert.equal(wslPtyArgs[5], '110')
   assert.equal(wslPtyArgs[6], '32')
   assert.equal(wslPtyArgs[7], 'ssh')
+})
+
+test('Windows SSH login refuses piped fallback without replacing an existing relay', async () => {
+  const resource: ResourceRecord = {
+    id: 'console-fixture', name: 'Console fixture', kind: 'ssh', scheduler: 'slurm',
+    ssh: { ...SAMPLE_SSH, host: 'fixture.invalid', proxyJump: undefined },
+    toolEnvs: {}, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+  }
+  const events: unknown[] = []
+  const manager = new SshManager({ getResource: () => resource } as unknown as StateDatabase, (event) => events.push(event))
+  const existing = manager.startRelaySession(resource.id, () => ({
+    write() {}, resize() {}, kill() {}, onData() {}, onExit() {},
+  }), () => {}, { useWsl: true })
+  const terminals = new TerminalPool(manager, (event) => events.push(event), {
+    platform: 'win32', hasWsl: false, nativePty: null,
+  })
+  const before = events.length
+  try {
+    await assert.rejects(terminals.open({ kind: 'ssh-login', resourceId: resource.id }), /Windows OpenSSH.*ConPTY/)
+    assert.equal(manager.getRelay(resource.id), existing)
+    assert.equal(manager.getStatus(resource.id).state, 'authenticating')
+    assert.equal(events.length, before)
+    assert.deepEqual(terminals.list(), [])
+  } finally {
+    existing.close()
+  }
 })
 
 test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit trap + AOTI gate', () => {

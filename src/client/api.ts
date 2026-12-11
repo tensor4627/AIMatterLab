@@ -85,6 +85,7 @@ type WorkflowActivityEvent = Extract<AimlabEvent, { type: 'ready' | 'workflow.up
   | { readonly type: 'disconnected' }
 const workflowActivityListeners = new Set<(event: WorkflowActivityEvent) => void>()
 const terminalDataListeners = new Set<(termId: string, data: string) => void>()
+const terminalInputQueues = new Map<string, Promise<void>>()
 let eventSource: EventSource | null = null
 let activeSessionId: string | undefined
 
@@ -124,6 +125,20 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     throw new ApiError(data.error || `HTTP ${res.status}`, res.status, { code: data.code, fileId: data.fileId })
   }
   return data as T
+}
+
+function sendTerminalInput(termId: string, data: string): Promise<void> {
+  const previous = terminalInputQueues.get(termId) ?? Promise.resolve()
+  const pending = previous.then(async () => {
+    await apiFetch('/aimlab/terminals/input', { method: 'POST', body: JSON.stringify({ termId, data }) })
+  })
+  terminalInputQueues.set(termId, pending)
+  // A failed write is ambiguous. Stop already queued input, including Enter.
+  const clearQueue = () => {
+    if (terminalInputQueues.get(termId) === pending) terminalInputQueues.delete(termId)
+  }
+  void pending.then(clearQueue, clearQueue)
+  return pending
 }
 
 function applySettingsToDom(settings: PluginSettings | null): void {
@@ -434,8 +449,7 @@ export const clientApi = {
     return out.terminal
   },
 
-  sendTerminalInput: (termId: string, data: string) =>
-    apiFetch('/aimlab/terminals/input', { method: 'POST', body: JSON.stringify({ termId, data }) }),
+  sendTerminalInput,
 
   resizeTerminal: (termId: string, cols: number, rows: number) =>
     apiFetch('/aimlab/terminals/resize', { method: 'POST', body: JSON.stringify({ termId, cols, rows }) }),
