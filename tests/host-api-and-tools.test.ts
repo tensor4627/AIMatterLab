@@ -105,7 +105,7 @@ async function invokeHttp(
   return { statusCode, headers, body: outText, json: () => JSON.parse(outText) as Record<string, any> }
 }
 
-test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authenticated HTTP+SSE routes', async () => {
+test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authenticated HTTP+SSE routes', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'aml-host-'))
   const wsDir = join(tmpDir, 'workspace')
   const prevDataDir = process.env.AIMLAB_DATA_DIR
@@ -123,9 +123,13 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     // Verify skills load cleanly
     const skillProvider = mock.skillFactories[0]()
     const candidates = await skillProvider.list()
-    assert.equal(candidates.length, 6)
+    assert.equal(candidates.length, 7)
     const gpumdSkill = await skillProvider.get(candidates.find((c) => c.name === 'gpumd')!)
     assert.match(gpumdSkill.content, /run\.in/)
+    const onboardingSkill = await skillProvider.get(candidates.find((c) => c.name === 'aimlab-onboarding')!)
+    for (const term of ['工具', '工具组', '计算流程', '作业', '计算资源', '作业面板', '计算流程图', '参数面板', 'SSH 连接']) {
+      assert.ok(onboardingSkill.content.includes(term), `Missing spec term in onboarding skill: ${term}`)
+    }
 
     // Verify /aimlab command
     const cmdRes = await mock.commands.get('aimlab')!.handler({
@@ -182,7 +186,7 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     assert.equal(boot.statusCode, 200)
     const bootJson = boot.json()
     assert.equal(bootJson.workflows.length, 1)
-    assert.equal(bootJson.skills.length, 6)
+    assert.equal(bootJson.skills.length, 7)
 
     // SSE ready event
     const sse = await invokeHttp(mock.routes, 'GET', '/aimlab/events')
@@ -271,7 +275,7 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     assert.equal(savedToolSkill.resource.toolEnvs['custom.rdf'].executable, '/opt/tools/rdf.py')
 
     const refreshedCandidates = await skillProvider.list()
-    assert.equal(refreshedCandidates.length, 8)
+    assert.equal(refreshedCandidates.length, 9)
     const loadedClusterSkill = await skillProvider.get(refreshedCandidates.find((c) => c.name === 'cluster-nju-gpu')!)
     assert.match(loadedClusterSkill.content, /partition `a100`/)
 
@@ -292,7 +296,7 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     const toolList = (await wfTool.execute({ action: 'list_tools' }, {
       callId: 'call_list_tools', name: 'aimlab_workflow', arguments: {}, agent, signal: new AbortController().signal,
     })) as { skills: any[]; customTools: any[] }
-    assert.equal(toolList.skills.length, 8)
+    assert.equal(toolList.skills.length, 9)
     assert.ok(toolList.customTools.some((t) => t.id === 'custom.rdf'))
 
     // Submit custom local job via aimlab_job tool

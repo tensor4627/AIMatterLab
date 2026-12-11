@@ -25,6 +25,11 @@ const SKILL_SPECS: readonly SkillSpec[] = [
     fileUrl: new URL('../../skills/aimlab-core/SKILL.md', import.meta.url),
   },
   {
+    name: 'aimlab-onboarding',
+    description: 'AIMatterLab 新手引导式教程：分步介绍 9 个基础概念与「连接」「流程」「作业」核心用法。',
+    fileUrl: new URL('../../skills/aimlab-onboarding/SKILL.md', import.meta.url),
+  },
+  {
     name: 'gpumd',
     description: 'GPUMD、GPU-Sampling、原生 NEB 与 NEP 势函数训练/评估输入语法与参数手册。',
     fileUrl: new URL('../../skills/gpumd/SKILL.md', import.meta.url),
