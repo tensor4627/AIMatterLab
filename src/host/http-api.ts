@@ -51,21 +51,14 @@ async function readJsonBody(
   return parsed as Record<string, unknown>
 }
 
-function requireSessionId(value: unknown): string {
-  if (typeof value !== 'string' || !value.trim() || value.includes('\0')) {
-    throw new Error('sessionId is required')
-  }
-  return value
-}
-
 export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDeps): () => void {
   const mount = (webCtx: DshPluginContext): (() => void) => {
     const webServer = resolveHostService(webCtx, 'webServer')
     const connection = resolveHostService(webCtx, 'connection')
-    if (!webServer || !connection) return () => {}
+    if (!webServer) return () => {}
 
     const rejectIfUnauthorized = (req: DshHttpIncomingRequest, res: DshHttpServerResponse): boolean => {
-      const code = connection.requestRejection(req)
+      const code = connection?.requestRejection(req)
       if (code === 401 || code === 403) {
         sendJson(res, code, { error: 'Unauthorized' })
         return true
@@ -94,40 +87,12 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
       kind: 'prefix',
       path: '/aimlab',
       handler: async (req, res) => {
+        if (rejectIfUnauthorized(req, res)) return
         const url = new URL(req.url || '/aimlab', 'http://127.0.0.1')
         const pathname = url.pathname
         const method = (req.method || 'GET').toUpperCase()
-        if (pathname === '/aimlab/mode') {
-          // This custom route bypasses the Remote Gateway. Match Connection's owner-only Fetch policy.
-          const admission = connection.admit(req)
-          const rejection = 'rejection' in admission ? admission.rejection
-            : admission.peer.principal.kind !== 'owner' ? 403 : undefined
-          if (rejection !== undefined) {
-            sendJson(res, rejection, { error: 'Unauthorized' })
-            return
-          }
-        } else if (rejectIfUnauthorized(req, res)) return
 
         try {
-          // ── Session mode (browser action only) ────────────────────────────────
-          if (pathname === '/aimlab/mode' && method === 'GET') {
-            const sessionId = requireSessionId(url.searchParams.get('sessionId'))
-            sendJson(res, 200, { enabled: deps.db().getSessionMode(sessionId) })
-            return
-          }
-
-          if (pathname === '/aimlab/mode' && method === 'POST') {
-            const body = await readJsonBody(req)
-            const sessionId = requireSessionId(body.sessionId)
-            if (typeof body.enabled !== 'boolean') {
-              sendJson(res, 400, { error: 'enabled must be a boolean' })
-              return
-            }
-            deps.db().setSessionMode(sessionId, body.enabled)
-            sendJson(res, 200, { enabled: body.enabled })
-            return
-          }
-
           // ── SSE Stream ───────────────────────────────────────────────────────
           if (pathname === '/aimlab/events' && method === 'GET') {
             res.statusCode = 200
@@ -254,12 +219,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
 
           // ── Jobs ─────────────────────────────────────────────────────────────
           if (pathname === '/aimlab/jobs' && method === 'GET') {
-            const queryId = url.searchParams.get('sessionId')
-            const filter = queryId === null ? undefined : { sessionId: requireSessionId(queryId) }
-            const jobs = deps.jobs().listJobs(filter)
-            const ids = filter ? new Set(jobs.flatMap((job) => [job.resourceId, ...job.nodes.map((node) => node.resourceId)])) : null
-            const sshStatuses = ids ? [...ids].map((id) => deps.ssh().getStatus(id)) : undefined
-            sendJson(res, 200, { jobs, sshStatuses })
+            sendJson(res, 200, { jobs: deps.jobs().listJobs() })
             return
           }
 
@@ -432,7 +392,6 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
             const resRec = deps.db().getResource(term.resourceId)
             sendJson(res, 200, {
               terminal: term,
-              status: deps.ssh().getStatus(term.resourceId),
               transportMode: resRec?.ssh ? resolveTransportMode(resRec.ssh) : undefined,
             })
             return
@@ -495,7 +454,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
   const disposers: Array<() => void> = []
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer', 'connection'], (webCtx) => mount(webCtx))
-  } else {
+  } else if (resolveHostService(ctx, 'webServer')) {
     disposers.push(mount(ctx))
   }
 

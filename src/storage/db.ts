@@ -83,10 +83,6 @@ export class StateDatabase {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_workflows_session ON workflows(session_id, updated_at DESC);
-      CREATE TABLE IF NOT EXISTS session_modes (
-        session_id TEXT PRIMARY KEY NOT NULL,
-        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
-      );
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY,
         attempt_id TEXT NOT NULL UNIQUE,
@@ -160,18 +156,6 @@ export class StateDatabase {
     if (id === 'local') return false
     const res = this.db.prepare('DELETE FROM resources WHERE id = ?').run(id)
     return res.changes > 0
-  }
-
-  getSessionMode(sessionId: string): boolean {
-    const row = this.db.prepare('SELECT enabled FROM session_modes WHERE session_id = ?').get(sessionId)
-    return row?.enabled === 1
-  }
-
-  setSessionMode(sessionId: string, enabled: boolean): void {
-    this.db.prepare(`
-      INSERT INTO session_modes (session_id, enabled) VALUES (?, ?)
-      ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled
-    `).run(sessionId, enabled ? 1 : 0)
   }
 
   // ── Workflows ────────────────────────────────────────────────────────────────

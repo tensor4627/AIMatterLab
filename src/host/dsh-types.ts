@@ -102,12 +102,10 @@ export interface DshSystemPromptAssembleContext {
 }
 
 export interface DshSystemPromptService {
-  context(definition: {
+  section(definition: {
     readonly name: string
     readonly order: number
-    readonly text: (context: DshSystemPromptAssembleContext) => string
-    readonly interpolate?: boolean
-    readonly required?: boolean
+    readonly text: string | ((context: DshSystemPromptAssembleContext) => string)
   }): () => void
 }
 
@@ -135,10 +133,7 @@ export interface DshWebServerService {
 }
 
 export interface DshConnectionService {
-  requestRejection(request: DshHttpIncomingRequest): 401 | 403 | undefined
-  admit(request: DshHttpIncomingRequest):
-    | { readonly rejection: 401 | 403 }
-    | { readonly peer: { readonly principal: { readonly kind: string } } }
+  requestRejection(request: { readonly headers: Record<string, string | string[] | undefined> }): 401 | 403 | undefined
 }
 
 export interface DshPluginContext {

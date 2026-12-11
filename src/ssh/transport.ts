@@ -16,10 +16,6 @@ import { openWinRelay, type PtySpawner, type WinRelaySession } from './win-relay
 
 export const shellQuote = (v: string): string => "'" + v.replaceAll("'", "'\\''") + "'"
 
-export const remotePathQuote = (path: string): string => path === '~'
-  ? '"$HOME"'
-  : path.startsWith('~/') ? '"$HOME"' + shellQuote(path.slice(1)) : shellQuote(path)
-
 export function truncateHeadTail(text: string, maxBytes = 8192): string {
   const buf = Buffer.from(text, 'utf8')
   if (buf.byteLength <= maxBytes) return text
@@ -422,6 +418,7 @@ export class SshManager {
     const res = this.getResourceOrThrow(resourceId)
     if (res.kind !== 'ssh' || !res.ssh) throw new Error(`Resource ${resourceId} is not SSH`)
     this.relays.get(resourceId)?.close()
+    this.setStatus({ resourceId, state: 'authenticating', transportMode: 'win_relay' })
     const session = openWinRelay(spawnPty, res.ssh, onAuthOutput, (reason) => {
       if (this.relays.get(resourceId) === session) {
         this.relays.delete(resourceId)
@@ -435,12 +432,6 @@ export class SshManager {
       }
     }, relayOpts)
     this.relays.set(resourceId, session)
-    if (session.isClosed()) {
-      this.relays.delete(resourceId)
-      this.setStatus({ resourceId, state: 'disconnected', transportMode: 'win_relay' })
-    } else {
-      this.markAuthenticating(resourceId, 'win_relay')
-    }
     return session
   }
 
@@ -471,21 +462,13 @@ export class SshManager {
 
     if (mode === 'win_relay') {
       const relay = this.getRelay(resourceId)
-      if (!relay) {
-        const prior = this.getStatus(resourceId)
-        return this.setStatus({ resourceId, state: 'disconnected', transportMode: mode, lastCheckedAt: now, error: prior.error })
-      }
-      // A live login terminal is not a disconnected resource. Keep the handoff
-      // button available while the user authenticates or the relay starts.
-      if (!relay.isReady()) {
-        return this.setStatus({ resourceId, state: 'authenticating', transportMode: mode, lastCheckedAt: now })
+      if (!relay || !relay.isReady()) {
+        return this.setStatus({ resourceId, state: 'disconnected', transportMode: mode, lastCheckedAt: now })
       }
       try {
         await relay.check()
-        if (this.getRelay(resourceId) !== relay) return this.getStatus(resourceId)
         return this.setStatus({ resourceId, state: 'connected', transportMode: mode, lastCheckedAt: now })
       } catch (err) {
-        if (this.getRelay(resourceId) !== relay) return this.getStatus(resourceId)
         return this.setStatus({
           resourceId,
           state: 'disconnected',
@@ -530,7 +513,7 @@ export class SshManager {
   ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly output: string }> {
     const res = this.getResourceOrThrow(resourceId)
     const timeoutMs = opts?.timeoutMs ?? 60000
-    const fullCmd = opts?.cwd ? `cd ${res.kind === 'ssh' ? remotePathQuote(opts.cwd) : shellQuote(opts.cwd)} && ${command}` : command
+    const fullCmd = opts?.cwd ? `cd ${shellQuote(opts.cwd)} && ${command}` : command
 
     if (res.kind === 'local') {
       return new Promise((resolve) => {
@@ -604,7 +587,7 @@ export class SshManager {
         if (mode === 'win_relay') {
           const relay = this.getRelay(resourceId)
           if (!relay) throw new Error(`Win SSH relay unavailable for ${resourceId}`)
-          const remoteTmp = `/tmp/.aml-up-${randomUUID()}.tar.gz`
+          const remoteTmp = `/tmp/.aml-up-${randomUUID().slice(0, 8)}.tar.gz`
           const tarProc = spawn('tar', ['-czf', '-', '-C', opts.localPath, '.'], {
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true,
@@ -615,25 +598,14 @@ export class SshManager {
             tarProc.on('error', reject)
             tarProc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`tar failed (${code}): ${tarErr}`))))
           })
-          const archive = shellQuote(remoteTmp)
-          const dest = remotePathQuote(opts.remotePath)
-          try {
-            const streamed = await relay.putStream(tarProc.stdout, remoteTmp, 600_000, tarExit)
-            const cmd = `gzip -t ${archive} && tar -tzf ${archive} >/dev/null && mkdir -p -- ${dest} && tar -xzf ${archive} -C ${dest}`
-            const r = await relay.exec(cmd, 120_000)
-            if (r.exitCode !== 0) throw new Error(`Remote tar validation or extract failed: ${r.stderr || r.stdout}`)
-            return { ok: true, bytes: streamed.bytes, method: 'relay-native-tar' }
-          } finally {
-            if (tarProc.exitCode === null && tarProc.signalCode === null) {
-              try { tarProc.kill() } catch {}
-            }
-            await tarExit.catch(() => {})
-            // A lost fend ACK can be ambiguous; clean the unique archive path even then.
-            if (!relay.isClosed()) await relay.exec(`rm -f -- ${archive}`, 10_000).catch(() => {})
-          }
+          const [streamed] = await Promise.all([relay.putStream(tarProc.stdout, remoteTmp, 600_000), tarExit])
+          const cmd = `mkdir -p ${shellQuote(opts.remotePath)} && tar xzf ${shellQuote(remoteTmp)} -C ${shellQuote(opts.remotePath)} ; rc=$?; rm -f ${shellQuote(remoteTmp)}; exit $rc`
+          const r = await this.exec(resourceId, cmd, { timeoutMs: 120_000 })
+          if (r.exitCode !== 0) throw new Error(`Remote tar extract failed: ${r.output}`)
+          return { ok: true, bytes: streamed.bytes, method: 'relay-native-tar' }
         }
         const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
-        const remoteCmd = `mkdir -p -- ${remotePathQuote(opts.remotePath)} && tar xzf - -C ${remotePathQuote(opts.remotePath)}`
+        const remoteCmd = `mkdir -p ${shellQuote(opts.remotePath)} && tar xzf - -C ${shellQuote(opts.remotePath)}`
         const args = buildMuxExecArgs(res.ssh, sshSocket, { command: remoteCmd })
         const r = await streamTarUploadViaSsh(mode, args, opts.localPath, 600_000)
         if (r.exitCode !== 0) throw new Error(`SSH directory upload failed: ${r.stderr}`)
@@ -647,14 +619,14 @@ export class SshManager {
         return { ok: true, bytes: up.bytes, method: 'relay-native-stream' }
       }
       const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
-      const mkdirArgs = buildMuxExecArgs(res.ssh, sshSocket, { command: `mkdir -p -- "$(dirname -- ${remotePathQuote(opts.remotePath)})"` })
+      const mkdirArgs = buildMuxExecArgs(res.ssh, sshSocket, { command: `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})"` })
       await runCommandBinary(mode, mkdirArgs, undefined, 30_000)
       const localSftpPath = mode === 'wsl_controlmaster' ? toWslPath(opts.localPath) : opts.localPath
       const sftpRes = await runSftpBatch(mode, res.ssh, sshSocket, [`put ${sftpQuote(localSftpPath)} ${sftpQuote(opts.remotePath)}`]).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }))
       if (sftpRes.exitCode === 0) {
         return { ok: true, bytes: st.size, method: `${mode}-sftp` }
       }
-      const remoteCmd = `mkdir -p -- "$(dirname -- ${remotePathQuote(opts.remotePath)})" && cat > ${remotePathQuote(opts.remotePath)}`
+      const remoteCmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && cat > ${shellQuote(opts.remotePath)}`
       const args = buildMuxExecArgs(res.ssh, sshSocket, { command: remoteCmd })
       const r = await streamFileUploadViaSsh(mode, args, opts.localPath, 600_000)
       if (r.exitCode !== 0) throw new Error(`SSH file upload failed: ${r.stderr}`)
@@ -675,7 +647,7 @@ export class SshManager {
     if (sftpRes.exitCode === 0 && existsSync(opts.localPath)) {
       return { ok: true, bytes: statSync(opts.localPath).size, method: `${mode}-sftp` }
     }
-    const args = buildMuxExecArgs(res.ssh, sshSocket, { command: `cat -- ${remotePathQuote(opts.remotePath)}` })
+    const args = buildMuxExecArgs(res.ssh, sshSocket, { command: `cat ${shellQuote(opts.remotePath)}` })
     const r = await streamFileDownloadViaSsh(mode, args, opts.localPath, 600_000)
     if (r.exitCode !== 0) throw new Error(`SSH download failed: ${r.stderr}`)
     return { ok: true, bytes: r.bytes, method: `${mode}-stream` }

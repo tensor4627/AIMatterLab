@@ -1,15 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { createReadStream, existsSync, statSync } from 'node:fs'
-import type { Readable } from 'node:stream'
+import { createReadStream, createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { deflateSync } from 'node:zlib'
 import type { SshConfig } from '../shared/types.ts'
-import { RELAY_PY } from './relay-worker.ts'
-import { relayFiles } from './relay-files.ts'
-
-const INPUT_CHUNK = 3000 // ASCII bytes, plus the frame header, below the Linux 4096-byte canonical limit.
-const SHELL_CHUNK = 1536
-const asError = (e: unknown): Error => e instanceof Error ? e : new Error(String(e))
 
 export interface PtyHandle {
   write(data: string): void
@@ -24,6 +18,150 @@ export type PtySpawner = (
   args: string[],
   opts: { cols: number; rows: number; cwd?: string; env?: Record<string, string | undefined> },
 ) => PtyHandle
+
+const RELAY_PY = `
+import base64,fcntl,json,os,pty,selectors,signal,struct,sys,termios
+def serve(nonce):
+  sel=selectors.DefaultSelector();chs={};kids={};wfiles={};rfiles={};buf=bytearray();out_buf=bytearray();out_reg=False;pfx=('__AML_R_'+nonce+'__:').encode();seq=0
+  def send(*m):
+    nonlocal seq,out_reg;seq+=1
+    out_buf.extend(pfx+json.dumps((seq,*m),separators=(',',':')).encode()+b':__AML_E__\\r\\n')
+    if not out_reg: sel.register(1,selectors.EVENT_WRITE,-1);out_reg=True
+  def send_out(ch,d):
+    for i in range(0,len(d),4096): send('data',ch,base64.b64encode(d[i:i+4096]).decode())
+  def rsz(fd,c,r): fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',max(2,min(300,r)),max(10,min(500,c)),0,0))
+  def reap():
+    for pid,ch in list(kids.items()):
+      k,st=os.waitpid(pid,os.WNOHANG)
+      if k:
+        del kids[pid];row=chs.get(ch)
+        if row: row['code']=os.WEXITSTATUS(st) if os.WIFEXITED(st) else -os.WTERMSIG(st);fin(ch,row)
+  def fin(ch,row):
+    if row['done'] and row['code'] is not None: del chs[ch];os.close(row['fd']);send('exit',ch,row['code'])
+  def stop(ch,rep=True):
+    row=chs.pop(ch,None)
+    if not row: return
+    if not row['done']:
+      try: sel.unregister(row['fd'])
+      except Exception: pass
+      row['done']=True
+    try: os.close(row['fd'])
+    except OSError: pass
+    if row['pid'] in kids:
+      try: os.killpg(row['pid'],signal.SIGHUP)
+      except OSError: pass
+    if rep: send('exit',ch,row['code'])
+  def open_ch(op,ch,args):
+    reap()
+    if ch in chs or len(chs)>=16: return send('error',ch,'channel_refused')
+    try:
+      if op=='open':
+        pid,fd=pty.fork()
+        if pid==0:
+          rsz(0,args[0],args[1]);sh=os.environ.get('SHELL') or '/bin/sh'
+          os.execl('/bin/sh','sh','-c',args[2]) if args[2] else os.execl(sh,'-'+os.path.basename(sh))
+      else:
+        rfd,wfd=os.pipe();pid=os.fork()
+        if pid==0:
+          os.close(rfd);os.setsid()
+          with open(os.devnull,'rb') as dn: os.dup2(dn.fileno(),0)
+          os.dup2(wfd,1);os.dup2(wfd,2);os.close(wfd);os.execl('/bin/sh','sh','-c',args[0])
+        os.close(wfd);fd=rfd
+      kids[pid]=ch;os.set_blocking(fd,False)
+      chs[ch]={'pid':pid,'fd':fd,'code':None,'pty':op=='open','pend':bytearray(),'done':False}
+      sel.register(fd,selectors.EVENT_READ,ch);send('opened',ch,pid)
+    except Exception as e:
+      send('error',ch,str(e))
+  try:
+    a=termios.tcgetattr(0);a[3]&=~(termios.ECHO|termios.ICANON);termios.tcsetattr(0,termios.TCSANOW,a)
+  except Exception: pass
+  os.set_blocking(0,False);sel.register(0,selectors.EVENT_READ,0);send('ready',nonce)
+  try:
+    while True:
+      for key,_ in sel.select(0.02 if rfiles else 0.2):
+        if key.data==-1:
+          if out_buf:
+            try: n=os.write(1,out_buf[:16384]);del out_buf[:n]
+            except BlockingIOError: pass
+            except OSError: return
+          if not out_buf and out_reg:
+            try: sel.unregister(1)
+            except Exception: pass
+            out_reg=False
+        elif key.data==0:
+          try: d=os.read(0,8192)
+          except BlockingIOError: d=None
+          except OSError: return
+          if d==b'': return
+          if d:
+            buf.extend(d)
+            while b'\\n' in buf:
+              ln,_,rest=buf.partition(b'\\n');buf=bytearray(rest);s=ln.strip()
+              if not s: continue
+              ch_cur=0
+              try:
+                op,ch_cur,*args=json.loads(s)
+                if op=='ping': send('pong',ch_cur)
+                elif op in ('open','exec'): open_ch(op,ch_cur,args)
+                elif op=='fput':
+                  p=os.path.expanduser(args[0]);pd=os.path.dirname(p)
+                  if pd: os.makedirs(pd,exist_ok=True)
+                  wfiles[ch_cur]=open(p,'wb');send('fok',ch_cur,0)
+                elif op=='fdata':
+                  wf=wfiles.get(ch_cur)
+                  if not wf: send('ferr',ch_cur,'file_not_open')
+                  else: wf.write(base64.b64decode(args[0]));send('fok',ch_cur,1)
+                elif op=='fend':
+                  wf=wfiles.pop(ch_cur,None)
+                  if wf: wf.close()
+                  send('fok',ch_cur,2)
+                elif op=='fget':
+                  p=os.path.expanduser(args[0])
+                  rfiles[ch_cur]=open(p,'rb')
+                elif ch_cur in chs:
+                  if op=='close': stop(ch_cur)
+                  elif op=='write' and chs[ch_cur]['pty']:
+                    chs[ch_cur]['pend'].extend(base64.b64decode(args[0]));sel.modify(chs[ch_cur]['fd'],selectors.EVENT_READ|selectors.EVENT_WRITE,ch_cur)
+                  elif op=='resize' and chs[ch_cur]['pty']: rsz(chs[ch_cur]['fd'],*args)
+              except Exception as e:
+                err_op='ferr' if 'op' in locals() and op in ('fput','fdata','fend') else 'error'
+                try: send(err_op,ch_cur,str(e))
+                except Exception: pass
+        else:
+          ch=key.data;row=chs.get(ch)
+          if not row: continue
+          try:
+            if row['pend']:
+              n=os.write(row['fd'],bytes(row['pend'][:4096]));del row['pend'][:n]
+              if not row['pend']: sel.modify(row['fd'],selectors.EVENT_READ,ch)
+            else:
+              d=os.read(row['fd'],8192)
+              if d: send_out(ch,d)
+              else: sel.unregister(row['fd']);row['done']=True;fin(ch,row)
+          except BlockingIOError:
+            pass
+          except OSError:
+            try: sel.unregister(row['fd'])
+            except Exception: pass
+            row['done']=True;fin(ch,row)
+      for rc in list(rfiles):
+        while len(out_buf)<65536:
+          try: d=rfiles[rc].read(16384)
+          except OSError as e:
+            rfiles.pop(rc).close();send('error',rc,str(e));break
+          if d: send_out(rc,d)
+          else:
+            rfiles.pop(rc).close();send('exit',rc,0);break
+      reap()
+  finally:
+    for f in wfiles.values():
+      try: f.close()
+      except Exception: pass
+    for f in rfiles.values():
+      try: f.close()
+      except Exception: pass
+serve(sys.argv[1])
+`.trim()
 
 const unstyle = (s: string): string =>
   s.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, '')
@@ -88,7 +226,7 @@ export interface WinRelaySession {
   isClosed(): boolean
   check(): Promise<void>
   exec(command: string, timeoutMs?: number): Promise<{ stdout: string; stderr: string; exitCode: number }>
-  putStream(source: Readable, remotePath: string, timeoutMs?: number, beforeCommit?: Promise<void>): Promise<{ readonly bytes: number }>
+  putStream(source: NodeJS.ReadableStream, remotePath: string, timeoutMs?: number): Promise<{ readonly bytes: number }>
   putFile(localPath: string, remotePath: string, timeoutMs?: number): Promise<{ readonly bytes: number }>
   getFile(remotePath: string, localPath: string, timeoutMs?: number): Promise<{ readonly bytes: number }>
   openShell(command?: string): Promise<WinRelayChannel>
@@ -119,7 +257,7 @@ export function openWinRelay(
   const proof = proofA + proofB
   const probe = `printf '\\n%s%s\\n' '${proofA}' '${proofB}'\r`
   const relayZlib = deflateSync(Buffer.from(RELAY_PY, 'utf8')).toString('base64')
-  const pyCmd = 'import base64,zlib,sys;exec(zlib.decompress(base64.b64decode("".join(sys.argv[2:]))))'
+  const pyCmd = `import base64,zlib;exec(zlib.decompress(base64.b64decode('${relayZlib}')))`
   const bootstrap = `p=$(command -v python3 || command -v python) && exec "$p" -u -c ${shellQuote(pyCmd)}`
 
   const term = spawnPty(
@@ -132,10 +270,10 @@ export function openWinRelay(
   let preReadyTail = ''
   let probeSent = false
   let handoffResolve: ((ok: boolean) => void) | null = null
-  let handoffPromise: Promise<boolean> | undefined
   let relayWait: { resolve: () => void; reject: (err: Error) => void } | null = null
   let relayCfg: { nonce: string; prefix: string; exitMarker: string; seq: number; tail: string } | null = null
   const pendingPings = new Map<string, { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>()
+  const fileAcks = new Map<number, { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>()
   let inFlightPing: Promise<void> | null = null
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null
   let consecutiveKeepaliveFailures = 0
@@ -143,29 +281,21 @@ export function openWinRelay(
   const exitCallbacks = new Set<(ev: { exitCode: number | null }) => void>()
 
   const channels = new Map<number, {
-    onOpened: () => void
+    onOpened: (ch: WinRelayChannel) => void
+    onOpenErr: (err: Error) => void
     onData?: (data: string) => void
-    finish: (exitCode: number | null, error?: Error) => void
-    stopTimer: () => void
+    onRawData?: (buf: Buffer) => void
+    onExit?: (ev: { exitCode: number | null }) => void
+    queued: string
     decoder: StringDecoder
+    ended: boolean
+    handle: WinRelayChannel
   }>()
 
-  let sendSeq = 0
   const sendFrame = (msg: unknown[]): void => {
-    if (phase !== 'ready') throw new Error('Win SSH relay not ready')
-    const ascii = Buffer.from(JSON.stringify(msg), 'utf8').toString('base64')
-    if (ascii.length > 1_048_576) throw new Error('SSH relay message exceeds 1 MiB encoded limit')
-    try {
-      for (let i = 0; i < ascii.length; i += INPUT_CHUNK) {
-        term.write(`${++sendSeq}:${i + INPUT_CHUNK < ascii.length ? '+' : '.'}:${ascii.slice(i, i + INPUT_CHUNK)}\n`)
-      }
-    } catch (err) {
-      failAll(`ssh_relay_write_failed: ${asError(err).message}`)
-      throw err
-    }
+    if (phase === 'closed') throw new Error('Win SSH relay closed')
+    term.write(JSON.stringify(msg) + '\n')
   }
-
-  const sendBestEffort = (msg: unknown[]): void => { try { sendFrame(msg) } catch {} }
 
   const failAll = (reason: string): void => {
     if (phase === 'closed') return
@@ -184,17 +314,24 @@ export function openWinRelay(
       p.reject(new Error(reason))
     }
     pendingPings.clear()
-    const error = new Error(reason)
-    files.failAll(error)
-    for (const ch of channels.values()) ch.finish(null, error)
+    for (const fa of fileAcks.values()) {
+      clearTimeout(fa.timer)
+      fa.reject(new Error(reason))
+    }
+    fileAcks.clear()
+    for (const ch of channels.values()) {
+      if (!ch.ended) {
+        ch.ended = true
+        ch.onOpenErr(new Error(reason))
+        ch.onExit?.({ exitCode: null })
+      }
+    }
     channels.clear()
     onLost(reason)
-    try { term.kill() } catch {}
   }
 
   const dispatch = (msg: unknown[]): void => {
-    const [type, id, val] = msg
-    const channelId = Number(id)
+    const [type, id, val] = msg as [string, unknown, unknown]
     if (type === 'pong') {
       const pending = pendingPings.get(String(id))
       if (pending) {
@@ -204,18 +341,52 @@ export function openWinRelay(
       }
       return
     }
-    if (files.dispatch(msg)) return
-    const ch = channels.get(channelId)
+    if (type === 'fok') {
+      const fa = fileAcks.get(Number(id))
+      if (fa) {
+        fileAcks.delete(Number(id))
+        clearTimeout(fa.timer)
+        fa.resolve()
+      }
+      return
+    }
+    if (type === 'ferr') {
+      const fa = fileAcks.get(Number(id))
+      if (fa) {
+        fileAcks.delete(Number(id))
+        clearTimeout(fa.timer)
+        fa.reject(new Error(String(val)))
+      }
+      return
+    }
+    const ch = channels.get(Number(id))
     if (!ch) return
     if (type === 'opened') {
-      ch.stopTimer()
-      ch.onOpened()
+      ch.onOpened(ch.handle)
     } else if (type === 'data' && typeof val === 'string') {
-      ch.onData?.(ch.decoder.write(Buffer.from(val, 'base64')))
+      const rawBuf = Buffer.from(val, 'base64')
+      if (ch.onRawData) {
+        ch.onRawData(rawBuf)
+        return
+      }
+      const text = ch.decoder.write(rawBuf)
+      if (ch.onData) ch.onData(text)
+      else ch.queued += text
     } else if (type === 'exit') {
-      ch.finish(typeof val === 'number' ? val : null)
+      if (ch.ended) return
+      ch.ended = true
+      channels.delete(Number(id))
+      const tail = ch.decoder.end()
+      if (tail) {
+        if (ch.onData) ch.onData(tail)
+        else ch.queued += tail
+      }
+      ch.onExit?.({ exitCode: typeof val === 'number' ? val : null })
     } else if (type === 'error') {
-      ch.finish(null, new Error(String(val)))
+      ch.ended = true
+      channels.delete(Number(id))
+      ch.onOpenErr(new Error(String(val)))
+      ch.onExit?.({ exitCode: null })
     }
   }
 
@@ -234,31 +405,25 @@ export function openWinRelay(
         return
       }
       if (start < 0) {
-        relayCfg.tail = buf.slice(-Math.max(relayCfg.exitMarker.length, relayCfg.prefix.length))
+        relayCfg.tail = buf.slice(-relayCfg.exitMarker.length)
         return
       }
       const payloadAt = start + relayCfg.prefix.length
       const endAt = buf.indexOf(':__AML_E__', payloadAt)
       if (endAt < 0) {
-        if (exitAt >= 0 || buf.length - start > 65_536) failAll('ssh_relay_incomplete_frame')
-        else relayCfg.tail = buf.slice(start)
+        relayCfg.tail = buf.slice(start)
         return
       }
       let parsed: [number, ...unknown[]]
       try {
         parsed = JSON.parse(buf.slice(payloadAt, endAt).replace(/[\r\n]/g, '')) as [number, ...unknown[]]
-        if (!Array.isArray(parsed) || !Number.isSafeInteger(parsed[0])) throw new Error('invalid frame')
       } catch {
-        failAll('ssh_relay_invalid_frame')
-        return
+        buf = buf.slice(endAt + ':__AML_E__'.length)
+        continue
       }
       buf = buf.slice(endAt + ':__AML_E__'.length)
       const [seq, ...rest] = parsed
       if (seq <= relayCfg.seq) continue
-      if (seq !== relayCfg.seq + 1) {
-        failAll('ssh_relay_missing_frame')
-        return
-      }
       relayCfg.seq = seq
       consecutiveKeepaliveFailures = 0
       if (phase === 'starting' && rest[0] === 'ready' && rest[1] === relayCfg.nonce) {
@@ -285,8 +450,6 @@ export function openWinRelay(
       }
     }
   }
-
-  const files = relayFiles(() => ensureRelay(), () => ++serial, sendFrame, sendBestEffort)
 
   term.onData((data) => {
     if (phase === 'closed') return
@@ -335,89 +498,59 @@ export function openWinRelay(
     }
     phase = 'starting'
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => failAll('Timed out starting remote SSH relay'), 15_000)
+      const timer = setTimeout(() => {
+        if (phase === 'starting') {
+          phase = 'authenticated'
+          relayCfg = null
+          reject(new Error('Timed out starting remote SSH relay'))
+        }
+      }, 15000)
       relayWait = {
         resolve: () => { clearTimeout(timer); resolve() },
         reject: (err) => { clearTimeout(timer); reject(err) },
       }
-      try {
-        term.resize(500, 30)
-        // POSIX shell line continuations preserve a single command but each
-        // physical line fits the canonical input buffer of every upstream PTY.
-        const workerArgs = relayZlib.match(/.{1,3000}/g)!.map(shellQuote)
-        const lines = [
-          `/bin/sh -c ${shellQuote(bootstrap + ' "$@"')} aimlab-relay ${rNonce}`,
-          ...workerArgs,
-        ]
-        lines[lines.length - 1] += `; printf '\\n%s%s\\n' '${exitA}' '${exitB}'`
-        for (let i = 0; i < lines.length; i += 1) {
-          term.write(lines[i] + (i + 1 < lines.length ? ' \\\r' : '\r'))
-        }
-      } catch (err) {
-        failAll(asError(err).message)
-      }
+      term.resize(500, 30)
+      term.write(`/bin/sh -c ${shellQuote(bootstrap + ' ' + rNonce)}; printf '\\n%s%s\\n' '${exitA}' '${exitB}'\r`)
     })
   }
 
-  const openChannel = async (ptyMode: boolean, command?: string, timeoutMs = 15_000): Promise<WinRelayChannel & {
-    onExit(fn: (ev: { exitCode: number | null; error?: Error }) => void): void
-  }> => {
+  const openChannel = async (ptyMode: boolean, command?: string): Promise<WinRelayChannel> => {
     await ensureRelay()
     const id = ++serial
-    return new Promise((resolve, reject) => {
-      let queued = ''
-      let dataCb: ((data: string) => void) | undefined
-      let exitCb: ((ev: { exitCode: number | null; error?: Error }) => void) | undefined
-      let end: { exitCode: number | null; error?: Error } | undefined
-      const decoder = new StringDecoder('utf8')
-      const onData = (text: string): void => {
-        if (dataCb) dataCb(text)
-        else queued += text
-      }
-      const finish = (exitCode: number | null, error?: Error): void => {
-        if (end) return
-        end = { exitCode, error }
-        clearTimeout(timer)
-        channels.delete(id)
-        const tail = decoder.end()
-        if (tail) onData(tail)
-        reject(error ?? new Error('SSH relay channel ended before opening'))
-        exitCb?.(end)
-      }
-      const timer = setTimeout(() => {
-        finish(null, new Error(`SSH relay channel open timed out after ${timeoutMs}ms`))
-        sendBestEffort(['close', id])
-      }, timeoutMs)
-      const handle = {
-        write: (data: string) => {
-          if (end) return
+    return new Promise<WinRelayChannel>((resolve, reject) => {
+      const handle: WinRelayChannel = {
+        write: (data) => {
           const buf = Buffer.from(data, 'utf8')
-          for (let i = 0; i < buf.length; i += SHELL_CHUNK) {
-            sendBestEffort(['write', id, buf.subarray(i, i + SHELL_CHUNK).toString('base64')])
+          for (let i = 0; i < buf.length; i += 8192) {
+            sendFrame(['write', id, buf.subarray(i, i + 8192).toString('base64')])
           }
         },
-        resize: (cols: number, rows: number) => { if (!end) sendBestEffort(['resize', id, cols, rows]) },
-        kill: () => {
-          if (end) return
-          finish(null)
-          sendBestEffort(['close', id])
-        },
-        onData: (fn: (data: string) => void) => {
-          dataCb = fn
-          if (queued) {
-            const pending = queued
-            queued = ''
-            fn(pending)
+        resize: (cols, rows) => sendFrame(['resize', id, cols, rows]),
+        kill: () => sendFrame(['close', id]),
+        onData: (fn) => {
+          const entry = channels.get(id)
+          if (!entry) return
+          entry.onData = fn
+          if (entry.queued) {
+            fn(entry.queued)
+            entry.queued = ''
           }
         },
-        onExit: (fn: (ev: { exitCode: number | null; error?: Error }) => void) => {
-          if (end) fn(end)
-          else exitCb = fn
+        onExit: (fn) => {
+          const entry = channels.get(id)
+          if (!entry) { fn({ exitCode: null }); return }
+          entry.onExit = fn
         },
       }
-      channels.set(id, { onOpened: () => resolve(handle), onData, finish, stopTimer: () => clearTimeout(timer), decoder })
-      try { sendFrame(ptyMode ? ['open', id, 120, 30, command ?? null] : ['exec', id, command ?? '']) }
-      catch (err) { finish(null, asError(err)) }
+      channels.set(id, {
+        onOpened: resolve,
+        onOpenErr: reject,
+        queued: '',
+        decoder: new StringDecoder('utf8'),
+        ended: false,
+        handle,
+      })
+      sendFrame(ptyMode ? ['open', id, 120, 30, command ?? null] : ['exec', id, command ?? ''])
     })
   }
 
@@ -428,16 +561,15 @@ export function openWinRelay(
     resizeAuth: (cols, rows) => {
       if (phase === 'prompt') term.resize(cols, rows)
     },
-    isReady: () => phase === 'ready',
+    isReady: () => phase === 'authenticated' || phase === 'starting' || phase === 'ready',
     isClosed: () => phase === 'closed',
     startRelay: () => ensureRelay(),
     async confirmAuthenticated() {
       if (phase === 'closed') return false
       if (phase !== 'prompt') return true
-      if (handoffPromise) return handoffPromise
       authTail = ''
       probeSent = true
-      handoffPromise = new Promise<boolean>((resolve) => {
+      return new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => {
           handoffResolve = null
           probeSent = false
@@ -447,9 +579,8 @@ export function openWinRelay(
           clearTimeout(timer)
           resolve(ok)
         }
-        try { term.write(probe) } catch (err) { failAll(asError(err).message) }
-      }).finally(() => { handoffPromise = undefined })
-      return handoffPromise
+        term.write(probe)
+      })
     },
     async check() {
       if (phase === 'closed' || phase === 'prompt') throw new Error('Not authenticated')
@@ -475,27 +606,132 @@ export function openWinRelay(
       return inFlightPing
     },
     async exec(command, timeoutMs = 60000) {
-      const start = performance.now()
-      const ch = await openChannel(false, command, Math.min(timeoutMs, 15_000))
+      const ch = await openChannel(false, command)
       return new Promise((resolve, reject) => {
         let out = ''
         const timer = setTimeout(() => {
-          reject(new Error(`Remote command timed out after ${timeoutMs}ms`))
           ch.kill()
-        }, Math.max(0, timeoutMs - (performance.now() - start)))
+          reject(new Error(`Remote command timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
         ch.onData((d) => { out += d })
-        ch.onExit((ev: { exitCode: number | null; error?: Error }) => {
+        ch.onExit((ev) => {
           clearTimeout(timer)
-          if (ev.exitCode === null) reject(ev.error ?? new Error('Remote command exit not received'))
-          else resolve({ stdout: out, stderr: '', exitCode: ev.exitCode })
+          resolve({ stdout: out, stderr: '', exitCode: ev.exitCode ?? 1 })
         })
       })
     },
-    putStream: files.putStream,
-    putFile: (localPath, remotePath, timeoutMs) => files.putStream(createReadStream(localPath), remotePath, timeoutMs),
-    getFile: files.getFile,
+    async putStream(source, remotePath, timeoutMs = 600_000) {
+      await ensureRelay()
+      const id = ++serial
+      const sendFileOp = (op: 'fput' | 'fdata' | 'fend', arg?: string) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            fileAcks.delete(id)
+            reject(new Error(`Remote file upload op ${op} timed out`))
+          }, Math.min(timeoutMs, 30_000))
+          fileAcks.set(id, { resolve, reject, timer })
+          try {
+            sendFrame(arg !== undefined ? [op, id, arg] : [op, id])
+          } catch (err) {
+            clearTimeout(timer)
+            fileAcks.delete(id)
+            reject(err instanceof Error ? err : new Error(String(err)))
+          }
+        })
+
+      await sendFileOp('fput', remotePath)
+      let bytes = 0
+      let aborted = false
+      try {
+        for await (const rawChunk of source as AsyncIterable<Buffer | string>) {
+          const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+          for (let i = 0; i < buf.byteLength; i += 24576) {
+            const piece = buf.subarray(i, i + 24576)
+            bytes += piece.byteLength
+            await sendFileOp('fdata', piece.toString('base64'))
+          }
+        }
+      } catch (err) {
+        aborted = true
+        try { sendFrame(['fend', id]) } catch {}
+        throw err
+      }
+      if (!aborted) {
+        await sendFileOp('fend')
+      }
+      return { bytes }
+    },
+    putFile: (localPath, remotePath, timeoutMs = 600_000) =>
+      sessionApi.putStream(createReadStream(localPath, { highWaterMark: 24576 }), remotePath, timeoutMs),
+    async getFile(remotePath, localPath, timeoutMs = 600_000) {
+      await ensureRelay()
+      mkdirSync(dirname(localPath), { recursive: true })
+      const id = ++serial
+      return new Promise<{ readonly bytes: number }>((resolve, reject) => {
+        const ws = createWriteStream(localPath)
+        let bytes = 0
+        let settled = false
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          channels.delete(id)
+          ws.destroy()
+          reject(new Error(`Remote file download timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+
+        const handle: WinRelayChannel = {
+          write: () => {},
+          resize: () => {},
+          kill: () => {},
+          onData: () => {},
+          onExit: () => {},
+        }
+        channels.set(id, {
+          onOpened: () => {},
+          onOpenErr: (err) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            ws.destroy()
+            reject(err)
+          },
+          onRawData: (buf) => {
+            bytes += buf.byteLength
+            ws.write(buf)
+          },
+          onExit: (ev) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            ws.end(() => {
+              if (ev.exitCode === 0 || ev.exitCode === null) {
+                resolve({ bytes })
+              } else {
+                reject(new Error(`Remote file download failed with code ${ev.exitCode}`))
+              }
+            })
+          },
+          queued: '',
+          decoder: new StringDecoder('utf8'),
+          ended: false,
+          handle,
+        })
+        try {
+          sendFrame(['fget', id, remotePath])
+        } catch (err) {
+          settled = true
+          clearTimeout(timer)
+          channels.delete(id)
+          ws.destroy()
+          reject(err instanceof Error ? err : new Error(String(err)))
+        }
+      })
+    },
     openShell: (command) => openChannel(true, command),
-    close: () => failAll('ssh_disconnected_by_user'),
+    close: () => {
+      try { term.kill() } catch {}
+      failAll('ssh_disconnected_by_user')
+    },
     onExit: (fn) => {
       if (phase === 'closed') fn({ exitCode: null })
       else exitCallbacks.add(fn)

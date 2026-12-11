@@ -5,6 +5,21 @@ import { h, React, type ClientContext } from './runtime.ts'
 
 export type AimlabCenterTab = 'settings' | 'jobs' | 'connections' | 'tools'
 
+let requestedCenterTab: AimlabCenterTab | null = null
+const centerTabListeners = new Set<() => void>()
+
+export function openAimlabCenter(ctx: ClientContext | undefined, tab?: AimlabCenterTab): void {
+  if (tab) {
+    requestedCenterTab = tab
+    for (const fn of centerTabListeners) fn()
+  }
+  if (ctx?.layout?.selectPanel) {
+    ctx.layout.selectPanel('aimatterlab')
+    return
+  }
+  ctx?.get?.<{ selectPanel?: (id: string) => void }>('layout')?.selectPanel?.('aimatterlab')
+}
+
 export function AimlabLogoIcon(props?: { readonly size?: number }) {
   const size = props?.size ?? 16
   return h(
@@ -49,10 +64,24 @@ export function AimlabSidebarIcon(props?: { readonly size?: number }) {
 
 export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
   const [snap, setSnap] = React.useState(getStoreSnapshot)
-  const [tab, setTab] = React.useState<AimlabCenterTab>('settings')
+  const [tab, setTab] = React.useState<AimlabCenterTab>(() => requestedCenterTab ?? 'settings')
   const [notice, setNotice] = React.useState<string | null>(null)
 
   React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot())), [])
+  React.useEffect(() => {
+    if (requestedCenterTab) {
+      setTab(requestedCenterTab)
+      requestedCenterTab = null
+    }
+    const onRequest = () => {
+      if (requestedCenterTab) {
+        setTab(requestedCenterTab)
+        requestedCenterTab = null
+      }
+    }
+    centerTabListeners.add(onRequest)
+    return () => { centerTabListeners.delete(onRequest) }
+  }, [])
 
   const settings = snap.settings
   const isFullWorkspace = tab === 'jobs' || tab === 'connections'
@@ -287,6 +316,25 @@ export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
             ),
           ),
         ),
+  )
+}
+
+export function AimlabComposerPill({ ctx }: { readonly ctx?: ClientContext }) {
+  const [snap, setSnap] = React.useState(getStoreSnapshot)
+  React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot())), [])
+  const unreadCount = snap.jobs.filter((j) => j.needsAttention).length
+
+  return h(
+    'button',
+    {
+      type: 'button',
+      className: 'aml-composer-pill',
+      title: '打开 AIMatterLab 控制中心（配置 SSH 连接、查看全局作业与科学手册）',
+      onClick: () => openAimlabCenter(ctx, unreadCount > 0 ? 'jobs' : 'connections'),
+    },
+    h(AimlabLogoIcon, { size: 14 }),
+    h('span', null, 'AIMatterLab'),
+    unreadCount > 0 ? h('span', { className: 'aml-badge' }, String(unreadCount)) : h('span', { className: 'aml-muted' }, '连接/作业'),
   )
 }
 

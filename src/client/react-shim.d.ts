@@ -1,6 +1,5 @@
 declare module 'react' {
   export const Fragment: unique symbol
-  export function useId(): string
   export function createElement(
     type: unknown,
     props?: Record<string, unknown> | null,
