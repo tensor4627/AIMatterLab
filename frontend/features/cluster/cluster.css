@@ -486,3 +486,12 @@
     }
   }
 }
+
+.magus-frame-view .structure-wrap {height:clamp(340px,48vh,560px);}
+.magus-frame-view dl {display:flex;flex-wrap:wrap;gap:12px 24px;font-variant-numeric:tabular-nums;}
+.magus-frame-view dd {margin:0;}
+:is([data-testid="magus-pa-results"],.magus-smfr-results) {overflow-x:auto;}
+:is([data-testid="magus-pa-results"],.magus-smfr-results) table {width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;}
+:is([data-testid="magus-pa-results"],.magus-smfr-results) th,:is([data-testid="magus-pa-results"],.magus-smfr-results) td {text-align:left;padding:.4rem .55rem;border-bottom:1px solid var(--line);}
+.magus-trained-model {overflow-wrap:anywhere;}
+.magus-trained-model details {margin-block:.6em;}

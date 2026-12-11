@@ -66,18 +66,18 @@
       {
         "source_id": "studio-worker",
         "path": "studio_worker/tools/scientific.py",
-        "sha256": "39c40611a0d92c5d4e0caea13ef98b387ab9c70d58698f78c9f3fa2b0aee94e7",
-        "bytes": 9787,
-        "observed_source": "AIMatterLab integrated development source, identified by whole-file SHA-256",
+        "sha256": "8be3f8a65c6e374bd94c3b9384e522447c8c4a54ef669b7d4c1effa6abf09d0b",
+        "bytes": 9911,
+        "observed_source": "Merged AIMatterLab v0.3.1 with retained MAGUS integration; source-byte identity only, not new scientific validation.",
         "role": "frame_and_label_inspection",
         "line_ranges": [
           [
-            107,
-            131
+            109,
+            133
           ]
         ],
         "read_scope": "Whole-file byte identity verified. Ranges locate supporting source; rule assertions remain limited to reviewed symbols, not a full source audit or runtime execution.",
-        "observed_on": "2026-12-02"
+        "observed_on": "2026-12-04"
       }
     ],
     "primary_references": [

@@ -1,0 +1,14 @@
+import {magusText} from '../../ui/magus-text';
+import Disclosure from '../../ui/Disclosure';
+import {OptimizationTable,validOptimization} from './MagusOptimization';
+import type {MagusChgnet} from '../../../contracts/dto/runs';
+import {t} from '../../ui/i18n';
+
+export default function ChgnetResults({report:q}:{report:MagusChgnet}){
+ if(q.calculator!=='chgnet'||!['scf','relax'].includes(q.mode)||q.mode==='relax'&&(typeof q.variable_cell!=='boolean'||!validOptimization(q.frames))||!q.runtime?.sha256||!q.frames?.length||!q.frames.every(f=>f.stress_eV_A3?.length===6&&f.symbols?.length===f.moment_magnitudes_muB?.length&&f.symbols?.length>0&&f.moment_magnitudes_muB.every(x=>Number.isFinite(x)&&x>=0)&&[f.energy_eV,f.enthalpy_eV_atom,f.max_force_eV_A,...f.stress_eV_A3].every(Number.isFinite)))return null;
+ const style={borderSpacing:'12px 4px',textAlign:'left' as const};return <section data-testid="chgnet-results"><h4>CHGNet · {t(q.mode==='scf'?magusText('method.fixedSinglePoint'):q.variable_cell?magusText('copy.33dcdfef8da9'):magusText('copy.a70fc2b8bb33'))}</h4><p>MPtrj v{q.runtime.model_version} · CHGNet {q.runtime.version} · {q.device_name} · PyTorch {q.runtime.torch}</p><p>P = {q.pressure_GPa} GPa · H = (E + PV) / N</p>
+ <table style={style}><thead><tr>{[magusText('copy.b9d33622822b'),magusText('copy.543f71de8497'),magusText('copy.687f54767e14'),magusText('copy.34b1a333aca5'),magusText('copy.a2c3ff3df6c3')].map(k=><th key={k}>{t(k)}</th>)}</tr></thead><tbody>{q.frames.map(f=><tr key={f.frame}><td>{f.frame+1}</td><td>{f.formula}</td><td>{f.energy_eV.toFixed(6)}</td><td>{f.enthalpy_eV_atom.toFixed(6)}</td><td>{f.max_force_eV_A.toFixed(6)}</td></tr>)}</tbody></table>
+ {q.mode==='relax'&&<OptimizationTable variable={q.variable_cell} rows={q.frames} testId="chgnet-optimization"/>}
+  <Disclosure summary={<> {magusText('copy.abae08e81a19')} · μB</>}><p>{magusText('copy.21906fd4db82')}</p><table style={style}><thead><tr>{[magusText('copy.b9d33622822b'),magusText('copy.bb8c741f9ef7'),magusText('copy.a1c1675f5df8'),'|μ| (μB)'].map(k=><th key={k}>{t(k)}</th>)}</tr></thead><tbody>{q.frames.flatMap(f=>f.symbols.map((s,i)=><tr key={`${f.frame}-${i}`}><td>{f.frame+1}</td><td>{i+1}</td><td>{s}</td><td>{f.moment_magnitudes_muB[i].toFixed(6)}</td></tr>))}</tbody></table></Disclosure>
+ <Disclosure summary={<> {magusText('copy.8ef51b23de28')} · eV/Å³</>}><table style={style}><thead><tr><th>{magusText('copy.b9d33622822b')}</th>{['xx','yy','zz','yz','xz','xy'].map(k=><th key={k}>{k}</th>)}</tr></thead><tbody>{q.frames.map(f=><tr key={f.frame}><td>{f.frame+1}</td>{f.stress_eV_A3.map((v,i)=><td key={i}>{v.toFixed(7)}</td>)}</tr>)}</tbody></table></Disclosure><Disclosure summary={<> {magusText('copy.bed82867c1a0')}</>}><p>{q.parameter_count} parameters · {q.state_tensors} tensors<br/>SHA-256 · <code>{q.runtime.sha256}</code></p></Disclosure></section>;
+}

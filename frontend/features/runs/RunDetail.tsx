@@ -1,3 +1,34 @@
+import {magusText} from '../../ui/magus-text';
+import LoadingFeedback from '../../ui/LoadingFeedback';
+import {UpdateCandidate} from '../tools/MagusUpdate';
+import MatterSimResults,{magusCpu} from '../tools/MagusMatterSim';
+import {DftbResults} from '../tools/MagusDftb';
+import {PressureResults} from '../tools/MagusPressure';
+import AniResults from '../tools/MagusAni';
+import QuipResults from '../tools/MagusQuip';
+import {TernaryResults} from '../tools/MagusTernary';
+import LammpsResults from '../tools/MagusLammps';
+import {DatasetResults} from '../tools/MagusDatasetUpdate';
+import SharedMtpResults from '../tools/MagusSharedMtp';
+import StagePotentials from '../tools/MagusStagePotentials';
+import SearchOperatorResults from '../tools/MagusSearchOperators';
+import CompositionResults from '../tools/MagusStageComposition';
+import ExternalResults from '../tools/MagusExternalResults';
+import ChgnetResults from '../tools/MagusChgnet';
+import KimResults,{KimSearchResults} from '../tools/MagusKim';
+import LayerGeometry from '../tools/MagusLayerGeometry';
+import MolecularGeometry from '../tools/MagusMolecularGeometry';
+import BinaryHullResults from '../tools/MagusBinaryHull';
+import XtbResults from '../tools/MagusXtb';
+import TbliteResults,{TbliteSearchResults} from '../tools/MagusTblite';
+import QeSearchResults from '../tools/MagusQeSearch';
+import QeTrainingResults from '../tools/MagusQeTraining';
+import {QeScfResults} from '../tools/MagusQeScf';
+import {SmfrResults} from '../tools/MagusSmfr';
+import {ParallelSearchResults} from '../tools/MagusParallelSearch';
+import {SelfTestResults} from '../tools/MagusSelfTest';
+import {GenerationStatistics,readLocalPlot} from '../tools/MagusAnalysis';
+import MagusSymmetry from '../tools/MagusSymmetry';
 import Notice from '../../ui/Notice';
 import {observedRunRevision} from '../../../contracts/compute/run-operation-receipt.mjs';
 import Button from '../../ui/Button';
@@ -44,7 +75,7 @@ export default function RunDetail({run,conversationLink,sourceScope,connected=tr
  const workingRef=useRef<symbol|null>(null),auxiliaryRef=useRef(false),mounted=useRef(false),fileFlight=useRef<{key:string;sequence:number}|null>(null),previewFlight=useRef<{key:string;sequence:number}|null>(null);
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;workingRef.current=null;};},[]);
  const [workingLabel,setWorkingLabel]=useState(''),[auxiliary,setAuxiliary]=useState<{identity:string;label:string}|null>(null),[previewLoading,setPreviewLoading]=useState<{identity:string;sequence:number}|null>(null);
- const [tab,setTab]=useState('日志'),[logState,setLogState]=useState({chunks:[] as string[],truncated:false}),[files,setFiles]=useState<any[]>([]),[selected,setSelected]=useState(''),[text,setText]=useState(''),[structure,setStructure]=useState<any>(null),[frame,setFrame]=useState(0);
+ const [tab,setTab]=useState(run.magus_restart?'概览':'日志'),[logState,setLogState]=useState({chunks:[] as string[],truncated:false}),[files,setFiles]=useState<any[]>([]),[selected,setSelected]=useState(''),[text,setText]=useState(''),[structure,setStructure]=useState<any>(null),[frame,setFrame]=useState(0);
  const resultTab=['产物','曲线','结构','评估'].includes(tab);
  const tabGroupId=useId(),viewChoice=useRef(0);
  function selectView(next:string){viewChoice.current++;setTab(next);}
@@ -58,7 +89,7 @@ export default function RunDetail({run,conversationLink,sourceScope,connected=tr
  const workflowBound=run.studio_workflow_binding!==undefined,workflowRunRef=useRef({bound:workflowBound,id:run.id,status:run.status,superseded:!!run.superseded_by});workflowRunRef.current={bound:workflowBound,id:run.id,status:run.status,superseded:!!run.superseded_by};
   const [resumePending,setResumePending]=useState(false),[resumeIssue,setResumeIssue]=useState<{identity:string;raw:string|null}|null>(null);
   const [discardResume,setDiscardResume]=useState<ResumeDiscard|null>(null),discardResumeRef=useRef<ResumeDiscard|null>(null);
- const continuation=runContinuation(run.engine,run.parameters?.mode),continuationRef=useRef(continuation);continuationRef.current=continuation;
+ const continuation=runContinuation(run.engine,run.parameters?.mode,run.status,!!(run.parameters?.native_plugin||run.parameters?.stage_chain||run.parameters?.train_nep||run.parameters?.use_parallel||run.parameters?.use_smfr||Object.keys(run.inputs||{}).some(n=>n.endsWith('/pw.relax')))),continuationRef=useRef(continuation);continuationRef.current=continuation;
  const identity=JSON.stringify([sourceScope,run.id,run.project_id,run.environment_id,run.directory]);
  const expectedSourceId=/^\["worker-source","([a-f0-9]{64})"\]$/.exec(sourceScope)?.[1];
  const historyOrigin=workflowOrigin&&/^[a-f0-9]{64}$/.test(workflowOrigin.sourceId)?workflowOrigin:undefined;
@@ -127,7 +158,7 @@ export default function RunDetail({run,conversationLink,sourceScope,connected=tr
 
  useEffect(()=>{
   fileSeq.current++;previewSeq.current++;workingRef.current=null;setWorking(false);
-   setLogState({chunks:[],truncated:false});setFiles([]);setSelected('');setStructure(null);setText('');setImage('');setAnalysis(null);setLoadingFile(false);setFileError('');setTab('日志');
+   setLogState({chunks:[],truncated:false});setFiles([]);setSelected('');setStructure(null);setText('');setImage('');setAnalysis(null);setLoadingFile(false);setFileError('');setTab(run.magus_restart?'概览':'日志');
    setFileRange(null);setActionMessage('');setLogEvidenceRange(null);terminalLogRead.current=false;
   setLogObservation(null);let disposed=false,offset=0,applied:{offset:number;text:string}|null=null;
   const reader=new ObservedRead(async()=>{
@@ -348,7 +379,7 @@ export default function RunDetail({run,conversationLink,sourceScope,connected=tr
    {!workflowBound&&<Button tooltip={continuation.reason?tr(continuation.reason):undefined}   disabled={readOnly||!connected||!continuation.allowed||working||resumeStorageError||legacyResume?.identity===identity||!!run.superseded_by||!['succeeded','failed','cancelled'].includes(run.status)} onClick={openContinuation}><RotateCw size={14}/>{tr("续算")}</Button>}
    <Button variant="icon" size="sm" disabled={!connected||!!readRun} disabledReason={tr(readRun?'提交、续算等操作需匹配原服务与权限。':'作业服务未连接')} aria-label={tr("导出不可变输入与复现记录 ZIP")} onClick={()=>void auxiliaryAction(tr('正在导出运行记录…'),async()=>{await invoke('export',{run});})}><Download size={16} aria-hidden="true"/></Button>
   </div>
-  <div className="detail-meta"><span>{tr('GPU 编号')} {run.gpu}</span><span>{tr("上限")}{run.max_seconds}s</span><span>{tr("输入已快照")}</span><span>{new Date(run.created_at*1000).toLocaleString()}</span></div>
+  <div className="detail-meta"><span>{magusCpu(run)?'CPU':`${tr('GPU 编号')} ${run.gpu}`}</span><span>{tr("上限")}{run.max_seconds}s</span><span>{tr("输入已快照")}</span><span>{new Date(run.created_at*1000).toLocaleString()}</span></div>
   <TabList className="subtabs" label={run.name}>
    {['概览','日志','结果','输入'].map(label=><button key={label} type="button" role="tab" data-control="tab"
     id={tabGroupId+'-'+label} aria-controls={tabGroupId+'-panel'} aria-selected={primaryTab===label} tabIndex={primaryTab===label?0:-1}
@@ -364,6 +395,41 @@ export default function RunDetail({run,conversationLink,sourceScope,connected=tr
    <section className="run-checks"><h4>{tr('验证范围')} <Badge status={run.validation.status}/></h4>
     {validationScope&&<p>{validationScope}</p>}{run.validation.message&&run.validation.message!==run.validation.scope&&<p>{run.validation.message}</p>}
     {run.validation.scientific_status&&<p>{tr('科学验证')} · <Badge status={run.validation.scientific_status}/></p>}
+    {run.output_validation&&<p>{tr('产物检查')} · <Badge status={run.output_validation.status}/> {run.output_validation.message||run.output_validation.scope}</p>}
+    {run.output_validation?.native_operation&&<section data-testid="native-operation-result"><h4>MAGUS · {run.output_validation.native_operation.plan.plugin} · {run.output_validation.native_operation.plan.device.toUpperCase()}</h4><p>{run.output_validation.native_operation.stages.map(s=>s.stage+': '+s.plugin).join(' → ')} · {run.output_validation.frames} {magusText('copy.b9d33622822b')}</p>{run.output_validation.native_operation.models.map(m=><p key={m.stage+'/'+m.destination}>{m.stage} / {m.model}<br/>SHA-256 · <code>{m.sha256}</code></p>)}</section>}
+     {run.output_validation?.status==='passed'&&run.output_validation.stage_potentials&&<StagePotentials rows={run.output_validation.stage_potentials}/>}
+     {run.engine==='magus.calculate'&&run.output_validation?.status==='passed'&&run.output_validation.external_calculator&&<ExternalResults report={run.output_validation.external_calculator}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.status==='passed'&&run.output_validation.dataset_update&&<DatasetResults report={run.output_validation.dataset_update}/>}
+     {run.engine==='magus.calculate'&&run.output_validation?.status==='passed'&&run.output_validation.mtp_shared&&<SharedMtpResults report={run.output_validation.mtp_shared}/>}
+     {run.engine==='magus.calculate'&&run.output_validation?.dftb&&<DftbResults report={run.output_validation.dftb}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.pressure_report&&<PressureResults report={run.output_validation.pressure_report}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.ani&&<AniResults report={run.output_validation.ani}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.quip&&<QuipResults report={run.output_validation.quip}/>}
+    {run.engine==='magus.summary'&&run.output_validation?.phase_summary&&<TernaryResults report={run.output_validation.phase_summary}/>}
+     {run.engine==='magus.summary'&&run.output_validation?.ternary_summary&&<TernaryResults report={run.output_validation.ternary_summary}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.lammps&&<LammpsResults report={run.output_validation.lammps}/>}
+     {run.engine==='magus.calculate'&&run.output_validation?.chgnet&&<ChgnetResults report={run.output_validation.chgnet}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.kim&&<KimResults report={run.output_validation.kim}/>} {run.engine==='magus.search'&&run.output_validation?.kim_search&&<KimSearchResults report={run.output_validation.kim_search}/>}
+    {run.engine==='magus.generate'&&run.output_validation?.molecular_geometry&&<MolecularGeometry report={run.output_validation.molecular_geometry}/>}
+    {run.engine==='magus.generate'&&run.output_validation?.layer_geometry&&<LayerGeometry report={run.output_validation.layer_geometry}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.mattersim&&<MatterSimResults report={run.output_validation.mattersim}/>}
+    {run.engine==='magus.search'&&run.output_validation?.status==='passed'&&run.output_validation.search_operators&&<SearchOperatorResults report={run.output_validation.search_operators}/>}
+    {run.engine==='magus.search'&&run.output_validation?.status==='passed'&&run.output_validation.stage_composition&&<CompositionResults report={run.output_validation.stage_composition}/>}
+    {run.engine==='magus.search'&&run.output_validation?.binary_hull&&<BinaryHullResults report={run.output_validation.binary_hull}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.xtb&&<XtbResults report={run.output_validation.xtb}/>}
+    {run.engine==='magus.calculate'&&run.output_validation?.tblite&&<TbliteResults report={run.output_validation.tblite}/>}{run.engine==='magus.search'&&run.output_validation?.tblite_search&&<TbliteSearchResults report={run.output_validation.tblite_search}/>}
+     {run.engine==='magus.calculate'&&[run.output_validation?.qe_scf,run.output_validation?.qe_relax].map(r=>r&&<QeScfResults key={r.mode} report={r}/>)}
+     {run.engine==='magus.search'&&run.output_validation?.qe_training&&<QeTrainingResults report={run.output_validation.qe_training}/>}
+      {run.engine==='magus.search'&&run.output_validation?.qe_search&&<QeSearchResults report={run.output_validation.qe_search}/>}
+      {run.engine==='magus.search'&&run.output_validation?.smfr&&<SmfrResults report={run.output_validation.smfr}/>}
+     {run.engine==='magus.search'&&run.output_validation?.parallel_search&&<ParallelSearchResults report={run.output_validation.parallel_search}/>}
+     {run.magus_restart&&<section data-testid="magus-restart-evidence"><h4>{magusText('copy.e1d2a067abc3')}</h4><p>{magusText('restart.parent')} · <code>{run.magus_restart.parent_run}</code></p><p>{magusText('restart.generation')}：{run.magus_restart.generation} · {magusText('copy.0e855a562779')}：{Object.keys(run.magus_restart.files).length}</p>{run.output_validation?.restart&&<p>{magusText('copy.26d0c7232aa1')}：{run.output_validation.restart.last_generation}</p>}</section>}
+    {run.engine==='magus.update'&&run.output_validation?.candidate&&<UpdateCandidate report={run.output_validation.candidate}/>}
+    {run.engine==='magus.test'&&run.output_validation?.selftest&&<SelfTestResults report={run.output_validation.selftest}/>}
+    {run.engine==='magus.tool'&&run.output_validation?.generation_statistics&&<GenerationStatistics key={run.id} report={run.output_validation.generation_statistics} readPlot={connected?()=>readLocalPlot(offset=>api('POST','/api/run/file',{run_id:run.id,name:'generation-statistics.svg',offset})):undefined}/>}
+    {run.engine==='magus.tool'&&run.output_validation?.substrate_symmetry&&<MagusSymmetry report={run.output_validation.substrate_symmetry}/>}
+    {run.engine==='magus.search'&&run.output_validation?.training&&<section data-testid="magus-trained-model"><h3>{magusText('copy.3f447e12ec0a')}</h3><p>{magusText('copy.6bcdd2343a5b')}：{run.output_validation.training.rounds} · {magusText('copy.2c277e7d52a0')}：{run.output_validation.training.labeled_frames}</p><p>{run.output_validation.training.model} · SHA-256 · <code>{run.output_validation.training.model_sha256}</code></p></section>}
+    {run.engine.startsWith('magus.')&&!!run.validation.models?.length&&<dl data-testid="magus-observed-models">{run.validation.models.map(m=><div key={m.model}><dt>{m.calculator} · {m.model}</dt><dd>SHA-256 · <code>{m.sha256}</code></dd></div>)}</dl>}
     {run.execution_check&&<p>{tr('计算节点预检')} · <Badge status={run.execution_check.status}/> {run.execution_check.message}</p>}
     <Disclosure className="run-evidence" summary={<>{tr('验证详情')}</>}>
      {legacyAotiReceipt&&<p>{tr('历史验证回执原文')}</p>}
@@ -387,7 +453,7 @@ export default function RunDetail({run,conversationLink,sourceScope,connected=tr
   </div>}
   {(tab==='产物'||tab==='结构')&&<>
    <div className="artifacts-layout"><div className="file-list">{files.map(f=><button key={f.name} type="button" data-control="row" aria-current={selected===f.name?'true':undefined} disabled={!connected} onClick={()=>void openFile(f.name)}><Files size={13}/><span>{f.name}</span><small>{(f.size/1024).toFixed(1)} KB</small></button>)}</div><div className="artifact-preview">
-   {selected&&<div className="toolbar"><span>{selected}</span>{!readRun&&/\.(xyz|traj)$/i.test(selected)&&<><input className="frame-input" type="number" min={0} aria-label="frame" value={frame} onChange={e=>changeFrame(Number(e.target.value))}/><Button disabled={!connected||!validFrame} onClick={()=>void preview()}>{tr("结构预览")}</Button></>}</div>}
+   {selected&&<div className="toolbar"><span>{selected}</span>{!readRun&&(/\.(xyz|traj)$/i.test(selected)||(run.engine==='magus.tool'&&selected==='slab.vasp'))&&<><input className="frame-input" type="number" min={0} aria-label="frame" value={frame} onChange={e=>changeFrame(Number(e.target.value))}/><Button disabled={!connected||!validFrame} onClick={()=>void preview()}>{tr("结构预览")}</Button></>}</div>}
    {partialFile}{loadingFile?<LoadingState label={tr('正在读取文件…')}/>
     :fileError?<ErrorState title="无法读取产物文件" retained={tr('保留当前文件选择。')} details={<pre>{fileError}</pre>}
      action={<Button disabled={!connected} disabledReason={tr('作业服务未连接')} onClick={()=>void openFile(selected)}>{tr('重新读取文件')}</Button>}/>

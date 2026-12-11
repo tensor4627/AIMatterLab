@@ -250,6 +250,17 @@
       "reference_files": [
         "references/cli-contract.json"
       ]
+    },
+    {
+      "id": "studio-magus-cpu",
+      "source": "studio",
+      "folder": "studio-magus-cpu",
+      "files": [
+        "SKILL.md"
+      ],
+      "reference_files": [
+        "references/native-route.md"
+      ]
     }
   ],
   "functions": [
@@ -1003,6 +1014,161 @@
           "references/custom-review.md"
         ]
       }
+    },
+    {
+      "id": "magus.generate",
+      "title": "MAGUS · Generate structures",
+      "engines": [
+        "magus.generate"
+      ],
+      "skills": [
+        "studio-magus-cpu"
+      ],
+      "tools": [
+        "describe_engine",
+        "list_projects",
+        "list_environments",
+        "read_runtime_guide",
+        "prepare_run",
+        "validate_run",
+        "submit_run",
+        "run_status",
+        "collect_artifacts",
+        "read_log"
+      ],
+      "status": "implemented_local_cpu_requires_explicit_environment_and_project",
+      "phase": "authoring"
+    },
+    {
+      "id": "magus.calculate",
+      "title": "MAGUS · Calculate structures",
+      "engines": [
+        "magus.calculate"
+      ],
+      "skills": [
+        "studio-magus-cpu"
+      ],
+      "reference_files": {"studio-magus-cpu": ["references/native-route.md"]},
+      "tools": [
+        "describe_engine",
+        "list_projects",
+        "list_environments",
+        "read_runtime_guide",
+        "prepare_run",
+        "validate_run",
+        "submit_run",
+        "run_status",
+        "collect_artifacts",
+        "read_log"
+      ],
+      "status": "implemented_local_cpu_requires_explicit_environment_and_project",
+      "phase": "authoring"
+    },
+    {
+      "id": "magus.search",
+      "title": "MAGUS · Search crystal structures",
+      "engines": [
+        "magus.search"
+      ],
+      "skills": [
+        "studio-magus-cpu"
+      ],
+      "reference_files": {"studio-magus-cpu": ["references/native-route.md"]},
+      "tools": [
+        "describe_engine",
+        "list_projects",
+        "list_environments",
+        "read_runtime_guide",
+        "prepare_run",
+        "validate_run",
+        "submit_run",
+        "run_status",
+        "collect_artifacts",
+        "read_log",
+        "resume_run"
+      ],
+      "status": "implemented_local_cpu_requires_explicit_environment_and_project",
+      "phase": "authoring"
+    },
+    {
+      "id": "magus.validate",
+      "title": "MAGUS · Validate input",
+      "engines": [
+        "magus.validate"
+      ],
+      "skills": [
+        "studio-magus-cpu"
+      ],
+      "tools": [
+        "describe_engine",
+        "list_projects",
+        "list_environments",
+        "read_runtime_guide",
+        "prepare_run",
+        "validate_run",
+        "submit_run",
+        "run_status",
+        "collect_artifacts",
+        "read_log"
+      ],
+      "status": "implemented_local_cpu_requires_explicit_environment_and_project",
+      "phase": "authoring"
+    },
+    {
+      "id": "magus.doctor",
+      "title": "MAGUS · Inspect environment",
+      "engines": [
+        "magus.doctor"
+      ],
+      "skills": [
+        "studio-magus-cpu"
+      ],
+      "tools": [
+        "describe_engine",
+        "list_projects",
+        "list_environments",
+        "read_runtime_guide",
+        "prepare_run",
+        "validate_run",
+        "submit_run",
+        "run_status",
+        "collect_artifacts",
+        "read_log"
+      ],
+      "status": "implemented_local_cpu_requires_explicit_environment_and_project",
+      "phase": "authoring"
+    },
+    {"id":"magus.prepare","title":"MAGUS · Prepare input files","engines":["magus.prepare"],"skills":["studio-magus-cpu"],"tools":["describe_engine","prepare_run","validate_run","submit_run","run_status","collect_artifacts"],"status":"implemented_requires_authorized_environment","phase":"authoring"},
+    {"id":"magus.summary","title":"MAGUS · Summarize structures","engines":["magus.summary"],"skills":["studio-magus-cpu"],"tools":["describe_engine","prepare_run","validate_run","submit_run","run_status","collect_artifacts"],"status":"implemented_requires_authorized_environment","phase":"authoring"},
+    {"id":"magus.mutate","title":"MAGUS · Mutate seed structures","engines":["magus.mutate"],"skills":["studio-magus-cpu"],"tools":["describe_engine","prepare_run","validate_run","submit_run","run_status","collect_artifacts"],"status":"implemented_requires_authorized_environment","phase":"authoring"},
+    {"id":"magus.tool","title":"MAGUS tool · Surface operations and generation statistics","engines":["magus.tool"],"skills":["studio-magus-cpu"],"tools":["describe_engine","prepare_run","validate_run","submit_run","run_status","collect_artifacts"],"status":"implemented_requires_authorized_environment","phase":"authoring"},
+    {"id":"magus.update","title":"MAGUS · Build a pinned candidate offline","engines":["magus.update"],"skills":["studio-magus-cpu"],"tools":["describe_engine","prepare_run","validate_run","submit_run","run_status","collect_artifacts"],"status":"implemented_local_requires_authorized_environment","phase":"authoring"},
+    {"id":"magus.test","title":"MAGUS · Native software self-tests","engines":["magus.test"],"skills":["studio-magus-cpu"],"tools":["describe_engine","prepare_run","validate_run","submit_run","run_status","collect_artifacts"],"status":"implemented_requires_authorized_environment","phase":"authoring"},
+    {"id":"magus.checkpack","title":"MAGUS · Check plugins","engines":["magus.checkpack"],"skills":["studio-magus-cpu"],"tools":["describe_engine","prepare_run","validate_run","submit_run","run_status","collect_artifacts"],"status":"implemented_requires_authorized_environment","phase":"authoring"},
+    {"id":"magus.clean","title":"MAGUS · Clean a work copy","engines":["magus.clean"],"skills":["studio-magus-cpu"],"tools":["describe_engine","prepare_run","validate_run","submit_run","run_status","collect_artifacts"],"status":"implemented_requires_authorized_environment","phase":"authoring"},
+    {
+      "id": "magus.explain-error",
+      "title": "MAGUS · Explain an error",
+      "engines": [
+        "magus.explain-error"
+      ],
+      "skills": [
+        "studio-magus-cpu"
+      ],
+      "tools": [
+        "describe_engine",
+        "list_projects",
+        "list_environments",
+        "read_runtime_guide",
+        "prepare_run",
+        "validate_run",
+        "submit_run",
+        "run_status",
+        "collect_artifacts",
+        "read_log"
+      ],
+      "status": "implemented_local_cpu_requires_explicit_environment_and_project",
+      "phase": "authoring"
     }
   ]
 }

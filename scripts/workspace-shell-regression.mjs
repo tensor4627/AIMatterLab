@@ -109,7 +109,7 @@ try{
   assert.equal(await page.locator('.home-page').getByTestId('tools-directory').count(),1);
   assert.equal(await directory.locator('.tool-directory-group').count(),3);
   assert.deepEqual(await directory.locator('[data-testid^="open-tool-"]').evaluateAll(nodes=>nodes.map(node=>node.dataset.testid.slice('open-tool-'.length))),
-   ['md','pygas','training','hamiltonian','activelearning','assets','viewer','queue']);
+   ['md','magus','pygas','training','hamiltonian','activelearning','assets','viewer','queue']);
   const resources=directory.getByTestId('tool-directory-resources');
   assert.equal(await resources.getAttribute('open'),'');
   await resources.getByRole('button',{name:'技能库',exact:true}).click();

@@ -15,6 +15,7 @@ import ActionBar from '../../ui/ActionBar';
 import {observedLocalSubmissionStatus,observedRunRevision} from '../../../contracts/compute/run-operation-receipt.mjs';
 import Button from '../../ui/Button';
 import RunDetail from './RunDetail';
+import {magusCpu} from '../tools/MagusMatterSim';
 import {flattenParameters,setParameter} from "../../../contracts/workflows/task-fields.mjs";
 
 import {ParameterFields} from "../../ui/ParameterFields";
@@ -91,6 +92,7 @@ const draftRestored='studio:run-review-draft-restored';
 const unavailableInput=()=>languageText(getLanguage()==='en','无法核对原始输入快照','Could not verify the original input snapshot');
 
 export function taskModule(engine:string){
+ if(engine.startsWith('magus.'))return 'MAGUS · CPU';
  if(engine.startsWith('hotham.'))return t('机器学习哈密顿量');
  if(engine.endsWith('.sampling'))return t('增强采样');
  if(engine.startsWith('nep.'))return t('NEP');
@@ -129,7 +131,7 @@ export default function RunReview({run,conversationLink,draftScope,legacyDraftSc
  function currentSource(epoch:number){return mounted.current&&draftRef.current===draft&&sourceEpoch.current===epoch&&connectedRef.current;}
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
  useEffect(()=>window.studio?.onEvent(event=>{if(event.method==='studio/workerConnected'){sourceEpoch.current++;redraw(value=>value+1);}}),[]);
- const workflowBound=run.studio_workflow_binding!==undefined;
+ const workflowBound=run.studio_workflow_binding!==undefined||!!run.magus_restart;
  const local=run as LocalRunEvidence,unsubmitted=isUnsubmitted(run);
  const history=readOnlyRevision(local);
  const reviewable=!history&&!workflowBound&&unsubmitted&&!pending.current.has(identity),reviewableRef=useRef(reviewable);reviewableRef.current=reviewable;
@@ -391,7 +393,7 @@ export default function RunReview({run,conversationLink,draftScope,legacyDraftSc
   </Notice>}
   <section className="card"><h3><Tooltip content={t('任务草稿已准备。检查输入后，点击执行才会开始验证与计算。')}>{t('任务与资源')}</Tooltip></h3>
    <div className="form-row"><label>{t('计算名称')}<input disabled={working||draft.conflict} value={name} onChange={e=>patch({name:e.target.value})}/></label><label>{t('计算环境')}<select disabled={working||draft.conflict} value={environment} onChange={e=>patch({environment:e.target.value})}>{environments.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}</select></label></div>
-   <div className="form-row"><label>GPU<input disabled={working||draft.conflict} type="number" min={0} value={gpu} onChange={e=>patch({gpu:Number(e.target.value)})}/></label><label>{t('时长上限 · s')}<input disabled={working||draft.conflict} type="number" min={1} value={seconds} onChange={e=>patch({seconds:Number(e.target.value)})}/></label></div>
+   <div className="form-row">{magusCpu({...run,inputs,parameters:JSON.parse(parameters)})?<label>{t('计算设备')}<input readOnly value="CPU"/></label>:<label>GPU<input disabled={working||draft.conflict} type="number" min={0} value={gpu} onChange={e=>patch({gpu:Number(e.target.value)})}/></label>}<label>{t('时长上限 · s')}<input disabled={working||draft.conflict} type="number" min={1} value={seconds} onChange={e=>patch({seconds:Number(e.target.value)})}/></label></div>
    <h4>{t('科学参数')} {run.continuation_metadata?.parameter_scope==='inherited_unverified'&&<Tooltip content={t('这些值继承自父作业，需按当前实际输入复核；checkpoint 速度尚未检查。参数仍可编辑。')}><span className="tag">{t('继承值')}</span></Tooltip>}</h4>{controlName?<IndependentScientificReview run={local} invocation={{name:controlName}} owner={JSON.stringify([identity,baseline,draft.inputHashes,epoch])}
      connected={connected} sourceVerified={!!expectedSourceId} active={viewActive} disabled={working||draft.conflict||!reviewable}
      parameters={JSON.parse(parameters)} inputs={inputs} edits={edits} snapshotBoundEdits={draft.saved===null||Object.hasOwn(draft.saved,'inputHashes')} readSnapshot={readSnapshot} onField={stageField}

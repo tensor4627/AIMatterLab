@@ -3,7 +3,7 @@ import copy
 from functools import cache
 import re
 import json
-from studio_worker.tools.adapters import ENGINES
+from studio_worker.tools.adapters import ENGINES, LEGACY_ENGINES
 from studio_worker.transport.runtime_projection import result_for_agent
 from studio_worker.transport.task_schema import TASK_DRAFT_SCHEMA
 from studio_worker.transport.roadmap_schema import ROADMAP_SCHEMA
@@ -120,7 +120,7 @@ def _tool_definitions():
                 "properties":{key:{"type":"integer","minimum":1} for key in ("cpus","memory_mb")}}
         if name=="prepare_cluster_run":
             schema["properties"]["spec"]={"type":"object","required":["project_id","cluster_id","engine","inputs","resources","idempotency_key"],
-                "properties":{"project_id":{"type":"string"},"cluster_id":{"type":"string"},"engine":{"type":"string","enum":list(ENGINES)},"max_seconds":{"type":"integer","minimum":1},
+                "properties":{"project_id":{"type":"string"},"cluster_id":{"type":"string"},"engine":{"type":"string","enum":list(LEGACY_ENGINES)},"max_seconds":{"type":"integer","minimum":1},
                 "inputs":{"type":"object","additionalProperties":{"type":"string"}},"parameters":{"type":"object"},"name":{"type":"string"},"idempotency_key":{"type":"string"},
                 "resources":{"type":"object","required":["queue","cpus","gpus","memory_mb"],"properties":{"queue":{"type":"string"},"cpus":{"type":"integer","minimum":1},"gpus":{"type":"integer","minimum":0},"memory_mb":{"type":"integer","minimum":1},"account":{"type":"string"}}}}}
         if name=="write_project_input":schema["properties"]["expected_sha256"]={"type":"string","pattern":"^[0-9a-f]{64}$"}

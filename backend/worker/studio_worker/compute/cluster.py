@@ -16,7 +16,7 @@ import tarfile
 import threading
 import time
 from pathlib import Path
-from studio_worker.tools.adapters import Adapter, ENGINES, SUPPORTED_ENGINES
+from studio_worker.tools.adapters import Adapter, LEGACY_ENGINES as ENGINES, SUPPORTED_ENGINES
 from studio_worker.tools.preset_overlay import (
     apply_scheduler_headers,
     engine_overlay,
@@ -241,7 +241,7 @@ def queue_targets(value, cluster_limits, scheduler=None):
         if target.get("usage_class") not in ("owned", "paid", "unknown") or type(target.get("enabled")) is not bool:
             raise ValueError("Explicit queue target usage class and enabled flag required")
         engines = target.get("engines")
-        if not isinstance(engines, list) or not engines or any(engine not in SUPPORTED_ENGINES and not private_engine(engine) for engine in engines) or len(engines) != len(set(engines)):
+        if not isinstance(engines, list) or not engines or any(not isinstance(engine, str) or engine.startswith("magus.") or engine not in SUPPORTED_ENGINES and not private_engine(engine) for engine in engines) or len(engines) != len(set(engines)):
             raise ValueError("Explicit supported queue target engines required")
         target["environment"] = environment(target.get("environment"))
         if not isinstance(target.get("activation"), str) or len(target["activation"]) > 8192 or "\0" in target["activation"]:
@@ -641,6 +641,7 @@ class Clusters:
         self._next_poll = {}
         self._unknown_backoff = {}
         self._cancelling = set()
+        self._magus_child_token = object()
         self.prepare_lock = threading.RLock()
         self._private_init_lock = threading.RLock()
 
@@ -1079,6 +1080,8 @@ print('__STUDIO_JSON__'+json.dumps(out))
             spec["revision_of"] = parent["id"]
         if any(key in spec for key in ("queue_target_snapshot", "queue_policy_snapshot", "queue_policy_digest", "queue_profile_version", "billing_account_key")):
             raise ValueError("Queue selection snapshots are worker-owned")
+        if str(spec.get("engine", "")).startswith("magus."):
+            raise PermissionError("Use the local CPU MAGUS adapter or a tested resource-private MAGUS function on the selected queue")
         local_inputs = spec.get("inputs", {})
         remote_inputs = spec.get("remote_inputs", {})
         if not isinstance(local_inputs, dict) or not isinstance(remote_inputs, dict):
@@ -1259,7 +1262,7 @@ print('__STUDIO_JSON__'+json.dumps(out))
                         snapshot['source'] = str(dst)
                 elif name in local_sources:
                     source = local_sources[name]
-                    sha256, size = self._copy_input(source, dst, TRANSFER_TOTAL - total)
+                    sha256, size = self._copy_input(source, dst, TRANSFER_TOTAL - total, bound['inputs'][name] if bound else None)
                     snapshot = {"name":name, "source":str(source), "source_kind":"local", "sha256":sha256, "size":size}
                 else:
                     source = remote_inputs[name]
@@ -1468,6 +1471,9 @@ print('__STUDIO_JSON__'+json.dumps(out))
                 raise ValueError("Input snapshot changed")
         if r.get('bound_invocation'):
             bound = r['bound_invocation']
+            if bound['owner'].get('kind')=='magus-job':
+                from studio_worker.tools.magus_resource_jobs import recheck
+                recheck(self.service,r)
             if r['command'] != bound['argv'] or any(a['sha256'] != bound['inputs'][a['name']]['sha256'] for a in r['snapshots']):
                 raise ValueError('Prepared run differs from its reviewed invocation')
         else:
@@ -1643,7 +1649,7 @@ except Exception as e:
                 add(".studio/studio_worker/"+name,data)
         return buffer.getvalue()
 
-    def submit(self, identifier, *, managed=None, timeout=90, monitor=None, expected_revision=None, _roadmap_context=None):
+    def submit(self, identifier, *, managed=None, timeout=90, monitor=None, magus_owner=None, expected_revision=None, _roadmap_context=None):
         scheduler = getattr(self.service, 'managed_schedules', None)
 
         def reviewed():
@@ -1651,6 +1657,11 @@ except Exception as e:
             project,p=self.allowed(r["project_id"],r["cluster_id"])
             if r['status'] == INTERRUPTED:
                 return None, None
+            if (r.get('bound_invocation') or {}).get('owner',{}).get('kind')=='magus-generation-child':
+                if magus_owner is not self._magus_child_token:raise PermissionError('Only the owning MAGUS search may dispatch this child')
+                if r['status'] in ('draft','ready'):
+                    from studio_worker.tools.magus_child_service import validate_child
+                    validate_child(self.service,r)
             if monitor is not None:
                 if scheduler is None:
                     raise PermissionError("Managed submission monitoring is unavailable")
@@ -1994,7 +2005,21 @@ print('__STUDIO_JSON__'+json.dumps(record))
             raise ValueError("Only terminal cluster runs may be collected")
         self.remote_name(run)
         optional = names is None
-        names = list(DEFAULT_COLLECT) if names is None else names
+        if names is None:
+            from studio_worker.tools.magus_frames import queue_outputs
+            from studio_worker.tools.magus_validate_options import queue_reports
+            from studio_worker.tools.magus_external import collection as external_outputs
+            from studio_worker.tools.magus_stage_plan import collection as stage_outputs
+            from studio_worker.tools.magus_mtp_shared import collection as shared_outputs
+            from studio_worker.tools.magus_fixed_models import collection as fixed_outputs
+            from studio_worker.tools.magus_phase_plan import collection as phase_outputs
+            from studio_worker.tools.magus_lammps_plan import collection as lammps_outputs
+            from studio_worker.tools.magus_kim_plan import collection as kim_outputs
+            from studio_worker.tools.magus_dataset_plan import collection as dataset_outputs
+            from studio_worker.tools.magus_fit_plan import collection as fit_outputs
+            from studio_worker.tools.magus_native_plan import collection as native_outputs
+            from studio_worker.tools.magus_dftb_plan import collection as dftb_outputs
+            names = [*DEFAULT_COLLECT, *dftb_outputs(run), *fit_outputs(run), *native_outputs(run), *dataset_outputs(run), *queue_outputs(run), *queue_reports(run), *external_outputs(run), *stage_outputs(run), *shared_outputs(run), *fixed_outputs(run), *phase_outputs(run), *lammps_outputs(run), *kim_outputs(run)]
         if not isinstance(names, list) or not names or len(names) > TRANSFER_FILES or any(not isinstance(name, str) for name in names) or len(set(names)) != len(names):
             raise ValueError("Select bounded unique result filenames")
         for name in names:
@@ -2086,10 +2111,65 @@ print('__STUDIO_JSON__'+json.dumps(record))
                 related = [("artifact", artifact) for artifact in artifacts]
                 related.append(("cluster-collection", record))
                 self.save(latest, related=related, collection_ids=sorted(set(latest.get("collection_ids", [])) | {collection_id}))
-                return {"run":identifier, "manifest":record, "files":artifacts, "artifacts":artifacts}
+                collected = {"run":identifier, "manifest":record, "files":artifacts, "artifacts":artifacts}
+            if optional and (run.get('bound_invocation') or {}).get('version',{}).get('magus_trainer'):
+                from studio_worker.tools.magus_frames import collected_training
+                try:
+                    summary = collected_training(run, collected, self.result_file)
+                    if summary:collected['magus_training'] = summary
+                except (ValueError, KeyError, TypeError, OSError) as error:
+                    collected['magus_training_error'] = str(error)[:300]
+            return collected
         finally:
             if staging.exists():
                 shutil.rmtree(staging)
+
+    def result_frame(self, identifier, name, frame, *, project_id=None, cluster_id=None):
+        from studio_worker.tools import magus_frames as frames
+        from studio_worker.infrastructure.util import stable_file_snapshot
+        run = self._result_run(identifier, project_id, cluster_id)
+        from studio_worker.tools.magus_external import collection as external_outputs
+        from studio_worker.tools.magus_stage_plan import collection as stage_outputs
+        from studio_worker.tools.magus_mtp_shared import collection as shared_outputs
+        from studio_worker.tools.magus_fixed_models import collection as fixed_outputs
+        from studio_worker.tools.magus_lammps_plan import collection as lammps_outputs
+        from studio_worker.tools.magus_kim_plan import collection as kim_outputs
+        from studio_worker.tools.magus_dftb_plan import collection as dftb_outputs
+        from studio_worker.tools.magus_native_plan import collection as native_outputs
+        if name not in (*frames.queue_outputs(run),*external_outputs(run),*stage_outputs(run),*shared_outputs(run),*fixed_outputs(run),*lammps_outputs(run),*kim_outputs(run),*dftb_outputs(run),*native_outputs(run)) or name.removeprefix('simulation/') not in frames.TRAJECTORIES:
+            raise ValueError('Select a collected MAGUS output trajectory from this run')
+        base = self._local_directory(run['directory'], self.service.root/'cluster-runs')
+        if base != self.service.root/'cluster-runs'/identifier:
+            raise ValueError('Local run directory identity differs')
+        assets = {a['name']:a for a in self.store.list('artifact') if a.get('kind')=='cluster-result' and a.get('run_id')==identifier and a.get('project_id')==run['project_id']}
+        def checked(key, limit, read=False):
+            if key not in assets:
+                raise ValueError('Collect the trajectory, frame preview and native MAGUS receipt first')
+            asset = assets[key]
+            file = self._local_directory(asset['path'], base/'results')
+            if not file.is_file():
+                raise ValueError('Missing collected MAGUS result')
+            snapshot = stable_file_snapshot(file, include_bytes=read, max_bytes=limit)
+            observed, data = snapshot if read else (snapshot,None)
+            if any(observed[k]!=asset[k] for k in ('sha256','size')):
+                raise ValueError('Collected MAGUS result changed: '+key)
+            return observed, data
+        traj, _ = checked(name, TRANSFER_TOTAL)
+        view, data = checked('simulation/'+frames.NAME, frames.MAX_BYTES, True)
+        _, receipt_data = checked('simulation/magus-receipt.json', 512*1024, True)
+        receipt = json.loads(receipt_data)
+        artifacts = receipt.get('output_validation',{}).get('artifacts',{})
+        trajectory = name.removeprefix('simulation/')
+        if receipt.get('status')!='passed' or any(artifacts.get(key,{}).get('sha256')!=obs['sha256'] for key,obs in ((trajectory,traj),(frames.NAME,view))):
+            raise ValueError('Collected frame preview does not match the native MAGUS receipt')
+        structure = frames.read_frame(data, trajectory, traj['sha256'], frame)
+        inputs = {item['name']:item['sha256'] for item in run['snapshots']}
+        models = []
+        for model in receipt.get('models', []):
+            if not isinstance(model,dict) or model.get('calculator')!='nep-noselect' or not isinstance(model.get('model'),str) or inputs.get(model['model'])!=model.get('sha256') or not model.get('sha256'):
+                raise ValueError('Native model does not match the frozen run input')
+            models.append({k:model[k] for k in ('calculator','model','sha256')})
+        return {'run':identifier,'name':name,'sha256':traj['sha256'],'models':models,'structure':structure}
 
     def _result_run(self, identifier, project_id, cluster_id):
         run = self.raw(identifier)

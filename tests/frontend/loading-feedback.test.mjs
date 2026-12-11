@@ -1,4 +1,5 @@
-import {fixtureStateHooks,fixtureControlModule,fixtureTreeNodes as nodes,fixtureTreeText as text} from '../helpers/frontend-component-loader.mjs';
+import {frontendComponentLoader,fixtureStateHooks,fixtureControlModule,fixtureTreeNodes as nodes,fixtureTreeText as text} from '../helpers/frontend-component-loader.mjs';
+const magusText=frontendComponentLoader()('frontend/ui/magus-text.ts');
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,7 +13,7 @@ function mount(file,initial,dispatch=async()=>{}){
  const useEffect=(fn,deps)=>{const i=cursor++,old=hooks[i];if(!old||deps.some((value,j)=>!Object.is(value,old.deps[j]))){hooks[i]={deps,cleanup:old?.cleanup};effects.push(()=>{hooks[i].cleanup?.();hooks[i].cleanup=fn();});}};
  const jsx=(type,props)=>({type,props});
  const api=async(method,target,data,_scope,expectedSourceId)=>{calls.push({method,target,data,expectedSourceId});return dispatch(target,data);};
- const require=name=>fixtureControlModule(name)??(name==='react'?{useState,useRef,useEffect}:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='lucide-react'?new Proxy({},{get:(_,key)=>key}):name.endsWith('/i18n')||name==='./i18n'?{t:value=>value}:name.endsWith('/worker')?{api}:name.endsWith('/LoadingFeedback')?{default:'LoadingFeedback'}:{});
+ const require=name=>name.endsWith('/MagusCollectedFixedModel')?{fixedReport:()=>null}:name.endsWith('/MagusParallelSearch')?{isPa:()=>false}:name.endsWith('/MagusSharedMtp')?{isMtpRecipe:()=>false}:name.endsWith('/magus-text')?magusText:fixtureControlModule(name)??(name==='react'?{useState,useRef,useEffect}:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='lucide-react'?new Proxy({},{get:(_,key)=>key}):name.endsWith('/i18n')||name==='./i18n'?{t:value=>value}:name.endsWith('/worker')?{api}:name.endsWith('/LoadingFeedback')?{default:'LoadingFeedback'}:{});
  const compiled=ts.transpileModule(fs.readFileSync(new URL('../../frontend/'+file,import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText,module={exports:{}};
  const FakeDate=new Proxy(Date,{get:(target,key)=>key==='now'?()=>now:Reflect.get(target,key)});
  new Function('require','module','exports','Date','setInterval','clearInterval',compiled)(require,module,module.exports,FakeDate,fn=>{timers.set(++timerId,fn);return timerId;},id=>timers.delete(id));
@@ -147,6 +148,22 @@ test('result collection from an earlier connection cannot publish after reconnec
   current.resolve({...collection,files:[]});await h.flush();
   assert.match(h.text(),/回收完成/);assert.equal(h.errors.length,0);
  }finally{h.unmount();}
+});
+
+test('MAGUS resource results stay on their explicit callback and never use the global worker',async t=>{
+ const calls=[],file=collection.files[0],run={id:'r',project_id:'p',cluster_id:'c',status:'succeeded'};
+ const access=async(action,name,frame)=>{calls.push({action,name,frame});return action==='collect'?collection:{name:file.name,text:'resource-private result',sha256:file.sha256,size:file.size};};
+ const h=mount('features/cluster/ClusterResults.tsx',{run,access},()=>assert.fail('Global worker used'));
+ t.after(h.unmount);await h.flush();h.button('回收结果').props.onClick();await h.flush();h.button(/^a\.txt/).props.onClick();await h.flush();
+ assert.match(h.text(),/resource-private result/);assert.deepEqual(calls,[{action:'collect',name:undefined,frame:undefined},{action:'result',name:file.name,frame:undefined}]);assert.equal(h.calls.length,0);
+});
+
+test('read-only managed MAGUS trajectories retain the original-source file reader',async t=>{
+ const trajectory={id:'traj',name:'simulation/out.traj',size:12,sha256:'b'.repeat(64)},frames={id:'frames',name:'simulation/magus-frames.jsonl',size:13,sha256:'c'.repeat(64)};
+ const run={id:'r',project_id:'p',cluster_id:'c',status:'succeeded',collection_ids:['saved']},calls=[];
+ const readRun=async operation=>{calls.push(operation);return operation.operation==='registeredFiles'?{run_id:'r',project_id:'p',cluster_id:'c',files:[trajectory,frames]}:{name:trajectory.name,artifact_id:trajectory.id,sha256:trajectory.sha256,size:trajectory.size,text:'original trajectory preview'};};
+ const h=mount('features/cluster/ClusterResults.tsx',{run,sourceId:'a'.repeat(64),readOnly:true,readRun},()=>assert.fail('Global worker used'));
+ t.after(h.unmount);await h.flush();h.button('查看计算结构').props.onClick();await h.flush();assert.match(h.text(),/original trajectory preview/);assert.equal(calls[1].operation,'registeredFile');assert.equal(calls[1].name,trajectory.name);assert.equal(h.calls.length,0);
 });
 
 test('unmounted result requests never report late errors',async()=>{

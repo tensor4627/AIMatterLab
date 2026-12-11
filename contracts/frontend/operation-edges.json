@@ -1,4 +1,20 @@
 {
+  "magus.preflight-job": {"from":"app.resourceTool","kind":"action","button":"预检作业输入与资源","to":"app.resourceTool"},
+  "magus.template-read": [
+    {"from":"app.tool.detail","kind":"action","button":"打开本机模板","to":"app.tool.detail"},
+    {"from":"app.tool.detail","kind":"action","button":"读取已绑定的项目文件","to":"app.tool.detail"},
+    {"from":"app.tool.detail","kind":"action","button":"读取已绑定的阶段模板","to":"app.tool.detail"}
+  ],
+  "magus.template-save": {"from":"app.tool.detail","kind":"action","button":"另存模板文件","to":"app.tool.detail"},
+  "magus.example-load": [
+    {"from":"app.tool.detail","kind":"action","button":"载入到 YAML 草稿","to":"app.tool.detail"},
+    {"from":"app.tool.detail","kind":"action","button":"改选示例目录并载入","to":"app.tool.detail"}
+  ],
+  "magus.yaml-import": [
+    {"from":"app.tool.detail","kind":"action","button":"选择 YAML 文件","to":"app.tool.detail"},
+    {"from":"app.tool.detail","kind":"action","button":"拖入 YAML 文件","to":"app.tool.detail"},
+    {"from":"app.tool.detail","kind":"action","button":"按路径打开","to":"app.tool.detail"}
+  ],
   "work.workspace-project-recover": {"from":"work.workspace","kind":"action","button":"确认恢复","to":"work.workspace"},
   "chat.approval-decision": {"from":"chat.decision.input","kind":"action","button":"允许一次／会话内允许／拒绝","to":"chat.decision.input"},
   "chat.approval-elicitation": {"from":"chat.decision.input","kind":"action","button":"接受／拒绝","to":"chat.decision.input"},
@@ -222,7 +238,10 @@
     {"from":"work.editor","kind":"action","button":"使用会话工作区","to":"work.editor"}
   ],
   "run.cancel": {"from":"work.run","kind":"action","button":"取消 / 取消作业","to":"work.run"},
-  "run.cluster-cancel": {"from":"ops.clusterRun.cancelConfirm","kind":"action","button":"取消作业","to":"ops.clusterRun.pending"},
+  "run.cluster-cancel": [
+    {"from":"ops.clusterRun.cancelConfirm","kind":"action","button":"取消作业","to":"ops.clusterRun.pending"},
+    {"from":"app.resourceTool","kind":"action","button":"magus-text:copy.28637e9435fc","to":"app.resourceTool"}
+  ],
   "run.cluster-revise": [
     {"from":"ops.clusterRun.editor","kind":"action","button":"保存修订并预览脚本","to":"ops.clusterRun.pending"},
     {"from":"ops.clusterRun.pending","kind":"auto","button":"修订未核对","to":"ops.clusterRun.editor"}
@@ -230,8 +249,13 @@
   "run.cluster-submit": [
     {"from":"ops.clusterRun.submitConfirm","kind":"action","button":"提交作业","to":"ops.clusterRun.pending"},
     {"from":"ops.clusterRun.pending","kind":"auto","button":"提交回执不确定","to":"ops.clusterRun"},
-    {"from":"ops.clusterRun.pending","kind":"auto","button":"确认本次提交未发出","to":"ops.clusterRun"}
+    {"from":"ops.clusterRun.pending","kind":"auto","button":"确认本次提交未发出","to":"ops.clusterRun"},
+    {"from":"app.resourceTool","kind":"action","button":"magus-text:copy.396c7b49de41","to":"app.resourceTool"}
   ],
+  "magus.prepare-job": {"from":"app.resourceTool","kind":"action","button":"magus-text:ssh.review","to":"app.resourceTool"},
+  "magus.open-job": {"from":"app.resourceTool","kind":"nav","button":"magus-text:ssh.recent","to":"app.resourceTool"},
+  "magus.status-job": {"from":"app.resourceTool","kind":"action","button":"magus-text:copy.9d6059e4e2a4","to":"app.resourceTool"},
+  "magus.restart-job": {"from":"app.resourceTool","kind":"action","button":"magus-text:restart.prepare","to":"app.resourceTool"},
   "run.command-cluster-record": {"from":"app.commands","kind":"nav","button":"匹配的集群运行","to":"ops.clusterRun"},
   "run.command-local-record": [
     {"from":"app.commands","kind":"nav","button":"匹配的本地运行","to":"work.run"},

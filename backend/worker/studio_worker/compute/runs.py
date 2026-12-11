@@ -17,6 +17,8 @@ from studio_worker.compute.run_rejection import run_preflight
 from studio_worker.compute.local_resources import allocation, formal_check
 from studio_worker.infrastructure.util import atomic_json, contained, digest
 
+from studio_worker.tools import magus_adapter as magus
+
 TERMINAL = ("succeeded", "failed", "cancelled")
 
 
@@ -36,12 +38,16 @@ def _reviewed_continuation(metadata, snapshots):
 
 
 class RunsMixin:
-    def prepare(self, spec, *, _workflow_context=None, _review=None, _resume=None):
+    def prepare(self, spec, *, _workflow_context=None, _review=None, _resume=None, _magus_restart=None):
         from studio_worker.compute.ssh_service import require_local_execution
         require_local_execution(self)
         spec = dict(spec)
         if "local_purpose" in spec or "id" in spec:
             raise ValueError("Local run identity and purpose are worker-owned")
+        if {'magus_runtime','magus_restart','_magus_restart'} & set(spec):
+            raise ValueError('MAGUS runtime snapshot and restart binding are worker-owned')
+        if _magus_restart is not None:
+            spec['magus_restart']=deepcopy(_magus_restart[0])
         if "preset_overlay_config" in spec:
             raise ValueError("Preset overlay config is worker-owned")
         overlay_raw = spec.pop("preset_overlay", None)
@@ -71,8 +77,23 @@ class RunsMixin:
                 raise ValueError("Missing " + key)
         if not isinstance(spec["idempotency_key"], str) or not 1 <= len(spec["idempotency_key"]) <= 128:
             raise ValueError("Bounded idempotency_key required")
-        if not isinstance(spec["inputs"], dict) or not spec["inputs"]:
+        if 'magus_input_manifest' in spec:
+            raise ValueError('The project manifest receipt is worker-owned')
+        if 'input_manifest' in spec:
+            if spec['engine'] not in magus.ENGINES or spec['inputs'] != {} or _workflow_context or _magus_restart:
+                raise ValueError('Use either a project manifest or individual inputs for an independent MAGUS draft')
+            project = self.store.get('project', spec['project_id'])
+            policy = project['policy']
+            if project.get('authoring_only') or spec['engine'] not in policy['engines'] or spec['environment_id'] not in policy['environments']:
+                raise PermissionError('Authorize this MAGUS operation and environment in the compute project first')
+            from studio_worker.tools.magus_project_inputs import load
+            spec['inputs'], manifest_receipt = load(spec.pop('input_manifest'), [*policy['input_roots'], self.root/'projects'/project['id']/'inputs'])
+            spec['magus_input_manifest'] = manifest_receipt
+        if not isinstance(spec["inputs"], dict) or (not spec["inputs"] and spec["engine"] not in ("magus.doctor", *("magus."+name for name in magus.utilities.NO_INPUTS))):
             raise ValueError("Explicit inputs required")
+        is_magus = spec['engine'] in magus.ENGINES
+        if is_magus and (spec.get('parent_run') and _magus_restart is None or _workflow_context is not None and spec['studio_workflow_binding'].get('schema_version') != 2):
+            raise ValueError('Use the dedicated interrupted-search resume action or a confirmed file-based workflow')
         spec["max_seconds"] = int(spec["max_seconds"])
         request_hash = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
         with self.store.lock:
@@ -108,6 +129,7 @@ class RunsMixin:
                 inherited_inputs = {asset["name"]: asset for asset in review_parent["snapshots"]
                                     if spec["inputs"].get(asset["name"]) == str(simulation / asset["name"])}
             command = Adapter(spec["engine"]).prepare(spec, environment)
+            magus_runtime = magus.run_identity(environment,spec) if spec["engine"] in magus.ENGINES else None
             overlay_entry = engine_overlay(spec.get("preset_overlay_config"), spec["engine"])
             overlay_script = overlay_entry.get("script") if isinstance(overlay_entry, dict) else None
             from studio_worker.infrastructure.util import stable_file_snapshot
@@ -143,6 +165,10 @@ class RunsMixin:
             snapshots = []
             persisted = False
             try:
+                seeded_search = spec['engine']=='magus.search' and bool(spec.get('parameters',{}).get('stage_chain'))
+                if seeded_search:
+                    from studio_worker.tools.magus_search_seeds import LIMIT as seed_budget
+                    seed_remaining = seed_budget
                 for name, source in spec["inputs"].items():
                     self.input_name(name)
                     path = contained(source, roots)
@@ -151,7 +177,24 @@ class RunsMixin:
                     destination = directory / "simulation" / name
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     (directory / "results" / name).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(path, destination)
+                    if is_magus:
+                        limit = magus.input_byte_limit(name)
+                        stage_seed = seeded_search and name.startswith('Seeds/')
+                        if stage_seed:limit=min(limit,seed_remaining)
+                        if _magus_restart and name in _magus_restart[0]['files']:
+                            limit=128*1024*1024 if name.endswith('.traj') else 16*1024*1024
+                        if path.stat().st_size > limit:
+                            raise ValueError('MAGUS input exceeds the byte budget: ' + name)
+                        with path.open('rb') as source_file, destination.open('xb') as staged:
+                            remaining = limit
+                            while block := source_file.read(min(1024 * 1024, remaining + 1)):
+                                remaining -= len(block)
+                                if remaining < 0:
+                                    raise ValueError('MAGUS input exceeds the byte budget: ' + name)
+                                staged.write(block)
+                        if stage_seed:seed_remaining-=limit-remaining
+                    else:
+                        shutil.copyfile(path, destination)
                     shutil.copyfile(destination, directory / "results" / name)
                     snapshot = {"name": name, "source": str(path), "sha256": digest(destination),
                                 "size": destination.stat().st_size}
@@ -162,6 +205,9 @@ class RunsMixin:
                         if snapshot["sha256"] != expected:
                             raise ValueError(message + ": " + name)
                     snapshots.append(snapshot)
+                    if is_magus: destination.chmod(0o444)
+                if _magus_restart and {s['name']:s['sha256'] for s in snapshots}!=_magus_restart[1]:
+                    raise ValueError('MAGUS parent inputs or checkpoint changed while freezing the new draft')
                 if isinstance(overlay_script, dict) and overlay_script.get("filename") and overlay_script["filename"] not in spec["inputs"]:
                     script_name = overlay_script["filename"]
                     self.input_name(script_name)
@@ -181,6 +227,7 @@ class RunsMixin:
                        "directory": str(directory), "snapshots": snapshots, "command": command,
                        "executable_snapshot":executable_snapshot,
                        **({"private_cv_entries":private_entries} if private_entries else {}),
+                        **({"magus_runtime": magus_runtime} if magus_runtime is not None else {}),
                        **({"input_contract":input_contract} if input_contract is not None else {}),
                        "private_cv_versions":private_versions,
                        "seed": spec.get("parameters",{}).get("seed"),
@@ -230,6 +277,8 @@ class RunsMixin:
         from studio_worker.compute.launch_protocol import has_launch_evidence
         with self.store.lock:
             parent = self.store.run(identifier)
+            if parent.get('magus_restart'):
+                raise ValueError('Review and submit the frozen MAGUS restart draft; changing its checkpoint or calculator requires a new search')
             if parent.get("studio_workflow_binding"):
                 raise PermissionError("Use the owning workflow to review a bound invocation")
             allowed = ("name","engine","environment_id","gpu","max_seconds","inputs","parameters","local_resources")
@@ -293,6 +342,11 @@ class RunsMixin:
                         shutil.rmtree(staging)
 
     def verify_snapshot(self, run):
+        if run["engine"] in magus.ENGINES:
+            current = self.store.get("environment", run["environment_id"])
+            if current != run["environment_snapshot"]:
+                raise ValueError("MAGUS environment registration changed; prepare a new reviewed run")
+            magus.verify_runtime(run)
         executable = run.get("executable_snapshot")
         if executable:
             from studio_worker.infrastructure.util import stable_file_snapshot
@@ -512,6 +566,10 @@ class RunsMixin:
         with self.store.lock:
             run = self.store.run(identifier)
             project, _ = self.authorize(run)
+            if run['engine']=='magus.search':
+                from studio_worker.tools.magus_restart import resume as resume_magus
+                require_run_revision(run, expected_revision)
+                return resume_magus(self,run,parameters)
             existing = self.store.by_key(run["project_id"], key)
             if existing and existing.get("resume_request_hash"):
                 if existing["resume_request_hash"] != resume_request_hash:

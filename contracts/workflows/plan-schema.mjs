@@ -7,6 +7,7 @@ function schema(id, steps, optional = []) {
 }
 
 export const taskSchemas = [
+  schema('magus-structures', ['generate', 'calculate', 'assets']),
   schema('sampling', ['model', 'learning', 'structure', 'md', 'bias', 'assets', 'analysis'], ['learning', 'analysis']),
   schema('md', ['model', 'learning', 'structure', 'md', 'submit', 'assets'], ['learning']),
   schema('training', ['dataset', 'train', 'evaluate', 'export', 'submit', 'assets']),

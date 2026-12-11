@@ -1,3 +1,5 @@
+import {isMagusTemplateName,isMagusTemplateText} from '../../../contracts/tools/magus-template-text.mjs';
+import {scienceTarget,approveScienceSubmit,matchesScienceResource} from './magus-resource-access.mjs';
 import {managedComputeSetupNames} from '../../../contracts/agent/managed-compute-capabilities.mjs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -109,13 +111,13 @@ const names=new Set(definitions.map(tool=>tool.name));
 const terminalStates=new Set(['active','failed','needs_file','planned']);
 
 export function createResourceToolController({resources,workspaces,skills,developerCompute,permissions,chooseFile,confirm,approveDesktopPaidQueue,requestApproval,resolveSelectedDefinition,emit=()=>{},
- current=()=>true,currentConversation=()=>null,withRelease=withDesktopRelease,upload=transferRelease,inspect=inspectDesktopSource,setTimer=setTimeout,clearTimer=clearTimeout}){
+ current=()=>true,currentConversation=()=>null,currentScienceConversation=currentConversation,withRelease=withDesktopRelease,upload=transferRelease,inspect=inspectDesktopSource,setTimer=setTimeout,clearTimer=clearTimeout}){
  const desktopDownloads=new Map(),watches=new Map(),turns=new Map(),saveFailures=new Map();
  const selectedFiles=new Map(),setupFiles=new Map();
  let closed=false;
 
  function target(ref,guard=()=>{}){
-  if(!selection.test(ref.resource_id)||ref.profile_version!==undefined&&(!Number.isSafeInteger(ref.profile_version)||ref.profile_version<1))throw Error('Select the authenticated SSH resource');
+  if(!selection.test(ref.resource_id)||ref.profile_version!==undefined&&(!Number.isSafeInteger(ref.profile_version)||ref.profile_version<1)||ref.workspace_id!==undefined&&!sha256.test(ref.workspace_id))throw Error('Select the authenticated SSH resource');
   const view=()=>resources.snapshot().find(row=>row.resourceId===ref.resource_id&&row.kind==='ssh');
   const selected=view();
   if(!selected||ref.profile_version!==undefined&&selected.profileVersion!==ref.profile_version)throw Error('SSH resource changed. Open its current tool setup');
@@ -124,12 +126,14 @@ export function createResourceToolController({resources,workspaces,skills,develo
   if(!origin||origin.health.resource_tool_schema!==1)throw Error('Connect the original job service with resource tool setup support');
   const registration=workspaces.resolveHostedResourceWorkspace(undefined,{profileId:selected.profileId,hostIdentity:origin.health.hostIdentity});
   if(!registration)throw Error('Confirm the workspace on this authenticated resource and login account');
+  const originalWorkspace=ref.workspace_id??selected.workspace?.workspaceId;
+  if(originalWorkspace!==undefined&&originalWorkspace!==registration.workspaceId||origin.binding?.root?.endsWith('/.aimatterlab/job-service')&&origin.binding.root!==registration.root+'/.aimatterlab/job-service')throw Error('Tool setup resource or workspace changed');
   const check=()=>{
    guard();
    const live=view(),source=service();
    const workspace=workspaces.resolveHostedResourceWorkspace(registration.resourceId,{profileId:selected.profileId,hostIdentity:origin.health.hostIdentity});
    if(closed||!live||live.profileVersion!==selected.profileVersion||live.connectionId!==selected.connectionId||
-      source?.generation!==origin.generation||source?.id!==origin.id||workspace?.workspaceId!==registration.workspaceId)throw Error('Tool setup resource or workspace changed');
+      source?.generation!==origin.generation||source?.id!==origin.id||workspace?.workspaceId!==registration.workspaceId||workspace?.root!==registration.root||live.workspace?.workspaceId!==selected.workspace?.workspaceId)throw Error('Tool setup resource or workspace changed');
   };
   const request=async(method,route,data,timeoutMs)=>{
    check();
@@ -225,6 +229,7 @@ export function createResourceToolController({resources,workspaces,skills,develo
 
  function watch(ref,row){
   if(closed||terminalStates.has(row.status)&&!(row.status==='needs_file'&&setupFiles.has(row.id))||watches.has(row.id)||watches.size>=64)return;
+  ref={...ref,workspace_id:row.workspace_id};
   const watch={failures:0,last:row.revision};
   watches.set(row.id,watch);
   const finish=()=>{if(watches.get(row.id)===watch)watches.delete(row.id);};
@@ -274,9 +279,10 @@ export function createResourceToolController({resources,workspaces,skills,develo
  }
  const controller={
   async list(ref){
-   fields(ref,['resource_id'],['profile_version']);
+   fields(ref,['resource_id'],['workspace_id','profile_version']);
    const active=current(),scope=currentConversation(),selected=target(ref,()=>{if(current()!==active)throw Error('Tool setup context changed');});await selected.register();
-   const data=await selected.call('list',{workspace_id:selected.registration.workspaceId});
+   const science=currentScienceConversation(),scienceProject=matchesScienceResource(science,selected)?science?.projectId:null;
+   const data=await selected.call('list',{workspace_id:selected.registration.workspaceId,...selected.origin.health.magus_project_actions_schema===1&&{magus_project_id:scienceProject??null,...scope?.threadId&&{conversation_owner:toolSetupOwner(scope)}}});
    const setups=data.setups.filter(row=>row.workspace_id===selected.registration.workspaceId).map(value=>receipt(value,selected));
    const published=[],summaries=[];
    for(const row of setups){
@@ -286,14 +292,83 @@ export function createResourceToolController({resources,workspaces,skills,develo
     }else summaries.push({name:row.manifest.name,version:row.manifest.version,status:row.status,stage:row.stage});
    }
    const targets=publicToolTargets(await resourceToolTargets(selected,data.schedulers??[]));
-   selected.check();return {setups:published,summaries,installations:data.installations??[],targets,schedulers:data.schedulers,workfile_root:data.workfile_root};
+   const inProject=row=>!!scope?.threadId&&!!scienceProject&&row.project_id===scienceProject&&(!scienceProject.startsWith('workflow-scope-')||!!science?.taskId&&selected.origin.health.magus_project_actions_schema===1);
+   selected.check();return {workspace_id:selected.registration.workspaceId,...(Array.isArray(data.magus_recipes)?{magus_recipes:data.magus_recipes}:{}),...(Array.isArray(data.magus_jobs)?{magus_jobs:data.magus_jobs.filter(inProject),magus_recent:(data.magus_recent||[]).filter(inProject),magus_authored_input:selected.origin.health.magus_authored_input_schema===1,magus_native_inline:selected.origin.health.magus_native_inline_schema===1}:{}),setups:published,summaries,installations:data.installations??[],targets,schedulers:data.schedulers,workfile_root:data.workfile_root};
+  },
+  async magusTemplate(ref){
+    fields(ref,['resource_id','profile_version','path'],['workspace_id']);
+    if(typeof ref.path!=='string'||ref.path.length>4096||!path.posix.isAbsolute(ref.path)||ref.path.includes('\0')||!isMagusTemplateName(path.posix.basename(ref.path)))throw Error('Choose an absolute project path to a supported text template');
+    const {selected,scope,project}=scienceTarget(ref,{target,current,currentConversation:currentScienceConversation});
+    if(selected.origin.health.magus_template_text_schema!==1)throw Error('This job service does not support reading stage templates. Select a local copy or paste the contents.');
+    const result=await selected.call('magus-template',{workspace_id:selected.registration.workspaceId,project_id:project,conversation_owner:toolSetupOwner(scope),path:ref.path});
+    if(!isMagusTemplateText(result?.text))throw Error('The service did not return bounded template text');
+    return {text:result.text};
+   },
+   async magusInput(ref){
+    fields(ref,['resource_id','profile_version','path'],['workspace_id']);
+    if(typeof ref.path!=='string'||ref.path.length>4096||!ref.path.startsWith('/')||!(/\.ya?ml$/i).test(ref.path)||ref.path.includes('\0'))throw Error('Choose an absolute .yaml or .yml project input path');
+    const {selected,scope,project}=scienceTarget(ref,{target,current,currentConversation:currentScienceConversation});
+    if(selected.origin.health.magus_authored_input_schema!==1)throw Error('Update the original job service to open YAML from the project; local import is still available');
+    const result=await selected.call('magus-input',{workspace_id:selected.registration.workspaceId,project_id:project,conversation_owner:toolSetupOwner(scope),path:ref.path});
+    if(typeof result?.text!=='string'||Buffer.byteLength(result.text)>256*1024||result.text.includes('\0'))throw Error('The service did not return a bounded UTF-8 YAML file');
+    return {text:result.text};
+   },
+   async magusDraft(ref){
+   const keys=['activation_id','request_id','project_id','cluster_id','environment_id','inputs','parameters','resources','max_seconds','name'];
+   if(Object.hasOwn(ref,'input_manifest'))keys.push('input_manifest');
+    if(Object.hasOwn(ref,'authored_files'))keys.push('authored_files');
+   fields(ref,['resource_id','profile_version',...keys],['workspace_id']);
+   if(!sha256.test(ref.activation_id)||typeof ref.request_id!=='string'||!/^[A-Za-z0-9_-]{8,120}$/.test(ref.request_id))throw Error('Select the tested MAGUS activation and a scientific run identity');
+   const {selected,scope}=scienceTarget(ref,{target,current,currentConversation:currentScienceConversation});
+   if(Object.hasOwn(ref,'authored_files')){
+     if(selected.origin.health.magus_authored_input_schema!==1)throw Error('Update the original job service to use edited YAML, or select an existing project file');
+     if(ref.input_manifest!==undefined)throw Error('Choose the edited YAML or a project manifest, not both');
+     const nativeInline=selected.origin.health.magus_native_inline_schema===1;
+      fields(ref.authored_files,['config.yaml'],['inputFold/EMT/emt.yaml',...(nativeInline?['native-models.yaml']:[])]);
+      if(Object.hasOwn(ref.authored_files,'native-models.yaml')&&ref.authored_files['native-models.yaml']!=='{}\n')throw Error('Bind a project file for nonempty native model selections');
+     if(Object.values(ref.authored_files).some(text=>typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>256*1024||text.includes('\0')))throw Error('Use nonempty UTF-8 YAML up to 256 KiB');
+    }
+    const args=Object.fromEntries(keys.map(k=>[k,ref[k]]));
+   const stamp=selected.origin.health.magus_project_actions_schema===1?{conversation_owner:toolSetupOwner(scope)}:{};
+   const run=await selected.call('magus-job',{...args,...stamp,workspace_id:selected.registration.workspaceId},90000);
+   const owner=run?.bound_invocation?.owner;
+   if(!/^[a-f0-9]{24}$/.test(run?.id)||owner?.kind!=='magus-job'||stamp.conversation_owner&&owner.conversation_owner!==stamp.conversation_owner||owner.activation_id!==ref.activation_id||owner.resource_id!==selected.registration.resourceId||owner.workspace_id!==selected.registration.workspaceId||run.project_id!==ref.project_id||run.cluster_id!==ref.cluster_id)throw Error('Scientific run differs from the reviewed resource and project');
+   return run;
+  },
+  async magusJob(ref){
+   fields(ref,['resource_id','profile_version','run_id','action'],['workspace_id']);
+   if(!/^[a-f0-9]{24}$/.test(ref.run_id)||!['read','validate','submit','status','cancel','restart'].includes(ref.action))throw Error('Select the original scientific run');
+   const {selected,scope,project}=scienceTarget(ref,{target,current,currentConversation:currentScienceConversation});
+   const request={workspace_id:selected.registration.workspaceId,run_id:ref.run_id};
+   const scoped=selected.origin.health.magus_project_actions_schema===1;
+   if(ref.action==='validate'&&selected.origin.health.magus_authored_input_schema!==1)throw Error('The original job service does not support draft preflight');
+   if(scoped)Object.assign(request,{project_id:project,conversation_owner:toolSetupOwner(scope)});
+   if(ref.action==='submit'||!scoped&&ref.action!=='read'){
+    const original=await selected.call('magus-job-action',{...request,action:'read'},90000);
+    if(original?.id!==ref.run_id||original.project_id!==project||original.bound_invocation?.owner?.workspace_id!==request.workspace_id||original.bound_invocation.owner.resource_id!==selected.registration.resourceId||original.bound_invocation.owner.kind!=='magus-job')throw Error('Scientific job belongs to another project or workspace');
+    if(ref.action==='submit')await approveScienceSubmit(selected,scope,original,resources.billing,details=>approveDesktopPaidQueue?.(scope,{...details,software:original.engine}));
+   }
+   const run=await selected.call('magus-job-action',{...request,action:ref.action},90000);
+   const owner=run?.bound_invocation?.owner;
+    const identity=ref.action==='restart'?/^[a-f0-9]{24}$/.test(run?.id)&&run.id!==ref.run_id&&owner?.restart?.parent_run===ref.run_id:run?.id===ref.run_id;
+    if(!identity||run?.project_id!==project||owner?.kind!=='magus-job'||owner.resource_id!==selected.registration.resourceId||owner.workspace_id!==selected.registration.workspaceId)throw Error('Scientific run receipt is for another resource or parent');
+   return run;
+  },
+  async magusResults(ref){
+   fields(ref,['resource_id','profile_version','run_id','action'],['workspace_id','name','frame']);
+   if(!/^[a-f0-9]{24}$/.test(ref.run_id)||!['collect','result'].includes(ref.action))throw Error('Select a recorded scientific result');
+   const {selected,scope,project}=scienceTarget(ref,{target,current,currentConversation:currentScienceConversation});
+   const request={workspace_id:selected.registration.workspaceId,run_id:ref.run_id};
+   if(selected.origin.health.magus_project_actions_schema===1)Object.assign(request,{project_id:project,conversation_owner:toolSetupOwner(scope)});
+   else{const original=await selected.call('magus-job-action',{...request,action:'read'},90000);if(original?.id!==ref.run_id||original.project_id!==project||original.bound_invocation?.owner?.kind!=='magus-job'||original.bound_invocation.owner.workspace_id!==request.workspace_id||original.bound_invocation.owner.resource_id!==selected.registration.resourceId)throw Error('Scientific result belongs to another project or workspace');}
+   return selected.call('magus-job-action',{...request,action:ref.action,...ref.name!==undefined&&{name:ref.name},...ref.frame!==undefined&&{frame:ref.frame}},90000);
   },
   async discover(ref){
-   fields(ref,['resource_id','directory'],['profile_version']);
+   fields(ref,['resource_id','directory'],['profile_version','workspace_id']);
    return discoverScripts(target(ref),ref.directory);
   },
   async plan(ref){
-   fields(ref,['resource_id',...planFields.filter(name=>name!=='project_id')],['profile_version','candidate','queue_target_id','paid_conditions','prior_run_id','local_source']);
+   fields(ref,['resource_id',...planFields.filter(name=>name!=='project_id')],['workspace_id','profile_version','candidate','queue_target_id','paid_conditions','prior_run_id','local_source']);
    const scope=currentConversation();
    if(!scope?.provider||!scope.threadId)throw Error('Open a conversation to configure this resource');
    const revision=current(),selected=target(ref,()=>{if(current()!==revision||ownerKey(currentConversation()??{})!==ownerKey(scope))throw Error('Tool setup conversation changed');});
@@ -306,7 +381,7 @@ export function createResourceToolController({resources,workspaces,skills,develo
    return result;
   },
   async chooseSource(ref,event){
-   fields(ref,['resource_id','kind'],['profile_version']);
+   fields(ref,['resource_id','kind'],['profile_version','workspace_id']);
    if(!['program','manual'].includes(ref.kind))throw Error('Choose a local program or a manual');
    const revision=current();
    const selected=target(ref,()=>{if(current()!==revision)throw Error('Tool setup context changed');});
@@ -323,7 +398,7 @@ export function createResourceToolController({resources,workspaces,skills,develo
    return {...item,local_source};
   },
   async status(ref){
-   fields(ref,['resource_id','setup_id'],['profile_version']);
+   fields(ref,['resource_id','setup_id'],['workspace_id','profile_version']);
    const active=current(),selected=target(ref,()=>{if(current()!==active)throw Error('Tool setup context changed');});
    const row=await browse(selected,ref.setup_id,{publishSkill:false});
    await checkDesktopSetupOwner(selected,row);
@@ -332,7 +407,7 @@ export function createResourceToolController({resources,workspaces,skills,develo
    return result;
   },
   async start(ref,event){
-   fields(ref,['resource_id','setup_id','revision','plan_sha256'],['profile_version']);
+   fields(ref,['resource_id','setup_id','revision','plan_sha256'],['profile_version','workspace_id']);
    const active=current(), guard=()=>{if(current()!==active)throw Error('Tool setup review context changed');};
    const selected=target(ref,guard);
    const row=await browse(selected,ref.setup_id,{publishSkill:false});
@@ -358,7 +433,7 @@ export function createResourceToolController({resources,workspaces,skills,develo
    return result;
   },
   async supplyFile(ref,event){
-   fields(ref,['resource_id','setup_id','revision'],['profile_version']);
+   fields(ref,['resource_id','setup_id','revision'],['profile_version','workspace_id']);
    const active=current();
    const selected=target(ref,()=>{if(current()!==active)throw Error('Tool setup context changed');});
    const row=await browse(selected,ref.setup_id,{publishSkill:false});
@@ -374,7 +449,7 @@ export function createResourceToolController({resources,workspaces,skills,develo
    return result;
   },
   async supplyRemote(ref){
-   fields(ref,['resource_id','setup_id','revision','path'],['profile_version']);
+   fields(ref,['resource_id','setup_id','revision','path'],['workspace_id','profile_version']);
    const active=current(),selected=target(ref,()=>{if(current()!==active)throw Error('Tool setup context changed');});
    await checkDesktopSetupOwner(selected,await browse(selected,ref.setup_id,{publishSkill:false}));
    const result=receipt(await selected.call('supply-remote',{setup_id:ref.setup_id,revision:ref.revision,path:ref.path},120000),selected,ref.setup_id);
@@ -382,7 +457,7 @@ export function createResourceToolController({resources,workspaces,skills,develo
    return result;
   },
   async saveSkill(ref){
-   fields(ref,['resource_id','setup_id'],['profile_version']);
+   fields(ref,['resource_id','setup_id'],['workspace_id','profile_version']);
    const active=current(),selected=target(ref,()=>{if(current()!==active)throw Error('Tool setup context changed');});
    const row=await browse(selected,ref.setup_id,{publishSkill:false});
    await checkDesktopSetupOwner(selected,row);
@@ -664,7 +739,7 @@ export function createResourceToolController({resources,workspaces,skills,develo
 }
 
 export function registerResourceToolRoutes(handle,controller){
- for(const name of ['list','discover','plan','chooseSource','status','start','supplyFile','supplyRemote','saveSkill']){
+ for(const name of ['list','magusInput','magusTemplate','magusDraft','magusJob','magusResults','discover','plan','chooseSource','status','start','supplyFile','supplyRemote','saveSkill']){
   handle('tools.resource.'+name,(data,event)=>controller[name](data,event));
  }
 }

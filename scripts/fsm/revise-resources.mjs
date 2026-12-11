@@ -896,7 +896,8 @@ export function reviseResources(graph) {
     ['frontend/app/App.tsx:933',source('app/App.tsx',"connectionMode:options?.plain?'plain':'managed'")],
     ['frontend/features/cluster/ClusterRunPage.tsx:198',source('features/cluster/ClusterRunPage.tsx',"await perform(submitting?'run.cluster-submit'")],
     ['frontend/features/cluster/ClusterResults.tsx:24',collect],
-    ['frontend/features/cluster/ClusterResults.tsx:31',results('onClick={()=>void inspect(f)}')],
+    ['frontend/features/cluster/ClusterResults.tsx:31',results('onClick={()=>open(f)}')],
+    ['frontend/features/terminal/SharedTerminalPanel.tsx:223',source('features/terminal/SharedTerminalPanel.tsx',"const edgeId='terminal.attach'")],
   ]);
   const relevant=/^(ops|term|setup)\.|^app\.(settings|account|model|pkg|packages|rt|resourceTool|cli|updates|updateAccess|skills|skillSharing)/;
   for (const state of graph.states.filter(s=>relevant.test(s.id))) {

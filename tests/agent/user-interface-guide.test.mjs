@@ -103,6 +103,21 @@ test('multiple current transitions for one diagnostic remain addressable by thei
  assert.deepEqual(result.results.map(row => row.action.canvas_anchor), anchors);
 });
 
+test('retained MAGUS actions resolve without a worker and share the upstream cluster operation IDs', () => {
+ for (const operation_id of ['magus.prepare-job','magus.open-job','magus.status-job','magus.restart-job']) {
+  const result=lookup({operation_id});
+  assert.equal(result.status,'passed',operation_id);
+  assert(result.results.some(row=>row.state.id==='app.resourceTool'&&row.action.cases.length),operation_id);
+ }
+ for (const operation_id of ['run.cluster-submit','run.cluster-cancel']) {
+  const result=lookup({operation_id,limit:6});
+  assert(result.results.some(row=>row.state.id==='app.resourceTool'),operation_id);
+  assert(result.results.some(row=>row.state.id.startsWith('ops.clusterRun')),operation_id);
+ }
+ const magus=manifest.states.flatMap(state=>state.variants).find(variant=>variant.id==='app.tool.magus');
+ assert(magus,'Retained MAGUS tool page is present in the bundled guide');
+});
+
 const movedOperations = {
  'chat.send-new-workflow': [['chat.composer.draft', '发送明确的新流程请求']],
  'editor.open-source': [['app.commands', '打开源码']],

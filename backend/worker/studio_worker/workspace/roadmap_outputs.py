@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 
 from studio_worker.workspace.roadmap_tools import FORMATS, TOOLS, consumed, file_identity
+from studio_worker.workspace import roadmap_magus
 
 
 OBSERVATION_ERRORS = (OSError, ValueError, KeyError, TypeError, csv.Error, OverflowError, RuntimeError)
@@ -23,6 +24,7 @@ def exact_file(path):
 
 def collect_outputs(state, node, active, run, root):
     produced, ports = {}, {}
+    magus_run = run if node['tool'] in roadmap_magus.magus.ENGINES else roadmap_magus.queue_result(node, root)
     for port, ref in node['outputs'].items():
         path = root / ref['name']
         evidence = {'resource': ref['resource'], 'path': str(path), 'format': ref['format'],
@@ -34,7 +36,8 @@ def collect_outputs(state, node, active, run, root):
             observer = FORMATS.get(ref['format'])
             if observer is None and node['tool'] in TOOLS:
                 raise ValueError('Missing observer for registered output format')
-            observed = observer(path) if observer else {**file_identity(path), 'facts': {}}
+            observed = (roadmap_magus.observation(magus_run, ref, path) if magus_run and ref['name'] != 'magus-receipt.json'
+                        else observer(path) if observer else {**file_identity(path), 'facts': {}})
             interval = observed['facts'].get('interval_fs')
             if isinstance(interval, float) and not math.isfinite(interval):
                 # Finite frame endpoints can have a difference outside the float range.
@@ -55,7 +58,15 @@ def collect_outputs(state, node, active, run, root):
     receipt = TOOLS.get(node['tool'], {}).get('consumer_receipt')
     active['outputs'] = ports
     active['consumption'] = {'status': 'unobserved'}
-    if receipt:
+    if magus_run:
+        try:
+            active['consumed'] = roadmap_magus.consumption(magus_run, active['inputs'])
+            active['consumption'] = {'status': 'passed'}
+        except OBSERVATION_ERRORS as error:
+            errors.append('Consumption receipt: ' + str(error)[:2000])
+            active['consumption'] = {'status': 'failed', 'error': str(error)[:2000]}
+            produced.clear()
+    elif receipt:
         try:
             exact_file(root / receipt[1])
             proof = consumed(run, active['inputs'], produced.values(), output_root=root)

@@ -219,9 +219,9 @@ def compile_graph(service, data, *, discover=False):
             if engine not in TOOLS and engine not in ENGINES and not (engine.startswith('custom.') and engine_overlay(overlay, engine)):
                 raise ValueError('No local Roadmap adapter for ' + engine + '; resource tools require their original SSH scheduler')
             node_target = {**target,"environment_id":token(node_envs.get(source["id"],target["environment_id"]))}
-            _, env = service.authorize({**node_target,"engine":engine})
+            _, env = service.authorize({**node_target,"engine":engine,"parameters":parameters})
         try:
-            tool = resolve_tool(service, source, parameters, node_target, env, group_node, overlay=overlay)
+            tool = resolve_tool(service, source, parameters, node_target, env, group_node, initial, overlay=overlay)
         except roadmap_cluster.MissingTools as error:
             if not discover:
                 raise
@@ -321,7 +321,7 @@ def run_directory(service,context,run_id):
 
 def check_version(service,snapshot,node):
     from studio_worker.workspace.roadmap_invocation import verify_native_invocation
-    project,environment = service.authorize({**node["target"],"engine":node["tool"]})
+    project,environment = service.authorize({**node["target"],"engine":node["tool"],"parameters":node["parameters"]})
     check_input_authorization(service, snapshot, node, project)
     if environment!=node["environment"]:
         raise ValueError("Confirmed registered environment changed")
@@ -391,13 +391,13 @@ def check_local_exit(run):
     receipt = run.get('exit') or {}
     claim = (run.get('launch_claim') or {}).get('token')
     if (run['status'] != 'succeeded' or not claim or receipt.get('launch_claim') != claim
-            or type(receipt.get('exit_code')) is not int or receipt['exit_code'] != 0):
+            or type(receipt.get('exit_code')) is not int or receipt['exit_code'] != (1 if run['engine']=='magus.explain-error' else 0)):
         raise ValueError('Successful exit receipt for this exact run required')
 
 
 def check_fresh_outputs(run,node):
     names = [ref["name"] for ref in node["outputs"].values()]
-    consumer = TOOLS[node["tool"]].get("consumer_receipt")
+    consumer = TOOLS.get(node["tool"], {}).get("consumer_receipt")
     if consumer:
         names.append(consumer[1])
     for name in names:

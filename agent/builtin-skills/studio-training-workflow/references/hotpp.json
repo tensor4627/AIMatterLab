@@ -191,29 +191,26 @@
       {
         "source_id": "studio-worker",
         "path": "studio_worker/tools/adapters.py",
-        "sha256": "f5b850de98de082b69e0a3f794d1d928021e9197b6adae504d13b8f28a170ee5",
-        "bytes": 40328,
-        "observed_source": "AIMatterLab integrated development source, identified by whole-file SHA-256",
+        "sha256": "16886b9d7a1da52275cac57a1274d44e517db610e2651d255a6f0e72087fd968",
+        "bytes": 42228,
+        "observed_source": "Merged AIMatterLab v0.3.9 with retained MAGUS integration; source-byte identity verified by whole-file SHA-256.",
         "role": "declaration_selection_and_builtin_hotpp_invocations",
         "line_ranges": [
-          [16, 24],
-          [81, 105],
+          [8, 29],
+          [80, 110],
           [175, 243],
-          [313, 332],
-          [352, 374],
-          [404, 416],
-          [465, 466],
-          [526, 557]
+          [313, 355],
+          [545, 580]
         ],
         "read_scope": "Source review of declaration-based argv selection, built-in validation and fallback commands, the PyDyn consumer restriction, and the scope of the local execution check. No HotPP CLI, training, evaluation, export or consumer load was run.",
-        "observed_on": "2026-12-09"
+        "observed_on": "2026-12-10"
       },
       {
         "source_id": "studio",
         "path": "contracts/tools/engine-contracts.json",
-        "sha256": "74991af6a2d011e3198f2dc1c7664b570d8f740647da3f820c1d2121ceff3ede",
-        "bytes": 17826,
-        "observed_source": "development working tree, identified by whole-file SHA-256",
+        "sha256": "b12541042e27e1ebc035891ccc4dbd5d1388111994d44b32f22fd47a6855314a",
+        "bytes": 22564,
+        "observed_source": "Merged development worktree, identified by whole-file SHA-256; ranges transferred from reviewed source.",
         "role": "registered_engine_contracts",
         "line_ranges": [
           [

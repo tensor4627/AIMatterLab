@@ -6,7 +6,7 @@ from studio_worker.tools.adapters import Adapter, ENGINES, run_process_env
 from studio_worker.tools.preset_overlay import engine_overlay, provenance_record, validate_preset_overlay
 from studio_worker.compute.bound_cluster import private_engine
 from studio_worker.tools.package_contract import encoded, sha
-from studio_worker.workspace import roadmap_cluster
+from studio_worker.workspace import roadmap_cluster, roadmap_magus
 from studio_worker.workspace.roadmap_tools import (
     TOOLS, check_md_parameters, file_identity, md_ports, md_velocity_source, tool_identity,
 )
@@ -34,8 +34,8 @@ def legacy_parameters(engine, parameters):
     return {key: parameters[key] for key in MD_FIELDS if key in parameters} if engine == 'gpumd.md' else {}
 
 
-def native_version(engine, environment):
-    identity = tool_identity(engine, environment)
+def native_version(engine, environment, parameters=None):
+    identity = tool_identity(engine, environment, parameters)
     identity['components']['roadmap_invocation.py'] = file_identity(Path(__file__))['sha256']
     identity.pop('version')
     return {**identity, 'version': sha(encoded(identity))}
@@ -43,7 +43,7 @@ def native_version(engine, environment):
 
 def verify_native_invocation(node, environment):
     identity = native_version if node.get('entry') else tool_identity
-    if identity(node['tool'], environment) != node['version']:
+    if identity(node['tool'], environment, node.get('parameters')) != node['version']:
         raise ValueError('The confirmed executable or adapter changed')
 
 
@@ -61,6 +61,8 @@ def unsupported_reason(step, remote, overlay=None):
     if any(item['role'] != 'potential' or engine != 'gpumd.md' for item in attached) or (
             'components' in step and len(attached) > 1):
         return 'unsupported_in_process_components'
+    if engine in roadmap_magus.magus.ENGINES:
+        return 'unsupported_graph_tool' if remote else None
     if engine in TOOLS or (isinstance(engine, str) and engine.startswith('custom.') and engine_overlay(overlay, engine)):
         return None
     if engine in ENGINES or (remote and private_engine(engine)):
@@ -134,8 +136,12 @@ def verify_resource_invocation(service, node, environment):
         raise ValueError('The confirmed resource tool activation, ports or command changed')
 
 
-def resolve_tool(service, step, parameters, target, environment, registered, *, overlay=None):
+def resolve_tool(service, step, parameters, target, environment, registered, initial=None, *, overlay=None):
     engine = step['tool']
+    if engine in roadmap_magus.magus.ENGINES:
+        if 'cluster_id' in target:
+            raise ValueError('Select the tested private MAGUS function for this resource')
+        return {**roadmap_magus.definition(engine, step, initial or {}), 'version': native_version(engine, environment, parameters)}
     eng_overlay = engine_overlay(overlay, engine)
     if isinstance(engine, str) and engine.startswith('custom.') and eng_overlay:
         ports = eng_overlay.get('ports') or {}
@@ -182,7 +188,7 @@ def freeze_invocation(step, tool, inputs, outputs, initial, parameters, target, 
     if extra and not engine_overlay(overlay, engine) and argv != [version['executable']]:
         raise ValueError('Registered GPUMD command differs from its native file contract')
     variables = environment.get('variables', {}) if 'cluster_id' in target else run_process_env({
-        **runtime, 'gpu': target['gpu'], 'environment_snapshot': environment,
+        **runtime, 'gpu': target['gpu'], 'parameters': parameters, 'environment_snapshot': environment,
     })
     sched_name = target.get('scheduler') if isinstance(target, dict) else None
     cid = target.get('cluster_id') if isinstance(target, dict) else None

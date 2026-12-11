@@ -16,7 +16,7 @@ export function assertWorkerRoute(method, path) {
   routes.POST.push('/api/tool-package/register','/api/tool-configuration/plan','/api/tool-configuration/execute','/api/tool-configuration/status','/api/tool-configuration/activate','/api/tool-execution-skill/read','/api/tool-guidance/state');
   routes.POST.push('/api/workflow/tool-group/create','/api/workflow/prepare-step','/api/workflow/execute-step','/api/workflow/status','/api/workflow/read');
   routes.POST.push(...['preview','confirm','list','status','snapshot'].map(action=>'/api/workflow/roadmap/'+action));
-  routes.POST.push('/api/ssh-service/scheduler');
+  routes.POST.push('/api/ssh-service/scheduler','/api/tool-magus/environment');
   routes.POST.push('/api/studio-workspace/upload-input');
   routes.POST.push('/api/desktop/deployment-scope/read','/api/desktop/cluster-files/browse','/api/desktop/cluster-files/skill');
   routes.POST.push(...['register','session','allocate'].map(action=>'/api/resource-workspace/'+action));

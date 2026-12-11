@@ -139,6 +139,16 @@ export interface StudioIpcMap {
  'tools.workflows.executeStep':Route<ToolWorkflowExecute,ToolWorkflowRead>;
  'tools.workflows.status':Route<ToolWorkflowReference,ToolWorkflowRead>;
  'tools.workflows.read':Route<ToolWorkflowReference,ToolWorkflowRead>;
+ 'tools.magus.environment':Route<import('./tools').MagusEnvironmentRequest,import('./tools').MagusEnvironmentReceipt>;
+ 'file.magusYaml':Route<{path?:string},{text:string}|null>;
+ 'file.magusExample':Route<{id:string;file:string;choose?:boolean},{text:string}|null>;
+ 'file.magusTemplate':Route<{destination:string},{text:string}|null>;
+ 'file.saveMagusTemplate':Route<{destination:string;text:string},{saved:true}|null>;
+ 'tools.resource.magusTemplate':Route<ResourceToolRef & {path:string},{text:string}>;
+  'tools.resource.magusInput':Route<ResourceToolRef & {path:string},{text:string}>;
+  'tools.resource.magusDraft':Route<import('./resource-tools').MagusJobDraft,ClusterRun>;
+ 'tools.resource.magusJob':Route<ResourceToolRef & {run_id:string;action:'read'|'validate'|'submit'|'status'|'cancel'|'restart'},ClusterRun>;
+ 'tools.resource.magusResults':Route<ResourceToolRef & {run_id:string;action:'collect'|'result';name?:string;frame?:number},unknown>;
  'tools.resource.list':Route<ResourceToolRef,ResourceToolLibrary>;
  'tools.resource.discover':Route<ResourceToolRef & {directory:string},ResourceToolDiscovery>;
  'tools.resource.plan':Route<ResourceToolPlan,ResourceToolSetup>;

@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 from studio_worker.infrastructure.util import atomic_json, identity
+from studio_worker.tools import magus_adapter as magus
 from studio_worker.compute.local_resources import AllocationCleanupUnconfirmed
 from studio_worker.compute.launch_protocol import (child_launch_gate, claim_supervisor, uses_launch_protocol,
                                                    CancellationPoll, CancellationUnavailable)
@@ -32,6 +33,9 @@ def supervise(directory, expected_launch=None):
             return False
         return True
 
+    magus_output = None
+    forced_cleanup = False
+    capture_stderr = False
     def stop(_signal, _frame):
         nonlocal stopped, stopping_at, cancelled
         stopped = True
@@ -50,6 +54,30 @@ def supervise(directory, expected_launch=None):
         if stopped:
             raise InterruptedError("Cancelled before child launch")
         with ExitStack() as scope, open(directory / "console.log", "ab", buffering=0) as output:
+            magus_run = launch.get("magus_run")
+            if magus_run is not None:
+                magus.verify_runtime(magus_run)
+                magus.verify_staged_inputs(magus_run, directory / "results")
+                if magus_run['engine']=='magus.update':
+                    from studio_worker.tools import magus_update
+                    from studio_worker.infrastructure.util import stable_file_snapshot
+                    expected=magus_run['update_build'];python,script=launch['command'][0],Path(launch['command'][3]);tool=magus_update.sandbox_tool(python)
+                    if script!=Path(magus_update.__file__) or stable_file_snapshot(script)['sha256']!=expected['driver_sha256'] or stable_file_snapshot(tool)['sha256']!=expected['isolation_sha256']:
+                        raise ValueError('Isolated update tools changed after review; prepare a new attempt')
+                if magus_run['engine']=='magus.test':
+                    from studio_worker.tools.magus_selftest import verify_suite_tree
+                    verify_suite_tree(Path(magus_run['environment_snapshot']['repositories']['magus']))
+                if magus_run["engine"] in magus.DIAGNOSTICS:
+                    magus_output = (directory / "results" / "report.json").open("xb")
+                elif magus_run['engine']=='magus.tool' and launch['command'][1:5]==['tool','--analyze','--filename','results']:
+                    magus_output=(directory/'results'/'generation-native.txt').open('xb')
+                elif magus_run['engine']=='magus.tool' and launch['command'][1:]==['tool','--mine-substrate','--filename','Ref/layerslices.traj']:
+                    magus_output=(directory/'results'/'substrate-native.log').open('xb')
+                    capture_stderr=True  # The native command writes its scientific report through logging.
+                elif magus_run['engine']!='magus.test' and magus_run['engine'].split('.',1)[1] in magus.utilities.COMMANDS:
+                    forced_cleanup = magus.utilities.force_cleanup(launch['command'][1:])
+                    # Capture outside the disposable working copy until native --force finishes.
+                    magus_output = ((directory if forced_cleanup else directory/'results') / magus.utilities.OUT).open('xb')
             command, environment = launch["command"], launch["environment"]
             with child_launch_gate(directory, launch) as connection:
                 if stopped:
@@ -63,8 +91,10 @@ def supervise(directory, expected_launch=None):
                     command, environment = scope.enter_context(confined_launch(
                         group, command, environment, directory / "results", allocated_gpu(run)))
                 child = subprocess.Popen(command, cwd=directory / "results",
-                                         env=environment, stdout=output, stderr=output,
-                                         stdin=subprocess.DEVNULL, start_new_session=True)
+                                         env=environment, stdout=magus_output or output, stderr=subprocess.STDOUT if capture_stderr else output,
+                                         stdin=subprocess.PIPE if forced_cleanup else subprocess.DEVNULL, start_new_session=True)
+                if forced_cleanup:
+                    child.stdin.write(b'y\n'); child.stdin.close()
                 observed_child = identity(child.pid)
                 if gated and observed_child:
                     observed_child = {**observed_child, "launch_claim": launch["claim"]}
@@ -104,6 +134,15 @@ def supervise(directory, expected_launch=None):
             signal_group(signal.SIGKILL)
             child.wait()
     finally:
+        if magus_output is not None:
+            magus_output.close()
+            if forced_cleanup and code==0:
+                try:
+                    with open(magus_output.name,'rb') as captured, (directory/'results'/magus.utilities.OUT).open('xb') as out:
+                        from shutil import copyfileobj
+                        copyfileobj(captured,out)
+                except OSError as error:
+                    code,reason=-1,'Could not record the native cleanup report: '+str(error)
         atomic_json(directory / "exit.json", {"exit_code": code, "cancelled": cancelled,
                     "reason": reason, "started_at": started, "ended_at": time.time(),
                     **({"local_allocation_cleanup":"unknown"} if cleanup_unconfirmed else {}),

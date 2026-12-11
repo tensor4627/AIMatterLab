@@ -601,6 +601,156 @@
         "run.py"
       ]
     },
+    "magus.generate": {
+      "required_parameters": [],
+      "input_file_parameters": [],
+      "aliases": {},
+      "required_inputs": [
+        "config"
+      ],
+      "aimlab_tool_id": "magus",
+      "aimlab_function_id": "generate",
+      "declaration_tokens": [
+        "config",
+        "number",
+        "workers",
+        "host-guest-seed",
+        "formula-pool"
+      ],
+      "declaration_command": [
+        "{executable:magus}",
+        "generate",
+        "-i",
+        "{config}",
+        "-n",
+        "{number}",
+        "-j",
+        "{workers}",
+        "--host-guest-seed",
+        "{host-guest-seed}",
+        "--formula-pool",
+        "{formula-pool}"
+      ]
+    },
+    "magus.calculate": {
+      "required_parameters": [],
+      "input_file_parameters": [],
+      "aliases": {},
+      "required_inputs": [
+        "structures",
+        "config",
+        "templates"
+      ],
+      "aimlab_tool_id": "magus",
+      "aimlab_function_id": "calculate",
+      "declaration_tokens": [
+        "structures",
+        "config",
+        "mode"
+      ],
+      "declaration_command": [
+        "{executable:magus}",
+        "calculate",
+        "{structures}",
+        "-i",
+        "{config}",
+        "--mode",
+        "{mode}"
+      ]
+    },
+    "magus.search": {
+      "required_parameters": [],
+      "input_file_parameters": [],
+      "aliases": {},
+      "required_inputs": [
+        "config",
+        "templates"
+      ],
+      "aimlab_tool_id": "magus",
+      "aimlab_function_id": "search",
+      "declaration_tokens": [
+        "config",
+        "formula-pool"
+      ],
+      "declaration_command": [
+        "{executable:magus}",
+        "search",
+        "-i",
+        "{config}",
+        "--formula-pool",
+        "{formula-pool}"
+      ]
+    },
+    "magus.validate": {
+      "required_parameters": [],
+      "input_file_parameters": [],
+      "aliases": {},
+      "required_inputs": [
+        "config"
+      ],
+      "aimlab_tool_id": "magus",
+      "aimlab_function_id": "validate",
+      "declaration_tokens": [
+        "target",
+        "structures",
+        "config"
+      ],
+      "declaration_command": [
+        "{executable:magus}",
+        "validate",
+        "{target}",
+        "{structures}",
+        "-i",
+        "{config}",
+        "--json"
+      ]
+    },
+    "magus.doctor": {
+      "required_parameters": [],
+      "input_file_parameters": [],
+      "aliases": {},
+      "required_inputs": [],
+      "aimlab_tool_id": "magus",
+      "aimlab_function_id": "doctor",
+      "declaration_tokens": [
+        "scheduler"
+      ],
+      "declaration_command": [
+        "{executable:magus}",
+        "doctor",
+        "--scheduler",
+        "{scheduler}",
+        "--json"
+      ]
+    },
+    "magus.mutate": {"required_parameters":["operators","number"],"input_file_parameters":[],"aliases":{},"required_inputs":["config","structures"],"native_command":"mutate"},
+    "magus.tool": {"required_parameters":["mode"],"choices":{"mode":["inputslab","getslab","mine-substrate","analyze"]},"input_file_parameters":[],"aliases":{},"required_inputs":[],"modes":{"analyze":{"parameters":["generations"],"inputs":["raw1","good"]},"inputslab":{"parameters":["slices"],"inputs":["slab"]},"getslab":{"parameters":[],"inputs":["config","layers","reference"]},"mine-substrate":{"parameters":[],"inputs":["layers"]}},"native_command":"tool"},
+    "magus.prepare": {"required_parameters":[],"input_file_parameters":[],"aliases":{},"required_inputs":[],"native_command":"prepare"},
+    "magus.checkpack": {"required_parameters":[],"input_file_parameters":[],"aliases":{},"required_inputs":[],"native_command":"checkpack"},
+    "magus.summary": {"required_parameters":[],"input_file_parameters":[],"aliases":{},"required_inputs":["structures"],"native_command":"summary"},
+    "magus.clean": {"required_parameters":[],"input_file_parameters":[],"aliases":{},"required_inputs":[],"native_command":"clean"},
+    "magus.update": {"required_parameters":[],"input_file_parameters":[],"aliases":{},"required_inputs":[],"native_command":"update","optional_parameters":["force","user"]},
+    "magus.test": {"required_parameters":[],"input_file_parameters":[],"aliases":{},"required_inputs":[],"native_command":"test","optional_parameters":["totest"]},
+    "magus.explain-error": {
+      "required_parameters": [],
+      "input_file_parameters": [],
+      "aliases": {},
+      "required_inputs": [
+        "log"
+      ],
+      "aimlab_tool_id": "magus",
+      "aimlab_function_id": "explain-error",
+      "declaration_tokens": [
+        "log"
+      ],
+      "declaration_command": [
+        "{executable:magus}",
+        "explain-error",
+        "--file",
+        "{log}",
+        "--json"
+      ]
+    },
     "hotham.datasets": {
       "required_parameters": [],
       "input_file_parameters": [],
@@ -672,7 +822,8 @@
     "pygas": "pygas",
     "pydyn": "pydyn",
     "hotpp": "hotpp",
-    "hotham": "hotham"
+    "hotham": "hotham",
+    "magus": "magus"
   },
   "aimlab_contract_note": "Neutral production contract distributed with the AIMatterLab tool-integration skill. Internal AimLab declarations bind to these engine rules; declaration files must not reference AIMatterLab repository source paths."
 }

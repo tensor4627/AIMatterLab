@@ -124,6 +124,9 @@ def dispatch(service, method, path, data, admin=False):
         routes = {'list':controller.list, 'discover':controller.discover, 'plan':controller.plan,
                   'start':controller.start, 'status':controller.status, 'skill':controller.skill,
                   'desktop-failed':controller.desktop_failed, 'supply-remote':controller.supply_remote}
+        if action in ('magus-job','magus-job-action','magus-input','magus-template'):
+            from studio_worker.tools import magus_resource_jobs as jobs
+            return {'magus-job':jobs.prepare,'magus-job-action':jobs.access,'magus-input':jobs.read_yaml,'magus-template':jobs.read_template}[action](service,data)
         if action in ('upload-offset','upload-chunk','upload-finish'):
             return controller.transfer(data, action.removeprefix('upload-'))
         if action not in routes:
@@ -205,6 +208,10 @@ def dispatch(service, method, path, data, admin=False):
                 value["resource_tool_schema"] = 1
                 value["resource_tool_definition_schema"] = 1
                 value["resource_tool_conversation_inputs_schema"] = 1
+                value["magus_project_actions_schema"] = 1
+                value["magus_authored_input_schema"] = 1
+                value["magus_native_inline_schema"] = 1
+                 value["magus_template_text_schema"] = 1
                 if migrated is not None:
                     value['job_migration_schema'] = 1
                 from studio_worker.compute.ssh_service import identity
@@ -259,9 +266,15 @@ def dispatch(service, method, path, data, admin=False):
             return store.events(data.get("after", 0))
         if path == "/api/engines":
             if getattr(service, 'ssh_service_mode', False):
+                from studio_worker.tools.adapters import LEGACY_ENGINES
                 from studio_worker.tools.resource_tools import registered_engines
-                return [*ENGINES, *registered_engines(service)]
+                return [*LEGACY_ENGINES, *registered_engines(service)]
             return list(ENGINES)
+    if path == '/api/tool-magus/environment':
+        if method != 'POST' or not admin:
+            raise PermissionError('Only the desktop can configure a MAGUS environment')
+        from studio_worker.compute.magus_environment import configure
+        return configure(service, data)
     if method == 'POST' and path in ('/api/desktop/cluster-files/browse','/api/desktop/cluster-files/skill'):
         if not admin:
             raise PermissionError('Desktop conversation selection required')
@@ -446,6 +459,9 @@ def dispatch(service, method, path, data, admin=False):
                     or not all(isinstance(data[key], str) and data[key] for key in ("run_id", "project_id", "cluster_id"))):
                 raise ValueError("Listing collected results requires the run, project and cluster identities")
             return service.clusters.list_results(data["run_id"], data["project_id"], data["cluster_id"])
+        if 'frame' in data:
+            return service.clusters.result_frame(data['run_id'], data['name'], data['frame'],
+                                                project_id=data.get('project_id'), cluster_id=data.get('cluster_id'))
         return service.clusters.result_file(data["run_id"], data["name"],
                                             project_id=data.get("project_id"), cluster_id=data.get("cluster_id"))
     if path=="/api/cluster/prepare":

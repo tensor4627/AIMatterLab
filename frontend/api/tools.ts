@@ -2,6 +2,16 @@ import {invoke} from './studio';
 import type {AgentProvider} from '../../contracts/dto/agent';
 import type {ToolPackageInspection,ToolPackageRecord,ToolPackageSummary,ToolPackageRead,ToolPackageChange,ToolConfigurationPlan,ToolConfiguration,ToolConfigurationReference,ToolConfigurationReview,ToolConfigurationIndex,ToolExecutionSkill,ToolGuidanceBinding,ToolGuidanceGrant,ToolGroupDefinition,ToolGroupCompiled,ToolGroupRecord,ToolGroupSummary} from '../../contracts/dto/tools';
 
+import type {AimlabSourceInspection,AimlabSourceSummary,AimlabSourceReview,AimlabSourceRecord,MagusEnvironmentReceipt} from '../../contracts/dto/tools';
+
+export const aimlabSources={
+ choose:()=>invoke<{source_root:string|null}>('tools.aimlab.choose',{}),
+ inspect:(source_root:string)=>invoke<AimlabSourceInspection>('tools.aimlab.sources.inspect',{source_root}),
+ list:()=>invoke<AimlabSourceSummary[]>('tools.aimlab.sources.list',{}),
+ register:(value:AimlabSourceReview)=>invoke<AimlabSourceRecord>('tools.aimlab.sources.register',value),
+ update:(value:AimlabSourceReview&{tool_id:string;expected_revision:number})=>invoke<AimlabSourceRecord>('tools.aimlab.sources.update',value),
+ configureMagus:(value:import('../../contracts/dto/tools').MagusEnvironmentRequest)=>invoke<MagusEnvironmentReceipt>('tools.magus.environment',value)
+};
 export const toolPackages={
  choose:()=>invoke<{package_root:string|null}>('tools.packages.choose',{}),
  inspect:(package_root:string)=>invoke<ToolPackageInspection>('tools.packages.inspect',{package_root}),

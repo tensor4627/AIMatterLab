@@ -1,0 +1,12 @@
+import {magusText} from '../../ui/magus-text';
+import Disclosure from '../../ui/Disclosure';
+import type {MagusQuip} from '../../../contracts/dto/runs';
+import {t} from '../../ui/i18n';
+
+export default function QuipResults({report:q}:{report:MagusQuip}){
+ if(q.mode!=='scf'||!q.frames?.length)return null;
+ const style={borderSpacing:'10px 3px',textAlign:'left' as const};
+ return <section data-testid="quip-results"><h4>QUIP · {q.model_family==='gap-distance-2b'?'GAP distance_2b':'Stillinger–Weber'}</h4>{q.model_family==='gap-distance-2b'&&<p data-testid="radial-gap-kernel">{magusText('copy.f55d12fe4072')} · {q.sparse_count} ({q.sparse_range_A?.map(v=>v.toFixed(3)).join('–')} Å)　θ = {q.theta_A} Å　{magusText('copy.fb074db39ebf')} = {q.transition_width_A} Å</p>}<p>{q.label} · quippy-ase {q.runtime.quippy_ase} · r<sub>c,max</sub> = {q.cutoff_A} Å · P = {q.pressure_GPa} GPa</p><p>{magusText('copy.772c68488252')} · {q.declared_elements.join(' / ')}　{magusText('copy.75865ed44481')} · {q.active_elements.join(' / ')}</p><table style={style}><thead><tr>{[magusText('copy.b9d33622822b'),magusText('copy.543f71de8497'),'E (eV)','H (eV/atom)','Fmax (eV/Å)'].map(k=><th key={k}>{t(k)}</th>)}</tr></thead><tbody>{q.frames.map(f=><tr key={f.frame}><td>{f.frame+1}</td><td>{f.formula}</td><td>{f.energy_eV.toFixed(8)}</td><td>{f.enthalpy_eV_atom.toFixed(8)}</td><td>{f.max_force_eV_A.toFixed(7)}</td></tr>)}</tbody></table>
+ <Disclosure summary={<> {magusText('copy.37af306796e7')}</>}><p>{magusText('copy.fa001c81ce64')}</p><table style={style}><thead><tr>{[magusText('copy.b9d33622822b'),magusText('copy.0b92fc23e954'),magusText('copy.a1c1675f5df8'),'E (eV)'].map(k=><th key={k}>{t(k)}</th>)}</tr></thead><tbody>{q.frames.flatMap(f=>f.site_eV.map((e,i)=><tr key={`${f.frame}-${i}`}><td>{f.frame+1}</td><td>{i+1}</td><td>{f.symbols[i]}</td><td>{e.toFixed(8)}</td></tr>))}</tbody></table></Disclosure>
+ <Disclosure summary={<> {magusText('copy.8ef51b23de28')} (eV/Å³)</>}><table style={style}><thead><tr>{[magusText('copy.b9d33622822b'),'xx','yy','zz','yz','xz','xy'].map(k=><th key={k}>{t(k)}</th>)}</tr></thead><tbody>{q.frames.map(f=><tr key={f.frame}><td>{f.frame+1}</td>{f.stress_eV_A3.map((s,i)=><td key={i}>{s.toFixed(7)}</td>)}</tr>)}</tbody></table></Disclosure><p>{q.model_family==='gap-distance-2b'?'GAP':'SW'} XML · SHA-256 · <code>{q.model_sha256}</code><br/>QUIP · SHA-256 · <code>{q.runtime.implementation_sha256}</code></p></section>;
+}

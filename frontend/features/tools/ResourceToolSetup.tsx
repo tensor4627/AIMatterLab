@@ -1,3 +1,4 @@
+import {magusText,magusRecipeLabel,magusRecipeOperation,type MagusOperation} from '../../ui/magus-text';
 import Button from '../../ui/Button';
 import Disclosure from '../../ui/Disclosure';
 import Notice from '../../ui/Notice';
@@ -10,6 +11,9 @@ import {invoke} from '../../api/studio';
 import {t} from '../../ui/i18n';
 import {editJsonDraft,inspectJsonDraft,isJsonObject,jsonDraftIssue} from '../../ui/json-draft.mjs';
 import ResourceToolInterfaceEditor,{type InterfaceJsonField} from './ResourceToolInterfaceEditor';
+import MagusResourceJobs from './MagusResourceJobs';
+import type {JobInput} from './magus-authoring.mjs';
+import MagusResourceInputs from './MagusResourceInputs';
 import './resource-tool-setup.css';
 
 const request:TypedInvoke=invoke;
@@ -65,18 +69,20 @@ function assemble(form:Form):ResourceToolManifest{
 
 type SelectedSource=ResourceToolSourcePick;
 export type ResourceToolDiscussion={route:ResourceToolRoute;tool?:string;directory?:string;candidate?:{path:string;sha256:string};target?:ResourceToolTarget;paidConditions?:string;description?:string;source?:Omit<SelectedSource,'local_source'>;setupIds:string[]};
-type Props={temporary?:{description:string;clusterId:string};onBindTemporary?:(tool:string)=>Promise<void>;resourceId:string;profileVersion:number;resourceName:string;initialRoute?:ResourceToolRoute;missingTool?:string;newPlanAfter?:string[];suspended?:boolean;onDiscuss?:(scope:ResourceToolDiscussion)=>void;onConfigureTarget?:()=>void;conversationId?:string;onClose:()=>void;onRoute?:(route:ResourceToolRoute)=>void};
+type Props={initialMagusOperation?:MagusOperation;magusInput?:JobInput;temporary?:{description:string;clusterId:string};onBindTemporary?:(tool:string)=>Promise<void>;resourceId:string;profileVersion:number;resourceName:string;initialRoute?:ResourceToolRoute;missingTool?:string;newPlanAfter?:string[];suspended?:boolean;onDiscuss?:(scope:ResourceToolDiscussion)=>void;onConfigureTarget?:()=>void;conversationId?:string;onClose:()=>void;onRoute?:(route:ResourceToolRoute)=>void};
 type SetupLifetime={busy:boolean;actionVersion:number;listRequest:symbol|null;refreshAfterAction:boolean;suspended:boolean};
 export default function ResourceToolSetup(props:Props){
  // Drafts, file selections and receipts belong to one saved resource version.
- return <ResourceToolSetupPanel key={JSON.stringify([props.resourceId,props.profileVersion,props.conversationId,props.temporary?.clusterId,props.temporary?.description])} {...props}/>;
+ return <ResourceToolSetupPanel key={JSON.stringify([props.resourceId,props.profileVersion,props.conversationId,props.initialMagusOperation,props.temporary?.clusterId,props.temporary?.description])} {...props}/>;
 }
-function ResourceToolSetupPanel({conversationId,temporary,onBindTemporary,resourceId,profileVersion,resourceName,initialRoute,missingTool,newPlanAfter,suspended=false,onDiscuss,onConfigureTarget,onClose,onRoute}:Props){
+function ResourceToolSetupPanel({conversationId,initialMagusOperation,magusInput,temporary,onBindTemporary,resourceId,profileVersion,resourceName,initialRoute,missingTool,newPlanAfter,suspended=false,onDiscuss,onConfigureTarget,onClose,onRoute}:Props){
  const [manualExpanded,setManualExpanded]=useState(false);
  const [route,setRoute]=useState(initialRoute),[form,setForm]=useState(()=>startForm(initialRoute||'fresh',missingTool));
  const [library,setLibrary]=useState<ResourceToolLibrary|null>(null),[selected,setSelected]=useState(''),[target,setTarget]=useState(''),[paidConditions,setPaidConditions]=useState('');
  const [directory,setDirectory]=useState(''),[discovery,setDiscovery]=useState<ResourceToolDiscovery|null>(null),[candidateId,setCandidateId]=useState(''),[remote,setRemote]=useState('');
  const [description,setDescription]=useState('');
+ const [magusRecipe,setMagusRecipe]=useState('');
+ const builtin=library?.magus_recipes?.find(item=>item.id===magusRecipe);
  const [localSource,setLocalSource]=useState<SelectedSource|null>(null),[manual,setManual]=useState<SelectedSource|null>(null);
  const [action,setAction]=useState(''),[reading,setReading]=useState(false),[error,setError]=useState('');
  const [jsonIssue,setJsonIssue]=useState<ResourceToolJsonIssue|null>(null);
@@ -88,7 +94,7 @@ function ResourceToolSetupPanel({conversationId,temporary,onBindTemporary,resour
  const installations=temporary?[]:library?.installations??[];
  const receipt=setups.find(row=>row.id===selected),candidate=discovery?.candidates.find(row=>row.id===candidateId);
  const targets=(library?.targets||[]).filter(item=>!temporary||item.cluster_id===temporary.clusterId),picked=target?targets.find(item=>targetKey(item)===target):targets.length===1&&targets[0].usage_class!=='paid'?targets[0]:undefined;
- const base={resource_id:resourceId,profile_version:profileVersion};
+ const base={resource_id:resourceId,profile_version:profileVersion,...library?.workspace_id?{workspace_id:library.workspace_id}:{}};
  const selectSetup=useCallback((id:string)=>{selectedOwner.current=id;setSelected(id);},[]);
  const updateLibrary=useCallback(async(showProgress=false)=>{
   const owner=lifetime.current;
@@ -164,17 +170,25 @@ function ResourceToolSetupPanel({conversationId,temporary,onBindTemporary,resour
    if(!owner.busy){
     const version=owner.actionVersion;
     try{
-     const row=await request('tools.resource.status',{resource_id:resourceId,profile_version:profileVersion,setup_id:receiptId});
+     const row=await request('tools.resource.status',{...base,setup_id:receiptId});
      if(current()&&owner.actionVersion===version)accept(row);
     }catch(error){if(current()&&owner.actionVersion===version){setError(errorText(error));return;}}
    }
    if(current())timer=setTimeout(read,2000);
   };
   timer=setTimeout(read,1500);return()=>{cancelled=true;clearTimeout(timer);};
- },[suspended,resourceId,profileVersion,receiptId,receiptStatus,accept]);
+ },[suspended,resourceId,profileVersion,library?.workspace_id,receiptId,receiptStatus,accept]);
  function switchRoute(next:ResourceToolRoute){
-  if(!receipt&&route===next)return;
+  if(!receipt&&route===next&&!magusRecipe)return;
+  setMagusRecipe('');
   reviewedPlan.current=newPlanAfter;selectSetup('');setRoute(next);setForm(startForm(next,missingTool));setError('');setJsonIssue(null);setCandidateId('');setDiscovery(null);setDescription('');setLocalSource(null);setManual(null);setManualExpanded(false);onRoute?.(next);
+ }
+ function chooseMagus(id:string){
+  const recipe=library?.magus_recipes?.find(item=>item.id===id);if(!recipe||recipe.source.kind!=='installed')return;
+  switchRoute('custom');setMagusRecipe(id);selectSetup('');
+  const {name,version,source,interpreter,argv,test,...rest}=recipe;const {id:recipeId,...io}=rest;
+  setForm({...startForm('custom'),id:recipeId,name,version,sourceKind:'installed',executable:source.executable,pin:source.sha256||'',interpreter:interpreter||'',argv:JSON.stringify(argv),io:JSON.stringify(io,null,2),test:JSON.stringify(test,null,2)});
+  setCandidateId('');setLocalSource(null);setError('');
  }
  function patch<K extends keyof Form>(key:K,value:Form[K]){
   setForm(previous=>({...previous,[key]:value}));
@@ -228,8 +242,15 @@ function ResourceToolSetupPanel({conversationId,temporary,onBindTemporary,resour
  return <section className="resource-tool-setup" data-testid="resource-tool-setup" data-guide-target="resource-tool-setup">
   <p className="resource-tool-scope"><strong>{resourceName}</strong><code title={resourceId}>{resourceId}</code>{missingTool&&<span>{t('流程缺少工具')} · {missingTool}</span>}</p>
   {temporary&&<Notice compact><p>{temporary.description}</p>{t('此入口登记独立读取上游文件并写出新产物的脚本。请提供真实程序、具名端口和最小测试。')}</Notice>}
-  <div className="resource-tool-routes" role="group" aria-label={t('工具接入方式')}>
-   {routes.map(([key,Icon])=><Button type="button" data-control="choice" aria-pressed={!receipt&&route===key} disabled={!!pending} data-testid={'resource-tool-'+key} key={key} onClick={()=>switchRoute(key)}><Icon size={17}/><span><strong>{t(routeLabels[key])}</strong><small>{t(routeDetails[key])}</small></span></Button>)}
+  {library?.magus_jobs!==undefined&&<MagusResourceJobs initialOperation={initialMagusOperation} authorInput={magusInput} key={JSON.stringify([conversationId,resourceId,profileVersion,library.workspace_id,initialMagusOperation])} resource={{resource_id:resourceId,profile_version:profileVersion,...library.workspace_id?{workspace_id:library.workspace_id}:{}}} library={library} suspended={suspended||!!pending}/>}
+   {!receipt&&(Boolean(library?.magus_recipes?.length)||initialMagusOperation||magusRecipe)&&<Disclosure className="card" data-testid="resource-built-in-magus" summary={magusText('ssh.testPanel')} forceOpen={!!magusRecipe}>
+    {library?.magus_recipes?.length?<label>{magusText('ssh.testMethod')}<select data-testid="magus-queue-recipe" value={magusRecipe} disabled={!!pending} onChange={e=>chooseMagus(e.currentTarget.value)}><option value="" disabled>{magusText('copy.da590a8fe3ce')}</option>{(['generate','calculate','search','other'] as const).map(operation=>{
+     const rows=library.magus_recipes!.filter(item=>magusRecipeOperation(item.id)===operation);
+     return rows.length>0&&<optgroup key={operation} label={magusText('operation.'+operation)}>{rows.map(item=><option key={item.id} value={item.id}>{magusRecipeLabel(item)}</option>)}</optgroup>;
+    })}</select></label>:<Notice compact>{library?magusText('ssh.unsupported'):t('正在读取资源工具…')}</Notice>}
+   </Disclosure>}
+   <div className="resource-tool-routes" role="group" aria-label={t('工具接入方式')}>
+   {routes.map(([key,Icon])=><Button type="button" data-control="choice" aria-pressed={!receipt&&!magusRecipe&&route===key} disabled={!!pending} data-testid={'resource-tool-'+key} key={key} onClick={()=>switchRoute(key)}><Icon size={17}/><span><strong>{t(routeLabels[key])}</strong><small>{t(routeDetails[key])}</small></span></Button>)}
   </div>
   {installations.length>0&&<Disclosure open={!route&&!receipt} summary={t('此集群已安装的工具')}>
    <ul className="resource-tool-list">{installations.map(item=><li key={item.activation_id} data-testid="cluster-installed-tool">
@@ -258,16 +279,19 @@ function ResourceToolSetupPanel({conversationId,temporary,onBindTemporary,resour
     <option value="">{t('请选择')}</option>{targets.map(value=><option key={targetKey(value)} value={targetKey(value)}>{value.environment_id} · {value.scheduler} {value.queue}{value.usage_class==='paid'?' · '+t('付费'):''}</option>)}
    </select></label>}
    {picked?.usage_class==='paid'&&<label>{t('本次付费说明（可选）')}<input data-testid="resource-tool-paid-conditions" maxLength={2048} disabled={!!pending} value={paidConditions} onChange={event=>setPaidConditions(event.target.value)}/></label>}
-   {route==='custom'&&<div className="resource-tool-source-picker">
+   {route==='custom'&&!magusRecipe&&<div className="resource-tool-source-picker">
     <div className="button-row"><Button type="button"  data-testid="resource-tool-choose-program" disabled={!!pending} onClick={()=>void act('正在核对本机文件…',current=>chooseSource('program',current))}><FolderOpen size={16}/>{t('选择本机程序或脚本')}</Button>
      <Button type="button"  data-testid="resource-tool-choose-manual" disabled={!!pending} onClick={()=>void act('正在核对本机文件…',current=>chooseSource('manual',current))}><FileText size={16}/>{t('选择本机手册')}</Button></div>
     {[localSource,manual].map(file=>file&&<Disclosure key={file.kind} summary={<>{file.name} · {file.size.toLocaleString()} B</>}><p>SHA-256 · <code>{file.sha256}</code></p>{file.text&&<pre>{file.text}</pre>}</Disclosure>)}
    </div>}
-   {onDiscuss&&<div className="resource-tool-discuss" data-guide-target="resource-tool-discuss">
+   {onDiscuss&&!magusRecipe&&<div className="resource-tool-discuss" data-guide-target="resource-tool-discuss">
     <label>{t('告诉助手手头有什么')}<textarea data-testid="resource-tool-description" rows={2} value={description} onChange={event=>setDescription(event.currentTarget.value)} placeholder={t(route==='fresh'?'工具名称、版本或公开来源':route==='existing'?'已用脚本的用途或已有测试结果':'程序、脚本或手册的位置，以及想得到的输出')}/></label>
     <Button variant={manualExpanded&&picked?'secondary':'primary'} type="button" data-testid="resource-tool-discuss" disabled={!!pending} onClick={discuss}>{t('让 Agent 帮我配置')}</Button>
    </div>}
-   <Disclosure variant="section" className="resource-tool-manual" data-testid="resource-tool-manual" open={manualExpanded} onToggle={event=>setManualExpanded(event.currentTarget.open)} summary={<>{t('手动填写工具配置')}</>}>
+   {builtin?<form className="resource-tool-form" data-testid="magus-resource-review" onSubmit={event=>{event.preventDefault();void act('正在准备配置预览…',plan);}}>
+    <MagusResourceInputs recipe={builtin} test={JSON.parse(form.test)} disabled={!!pending} onChange={value=>patch('test',JSON.stringify(value))}/>
+    <button type="submit" className="button primary" data-testid="resource-tool-plan" disabled={!!pending||!picked||!conversationId}>{magusText('ssh.reviewTest')}</button>
+   </form>:<Disclosure variant="section" className="resource-tool-manual" data-testid="resource-tool-manual" open={manualExpanded} onToggle={event=>setManualExpanded(event.currentTarget.open)} summary={<>{t('手动填写工具配置')}</>}>
    <form className="resource-tool-form" onSubmit={event=>{event.preventDefault();void act('正在准备配置预览…',plan);}}>
     <fieldset disabled={!!pending}><legend>{t('工具与版本')}</legend><div className="resource-tool-grid">
      {field('name','工具名称',true)}{field('id','工具 ID',true,'my-tool')}{field('version','工具版本',true,'1.0.0')}
@@ -290,12 +314,14 @@ function ResourceToolSetupPanel({conversationId,temporary,onBindTemporary,resour
     </fieldset>
     {route==='existing'&&field('priorRun','原测试运行 ID（如有）')}
     <div className="button-row"><Button variant={picked?'primary':'secondary'} type="submit" data-testid="resource-tool-plan" disabled={!!pending||!picked||!conversationId} disabledReason={!conversationId?t('请在对话中开始本次配置。'):undefined}>{t('核对配置与最小测试')}</Button></div>
-   </form></Disclosure>
+   </form></Disclosure>}
   </>}
   {receipt&&<section className="resource-tool-receipt" data-testid="resource-tool-receipt" data-guide-target="resource-tool-receipt">
    <h3>{receipt.manifest.name} · {receipt.manifest.version}</h3><Notice compact  data-testid="resource-tool-status">{t(statuses[receipt.status])}</Notice>
    <dl><dt>{t('安装位置')}</dt><dd><code>{receipt.install_root}</code></dd><dt>{t('计算环境与测试队列')}</dt><dd>{receipt.target.environment_id} · {receipt.target.scheduler} {receipt.target.queue}</dd>
     <dt>{t('程序来源与运行入口')}</dt><dd>{receipt.manifest.source.kind} · <code>{'url' in receipt.manifest.source&&receipt.manifest.source.url?receipt.manifest.source.url+' · ':''}{receipt.manifest.source.executable}</code></dd></dl>
+   {Object.entries(receipt.magus_programs||{}).map(([key,exe])=><p key={key}>{key} · <code>{exe.path}</code><br/>SHA-256 · <code>{exe.sha256}</code></p>)}
+   {receipt.magus_trainer&&<p>{t('队列中的 NEP 训练程序')} · <code>{receipt.magus_trainer.path}</code><br/>SHA-256 · <code>{receipt.magus_trainer.sha256}</code></p>}
    {receipt.onboarding&&<Disclosure data-testid="resource-tool-onboarding" summary={<>{t('工具包来源')} · {receipt.onboarding.package_id} · {receipt.onboarding.function_id}</>}>
     <dl><dt>{t('包版本')}</dt><dd><code>{receipt.onboarding.package_version}</code></dd>
      <dt>{t('源码提交')}</dt><dd><code>{receipt.onboarding.source_commit}</code></dd>

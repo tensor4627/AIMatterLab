@@ -125,6 +125,86 @@ printf '%s;fixture\\n' "$$"
     def submission_count(self):
         return len(self.scheduler.calls.read_text().splitlines()) if self.scheduler.calls.is_file() else 0
 
+    def test_queue_qe_refuses_changed_executable_before_test_submission(self):
+        from studio_worker.tools.magus_queue_recipes import recipes
+        work=self.workspace/'workfile';pw=self.root/'pw.x';pw.write_bytes(b'review only');pw.chmod(0o700)
+        scheduler_profile(self.service,{'id':'qetest','name':'CPU test','scheduler':'slurm','queue':'short','environment':{'executables':{'python':sys.executable,'pw':str(pw),'bwrap':'/usr/bin/true'}},'limits':{'cpus':1,'gpus':0,'memory_mb':1024},'remote_root':str(self.root/'unused'),'read_roots':[str(work)]})
+        p=self.service.store.get('project','research');p['policy'].update(clusters=['qetest'],max_seconds=120);self.service.register_project(p);row=next(r for r in recipes(work) if r['id']=='magus-calculate-qe')
+        for f in row['test']['inputs'].values():Path(f['path']).write_bytes(b'never run')
+        plan=self.call('plan',{**self.source,'request_id':'review-qe-01','route':'custom','manifest':row,'project_id':'research','cluster_id':'qetest','environment_id':'cluster:qetest'});self.assertEqual(plan['magus_qe']['sha256'],sha(pw.read_bytes()));pw.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError,'pw.x changed'):self.start(plan)
+        self.assertEqual(self.submission_count(),0)
+
+    def test_queue_training_refuses_a_changed_trainer_before_submit(self):
+        from studio_worker.tools.magus_queue_recipes import recipes, TRAIN_RECIPE
+        root=self.workspace/'workfile';trainer=self.root/'nep';trainer.write_bytes(b'not executed');trainer.chmod(0o700)
+        scheduler_profile(self.service,{'id':'train1','name':'GPU fixture','scheduler':'slurm','queue':'gpu',
+            'environment':{'executables':{'python':sys.executable,'nep':str(trainer)}},'limits':{'cpus':1,'gpus':1,'memory_mb':1024},
+            'remote_root':str(self.root/'unused'),'read_roots':[str(root)]})
+        p=self.service.store.get('project','research');p['policy'].update(clusters=['train1'],max_seconds=90);self.service.register_project(p)
+        row=next(r for r in recipes(root) if r['id']==TRAIN_RECIPE)
+        for f in row['test']['inputs'].values():Path(f['path']).write_bytes(b'never run')
+        draft=self.call('plan',{**self.source,'request_id':'review-train-01','route':'custom','manifest':row,
+             'project_id':'research','cluster_id':'train1','environment_id':'cluster:train1'})
+        self.assertEqual(draft['magus_trainer']['sha256'],sha(trainer.read_bytes()))
+        trainer.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError,'trainer changed'):self.start(draft)
+        self.assertEqual(self.submission_count(),0)
+
+    def test_scientific_job_does_not_accept_an_onboarding_job_or_nonadmin_request(self):
+        rid='a'*24
+        self.service.store.put('cluster-run',{'id':rid,'project_id':'research','cluster_id':'slurm1',
+            'bound_invocation':{'owner':{**self.source,'kind':'configuration-test'}}})
+        operation={**self.source,'run_id':rid,'action':'submit'}
+        with self.assertRaises(PermissionError):self.call('magus-job-action',operation,admin=False)
+        with self.assertRaisesRegex(PermissionError,'scientific job belongs'):self.call('magus-job-action',operation)
+        self.assertEqual(self.call('list',self.source)['magus_recent'],[])
+        self.assertEqual(self.submission_count(),0)
+
+    def test_magus_setup_scope_feeds_one_conversation_draft_without_dispatch(self):
+        # Seed a synthetic activation receipt, not a claimed installation or scientific test.
+        from studio_worker.tools.resource_tools import ACTIVE, environment_hash
+        from studio_worker.tools.resource_tool_manifest import fingerprint, file_receipt
+        owner = fingerprint(['codex','trial-one']); other = fingerprint(['codex','trial-two'])
+        recipe = next(r for r in self.before_project['magus_recipes'] if r['id']=='magus-doctor')
+        engine = 'private.'+recipe['id']; fixture_id='1'*64
+        cluster = self.service.store.get('cluster','slurm1')
+        original=self.service.store.get('project','research'); policy=original['policy']
+        origin={'owner':other,'workflow':'resource-tool','workspaceId':self.source['workspace_id'],'target':'cluster','targetId':'slurm1'}
+        setup_id='workflow-scope-setup-fixture'; self.service.register_project({'id':setup_id,'name':setup_id,'conversation_scope':origin,'policy':policy})
+        scope={**origin,'workflow':'science-fixture','owner':owner,'conversation':{'provider':'codex','thread_id':'trial-one'}}
+        project='workflow-scope-science-fixture'; self.service.register_project({'id':project,'name':project,'conversation_scope':scope,'policy':{**policy,'engines':[engine],'max_seconds':None}})
+        exe=file_receipt(sys.executable); driver=file_receipt(recipe['source']['executable'])
+        version={'executable':exe['path'],'executable_sha256':exe['sha256'],'files':{driver['path']:driver['sha256']},'tool_executable':driver['path']}
+        self.service.store.put(ACTIVE,{'id':fixture_id,**self.source,'engine':engine,'manifest':recipe,'version':version,
+            'target':{'project_id':setup_id,'cluster_id':'slurm1','scheduler':'slurm','environment_id':'cluster:slurm1','queue':'short'},
+            'activated_at':1,'catalogue_sha256':'2'*64,'environment_sha256':environment_hash(cluster),'command_prefix':[exe['path'],driver['path']]})
+        query={**self.source,'magus_project_id':project,'conversation_owner':owner}
+        allowed=self.call('list',query)['magus_jobs'];self.assertEqual([(r['activation_id'],r['project_id']) for r in allowed],[(fixture_id,project)])
+        self.assertEqual(self.call('list',{**query,'conversation_owner':other})['magus_jobs'],[])
+        args={**self.source,'activation_id':fixture_id,'project_id':project,'cluster_id':'slurm1','environment_id':'cluster:slurm1','request_id':'draft-fixture','name':'Fixture only','resources':{'cpus':1,'gpus':0,'memory_mb':128},'inputs':{},'parameters':{},'max_seconds':None,'conversation_owner':owner}
+        with self.assertRaises(PermissionError):self.call('magus-job',{**args,'conversation_owner':other})
+        run=self.call('magus-job',args);self.assertEqual(run['status'],'draft');self.assertEqual(run['project_id'],project);self.assertEqual(run['bound_invocation']['owner']['conversation_owner'],owner)
+        self.assertNotIn('#SBATCH --time=',run['script']);self.assertEqual(self.call('magus-job',args)['id'],run['id'])
+        self.assertEqual(self.call('list',query)['magus_recent'][0]['id'],run['id']);self.assertEqual(self.call('list',{**query,'conversation_owner':other})['magus_recent'],[])
+        for action in ('submit','cancel','result','restart'):
+            with self.assertRaisesRegex(PermissionError,'another conversation'):self.call('magus-job-action',{**self.source,'project_id':project,'conversation_owner':other,'run_id':run['id'],'action':action})
+        self.assertEqual(self.submission_count(),0)
+
+    def test_scientific_cancel_checks_the_original_scheduler_identity_and_does_not_resend(self):
+        rid='c'*24;job='4071';clusters=self.service.clusters
+        profile=self.service.store.get('cluster','slurm1');folder=self.workspace/'workfile'/rid;folder.mkdir()
+        run={'id':rid,'kind':'cluster-run','status':'queued','project_id':'research','cluster_id':'slurm1','job_id':job,
+             'job_name':'gss-'+rid,'directory':str(folder),'remote_directory':str(folder),'nonce':'isolated-receipt',
+             'cluster_snapshot':profile,'bound_invocation':{'owner':{**self.source,'kind':'magus-job'},'root':str(folder.parent)}}
+        self.service.store.put('cluster-run',run);marker=self.root/'cancelled.txt'
+        self.scheduler.install_command('squeue',f"printf '%s|PENDING|%s\\n' '{job}' 'gss-{rid}'")
+        self.scheduler.install_command('scancel',f"printf '%s\\n' \"$1\" >> {shlex.quote(str(marker))}")
+        payload={**self.source,'run_id':rid,'action':'cancel'}
+        self.assertTrue(self.call('magus-job-action',payload)['cancellation']['signal_sent'])
+        repeated=self.call('magus-job-action',payload)
+        self.assertTrue(repeated['cancellation']['signal_sent'])
+        self.assertEqual(marker.read_text().splitlines(),[job]);self.assertEqual(self.submission_count(),0)
     def test_temporary_postprocessor_requires_activation_and_project_permission_before_graph_review(self):
         from studio_worker.workspace.roadmap_execution import RoadmapExecutions
         task_id, step_id, project_id = 'temporary-test', 'summarize', 'research'
@@ -683,6 +763,7 @@ printf '%s;fixture\\n' "$$"
         initial_engines=dispatch(self.service,'GET','/api/engines',{},admin=True)
         self.assertIn('installation.check',initial_engines)
         self.assertNotIn('private.write-frames',initial_engines)
+        self.assertNotIn('magus.generate',initial_engines)  # Local WSL registrations are not queue tools.
 
         onboarding={'package_id':'write-frames','package_version':sha(b'frame-writer-package'),
                     'manifest_sha256':sha(b'registered definition'),'source_commit':'a'*40,
