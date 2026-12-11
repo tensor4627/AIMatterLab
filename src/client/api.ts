@@ -68,8 +68,8 @@ function emitStore(): void {
 
 function sortJobsClient(jobs: readonly JobRecord[]): JobRecord[] {
   const tier = (j: JobRecord): number => {
-    const term = j.status === 'completed' || j.status === 'failed' || j.status === 'unknown'
-    if (term && j.needsAttention) return 0
+    if (j.status === 'completed' && j.needsAttention && !j.lastViewedAt) return 0
+    if ((j.status === 'failed' || j.status === 'unknown') && !j.errorHandled) return 0
     if (j.status === 'running' || j.status === 'queued' || j.status === 'submitting' || j.status === 'pending') return 1
     return 2
   }
@@ -85,6 +85,19 @@ function sortJobsClient(jobs: readonly JobRecord[]): JobRecord[] {
   })
 }
 
+export class ApiError extends Error {
+  readonly status: number
+  readonly code?: string
+  readonly fileId?: string
+
+  constructor(message: string, status: number, extra?: { readonly code?: string; readonly fileId?: string }) {
+    super(message)
+    this.status = status
+    this.code = extra?.code
+    this.fileId = extra?.fileId
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -94,9 +107,9 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
-  const data = await res.json().catch(() => ({}))
+  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string; fileId?: string }
   if (!res.ok) {
-    throw new Error((data as { error?: string })?.error || `HTTP ${res.status}`)
+    throw new ApiError(data.error || `HTTP ${res.status}`, res.status, { code: data.code, fileId: data.fileId })
   }
   return data as T
 }
@@ -222,6 +235,12 @@ export const clientApi = {
     apiFetch<{ workflow: WorkflowRecord }>('/aimlab/workflows/file', {
       method: 'POST',
       body: JSON.stringify({ workflowId, nodeId, fileId, content, expectedSha256 }),
+    }),
+
+  syncFromDisk: (workflowId: string, nodeId?: string) =>
+    apiFetch<{ workflow: WorkflowRecord }>('/aimlab/workflows/sync', {
+      method: 'POST',
+      body: JSON.stringify({ workflowId, nodeId }),
     }),
 
   addAnnotation: (payload: {

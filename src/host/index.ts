@@ -1,6 +1,8 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { JobService } from '../jobs/service.ts'
 import type { AimlabEvent } from '../shared/types.ts'
-import { isActiveJobStatus, StateDatabase } from '../storage/db.ts'
+import { isActiveJobStatus, resolveDefaultDataDir, StateDatabase } from '../storage/db.ts'
 import { TerminalPool } from '../ssh/terminal.ts'
 import { SshManager } from '../ssh/transport.ts'
 import { WorkflowService } from '../workflows/service.ts'
@@ -23,6 +25,9 @@ export function apply(ctx: DshPluginContext): void {
   const emit = (ev: AimlabEvent): void => {
     for (const fn of listeners) {
       try { fn(ev) } catch {}
+    }
+    if (ev.type === 'ssh.status' && ev.status.state === 'connected') {
+      void getJobs().onResourceReconnected(ev.status.resourceId)
     }
   }
   const subscribe = (fn: (ev: AimlabEvent) => void): (() => void) => {
@@ -171,4 +176,14 @@ export function apply(ctx: DshPluginContext): void {
       emit,
     }),
   )
+
+  // 6. Auto-resume monitoring surviving jobs when DSH restarts
+  const resumeTimer = setTimeout(() => {
+    if (existsSync(join(resolveDefaultDataDir(), 'aimatterlab.db'))) {
+      const jobSvc = getJobs()
+      void jobSvc.pollOnce().then(() => jobSvc.startMonitor()).catch(() => {})
+    }
+  }, 800)
+  resumeTimer.unref?.()
+  disposers.push(() => clearTimeout(resumeTimer))
 }

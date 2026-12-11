@@ -5,6 +5,7 @@ import {
   buildBatchedPollCommand,
   buildRunWrapperScript,
   parseBatchedPollOutput,
+  parseReconcileOutput,
 } from '../src/jobs/scripts.ts'
 import type { JobNodeState, SshConfig } from '../src/shared/types.ts'
 import {
@@ -131,4 +132,19 @@ test('truncateHeadTail bounds oversized remote command output', () => {
   const trimmed = truncateHeadTail(big, 2048)
   assert.ok(trimmed.length < 2500)
   assert.match(trimmed, /truncated/i)
+})
+
+test('parseReconcileOutput recovers unknown Slurm/LSF job state without resubmitting', () => {
+  const slurmOut = [
+    '54321|RUNNING|aimlab:att-xyz',
+    '{"attemptId":"att-xyz","exitCode":0,"startedAt":"2026-12-11T01:00:00Z","finishedAt":"2026-12-11T01:05:00Z"}',
+  ].join('\n')
+  const match = parseReconcileOutput('slurm', slurmOut, 'att-xyz')
+  assert.equal(match.schedulerJobId, '54321')
+  assert.equal(match.status, 'completed')
+  assert.equal(match.exitCode, 0)
+
+  const lsfMatch = parseReconcileOutput('lsf', '88123 PEND', 'att-lsf')
+  assert.equal(lsfMatch.schedulerJobId, '88123')
+  assert.equal(lsfMatch.status, 'queued')
 })

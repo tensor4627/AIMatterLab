@@ -72,9 +72,15 @@ function SvgLineChart(props: {
 }
 
 function statusLabel(job: JobRecord): string {
-  if (job.status === 'completed') return job.needsAttention ? '已完成 · 未查看' : '已完成'
-  if (job.status === 'failed') return job.errorHandled ? '异常 · 已处理' : '异常 · 待介入'
-  if (job.status === 'unknown') return job.errorHandled ? '状态未知 · 已处理' : '状态未知 · 待核对'
+  if (job.status === 'completed') return job.needsAttention && !job.lastViewedAt ? '已完成 · 未查看' : '已完成'
+  if (job.status === 'failed') {
+    if (job.errorHandled) return '异常 · 已处理'
+    return job.lastViewedAt ? '异常 · 待处理' : '异常 · 未查看'
+  }
+  if (job.status === 'unknown') {
+    if (job.errorHandled) return '状态未知 · 已处理'
+    return job.lastViewedAt ? '状态未知 · 待核对' : '状态未知 · 未查看'
+  }
   if (job.status === 'running') return '运行中'
   if (job.status === 'queued') return '排队中'
   if (job.status === 'submitting') return '提交中'
@@ -129,7 +135,7 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
   const handleSelectJob = async (job: JobRecord) => {
     setSelectedJobId(job.id)
     setSelectedNodeId(job.nodes[0]?.nodeId ?? '')
-    if (job.needsAttention && (job.status === 'completed' || !job.lastViewedAt)) {
+    if (job.needsAttention && !job.lastViewedAt) {
       await clientApi.markJobViewed(job.id).catch(() => {})
     }
   }
@@ -273,6 +279,25 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
           selectedJob.errorSummary
             ? h('div', { className: 'aml-alert-banner' }, `异常说明：${selectedJob.errorSummary}`)
             : null,
+
+          (() => {
+            const resRec = snap.resources.find((r) => r.id === selectedJob.resourceId)
+            const sshState = snap.sshStatuses[selectedJob.resourceId]?.state
+            const needsSync =
+              selectedJob.status === 'running' ||
+              selectedJob.status === 'queued' ||
+              selectedJob.status === 'submitting' ||
+              selectedJob.status === 'pending' ||
+              selectedJob.status === 'unknown'
+            if (resRec?.kind === 'ssh' && sshState !== 'connected' && needsSync) {
+              return h(
+                'div',
+                { className: 'aml-alert-banner' },
+                `SSH 连接「${resRec.name}」当前已断开，保留最近观测时间 ${formatShortTime(selectedJob.lastObservedAt)}；请前往「连接」页签重新 2FA 登录后自动补齐状态。`,
+              )
+            }
+            return null
+          })(),
 
           // Workflow DAG status visualization
           dagGraphData

@@ -4,7 +4,7 @@ import type { AimlabEvent, ResourceRecord, ToolTemplate } from '../shared/types.
 import type { StateDatabase } from '../storage/db.ts'
 import type { TerminalPool } from '../ssh/terminal.ts'
 import { resolveTransportMode, type SshManager } from '../ssh/transport.ts'
-import type { WorkflowService } from '../workflows/service.ts'
+import { FileConflictError, type WorkflowService } from '../workflows/service.ts'
 import {
   resolveHostService,
   type DshHttpIncomingRequest,
@@ -161,6 +161,18 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
               String(body.nodeId || ''),
               (body.updates ?? {}) as Record<string, string | number | boolean>,
               'user',
+              { force: body.force === true },
+            )
+            deps.emit({ type: 'workflow.updated', workflow })
+            sendJson(res, 200, { workflow })
+            return
+          }
+
+          if (pathname === '/aimlab/workflows/sync' && method === 'POST') {
+            const body = await readJsonBody(req)
+            const workflow = deps.workflows().syncNodeFilesFromDisk(
+              String(body.workflowId || ''),
+              typeof body.nodeId === 'string' && body.nodeId ? body.nodeId : undefined,
             )
             deps.emit({ type: 'workflow.updated', workflow })
             sendJson(res, 200, { workflow })
@@ -370,6 +382,17 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
 
           sendJson(res, 404, { error: `Unknown AIMatterLab endpoint: ${method} ${pathname}` })
         } catch (err) {
+          if (err instanceof FileConflictError) {
+            sendJson(res, 409, {
+              error: err.message,
+              code: err.code,
+              fileId: err.fileId,
+              relativePath: err.relativePath,
+              expectedSha256: err.expectedSha256,
+              actualSha256: err.actualSha256,
+            })
+            return
+          }
           sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
         }
       },

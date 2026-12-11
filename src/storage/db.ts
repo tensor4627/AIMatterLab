@@ -24,8 +24,10 @@ export function resolveDefaultDataDir(): string {
 }
 
 export function jobSortTier(job: JobRecord): 0 | 1 | 2 {
-  const isTerminalOrIssue = job.status === 'completed' || job.status === 'failed' || job.status === 'unknown'
-  if (isTerminalOrIssue && job.needsAttention) {
+  if (job.status === 'completed' && job.needsAttention && !job.lastViewedAt) {
+    return 0
+  }
+  if ((job.status === 'failed' || job.status === 'unknown') && !job.errorHandled) {
     return 0
   }
   if (

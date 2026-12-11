@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
@@ -199,6 +199,24 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     })
     assert.equal(annRes.statusCode, 200)
     assert.equal(annRes.json().workflow.annotations.length, 1)
+
+    // External disk edit triggers 409 FILE_CONFLICT, resolved via /aimlab/workflows/sync
+    const concretePath = upserted.workflow.nodes[0].concreteFiles[0].absolutePath
+    writeFileSync(concretePath, 'run 4321\n', 'utf8')
+    const conflictRes = await invokeHttp(mock.routes, 'POST', '/aimlab/workflows/params', {
+      workflowId: 'wf-demo',
+      nodeId: 'md1',
+      updates: { steps: 9999 },
+    })
+    assert.equal(conflictRes.statusCode, 409)
+    assert.equal(conflictRes.json().code, 'FILE_CONFLICT')
+
+    const syncRes = await invokeHttp(mock.routes, 'POST', '/aimlab/workflows/sync', {
+      workflowId: 'wf-demo',
+      nodeId: 'md1',
+    })
+    assert.equal(syncRes.statusCode, 200)
+    assert.equal(syncRes.json().workflow.nodes[0].params[0].value, 4321)
 
     // Submit custom local job via aimlab_job tool
     const jobTool = mock.tools.get('aimlab_job')!

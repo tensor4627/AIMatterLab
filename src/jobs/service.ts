@@ -21,6 +21,7 @@ import {
   buildRunWrapperScript,
   buildSlurmHeader,
   parseBatchedPollOutput,
+  parseReconcileOutput,
 } from './scripts.ts'
 
 export interface SubmitJobInput {
@@ -612,13 +613,26 @@ export class JobService {
     const job = this.db.getJob(jobId)
     if (!job) throw new Error(`Job not found: ${jobId}`)
     const now = new Date().toISOString()
-    const clearAttention = job.status === 'completed' || job.errorHandled
+    const isException = job.status === 'failed' || job.status === 'unknown'
+    const nextNeedsAttention = isException ? !job.errorHandled : false
     return this.saveAndEmit({
       ...job,
       lastViewedAt: now,
-      needsAttention: clearAttention ? false : job.needsAttention,
+      needsAttention: nextNeedsAttention,
       updatedAt: now,
     })
+  }
+
+  async onResourceReconnected(resourceId: string): Promise<void> {
+    if (this.disposed) return
+    const unknownJobs = this.db.listJobs().filter(
+      (j) => j.status === 'unknown' && j.nodes.some((n) => n.resourceId === resourceId),
+    )
+    for (const j of unknownJobs) {
+      await this.controlJob(j.id, 'reconcile').catch(() => {})
+    }
+    await this.pollOnce().catch(() => {})
+    this.startMonitor()
   }
 
   async controlJob(
@@ -666,14 +680,54 @@ export class JobService {
 
     if (action === 'reconcile') {
       // Never auto-resubmit unknown jobs: inspect scheduler & .aimlab-exit.json first
-      for (const node of job.nodes) {
+      let changed = false
+      const nextNodes = [...job.nodes]
+      for (let i = 0; i < nextNodes.length; i += 1) {
+        const node = nextNodes[i]
         if (node.status !== 'unknown') continue
         const res = this.db.getResource(node.resourceId)
-        if (!res || res.kind === 'local' || !node.remoteDir) continue
+        if (!res) continue
+        if (res.kind === 'local') {
+          const exitPath = join(node.localDir, '.aimlab-exit.json')
+          if (existsSync(exitPath)) {
+            const match = parseReconcileOutput('direct', readFileSync(exitPath, 'utf8'), node.attemptId)
+            if (match.status) {
+              nextNodes[i] = {
+                ...node,
+                status: match.status,
+                exitCode: match.exitCode ?? node.exitCode,
+                startedAt: match.startedAt ?? node.startedAt,
+                finishedAt: match.finishedAt ?? node.finishedAt,
+                errorSummary: match.status === 'completed' ? undefined : node.errorSummary,
+              }
+              changed = true
+            }
+          }
+          continue
+        }
+        if (!node.remoteDir) continue
         const cmd = res.scheduler === 'slurm'
-          ? `squeue -h -o "%i|%T|%k" | grep ${shellQuote(node.attemptId)} || true; sacct -n -P -o JobID,State,Comment | grep ${shellQuote(node.attemptId)} || true; cat ${shellQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
+          ? `squeue -h -o "%i|%T|%k" 2>/dev/null | grep ${shellQuote(node.attemptId)} || true; sacct -n -P -X -o JobID,State,ExitCode,Comment 2>/dev/null | grep ${shellQuote(node.attemptId)} || true; cat ${shellQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
           : `bjobs -noheader -J ${shellQuote('aimlab_' + node.attemptId)} -o "jobid stat" 2>/dev/null || true; cat ${shellQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
-        await this.ssh.exec(res.id, cmd, { timeoutMs: 20000 }).catch(() => null)
+        const out = await this.ssh.exec(res.id, cmd, { timeoutMs: 20000 }).catch(() => null)
+        if (out) {
+          const match = parseReconcileOutput(res.scheduler, out.stdout, node.attemptId)
+          if (match.schedulerJobId || match.status) {
+            nextNodes[i] = {
+              ...node,
+              schedulerJobId: match.schedulerJobId ?? node.schedulerJobId,
+              status: match.status ?? node.status,
+              exitCode: match.exitCode !== undefined ? match.exitCode : node.exitCode,
+              startedAt: match.startedAt ?? node.startedAt,
+              finishedAt: match.finishedAt ?? node.finishedAt,
+              errorSummary: match.status === 'completed' ? undefined : node.errorSummary,
+            }
+            changed = true
+          }
+        }
+      }
+      if (changed) {
+        await this.finalizeNodeUpdates(job, nextNodes)
       }
       await this.pollOnce()
       return this.db.getJob(jobId)!

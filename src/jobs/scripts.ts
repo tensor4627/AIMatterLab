@@ -340,3 +340,71 @@ export function parseBatchedPollOutput(
 
   return updates
 }
+
+export interface ReconcileMatch {
+  readonly schedulerJobId?: string
+  readonly status?: JobStatus
+  readonly exitCode?: number | null
+  readonly startedAt?: string
+  readonly finishedAt?: string
+}
+
+export function parseReconcileOutput(
+  scheduler: SchedulerKind,
+  output: string,
+  attemptId: string,
+): ReconcileMatch {
+  const result: {
+    schedulerJobId?: string
+    status?: JobStatus
+    exitCode?: number | null
+    startedAt?: string
+    finishedAt?: string
+  } = {}
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+
+    if (line.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(line) as {
+          attemptId?: string
+          exitCode?: number
+          startedAt?: string
+          finishedAt?: string
+        }
+        if (typeof parsed.exitCode === 'number' && (!parsed.attemptId || parsed.attemptId === attemptId)) {
+          result.status = parsed.exitCode === 0 ? 'completed' : 'failed'
+          result.exitCode = parsed.exitCode
+          result.startedAt = parsed.startedAt
+          result.finishedAt = parsed.finishedAt
+        }
+      } catch {}
+      continue
+    }
+
+    if (scheduler === 'slurm' && line.includes('|') && line.includes(attemptId)) {
+      const parts = line.split('|')
+      const jid = parts[0]?.trim()
+      const st = parts[1]?.trim()
+      if (jid && /^\d+$/.test(jid)) result.schedulerJobId = jid
+      if (st && !result.status) result.status = mapSlurmState(st)
+      if (parts.length >= 4 && parts[2]?.includes(':')) {
+        const code = Number(parts[2].split(':')[0])
+        if (Number.isFinite(code) && result.exitCode === undefined) result.exitCode = code
+      }
+      continue
+    }
+
+    if (scheduler === 'lsf') {
+      const parts = line.split(/\s+/)
+      if (parts.length >= 2 && /^\d+$/.test(parts[0])) {
+        result.schedulerJobId = parts[0]
+        if (!result.status) result.status = mapLsfState(parts[1])
+      }
+    }
+  }
+
+  return result
+}

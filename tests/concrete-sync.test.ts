@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { ParamSpec } from '../src/shared/types.ts'
 import { StateDatabase } from '../src/storage/db.ts'
 import { applyParamsToFile, parseParamsFromFile, topoSortNodes } from '../src/workflows/concrete-sync.ts'
-import { WorkflowService } from '../src/workflows/service.ts'
+import { FileConflictError, WorkflowService } from '../src/workflows/service.ts'
 
 test('line_regex bidirectional sync preserves comments and unmapped directives for GPUMD run.in', () => {
   const initialRunIn = [
@@ -162,6 +162,22 @@ test('WorkflowService materializes concrete files, detects cycles, and enforces 
     const saved = svc.saveConcreteFile('wf-test', 'n1', 'run_in', 'potential nep.txt\nrun 88888\n', currentSha)
     assert.equal(saved.workflow.nodes[0].params[0].value, 88888)
     assert.equal(saved.workflow.nodes[0].params[0].modifiedBy, 'user')
+
+    // Commented lines are skipped while active directives update cleanly
+    const commentedRunIn = '# run 999\npotential nep.txt\nrun 100\n#SBATCH --partition=gpu\n'
+    const withComment = applyParamsToFile(commentedRunIn, [
+      { key: 'steps', label: 'Steps', tier: 1, type: 'number', value: 250, fileRef: 'run_in', binding: { kind: 'line_regex', pattern: '^\\s*run\\s+(\\S+)', format: 'run {{value}}' } },
+      { key: 'part', label: 'Partition', tier: 2, type: 'string', value: 'v100', fileRef: 'run_in', binding: { kind: 'line_regex', pattern: '^#SBATCH\\s+--partition=(\\S+)', format: '#SBATCH --partition={{value}}' } },
+    ], 'key_value', 'run_in')
+    assert.match(withComment, /^# run 999$/m)
+    assert.match(withComment, /^run 250$/m)
+    assert.match(withComment, /^#SBATCH --partition=v100$/m)
+
+    // External disk modification triggers FileConflictError on updateNodeParams until synced
+    writeFileSync(filePath, 'potential nep.txt\nrun 77777\n', 'utf8')
+    assert.throws(() => svc.updateNodeParams('wf-test', 'n1', { steps: 33333 }), FileConflictError)
+    const synced = svc.syncNodeFilesFromDisk('wf-test', 'n1')
+    assert.equal(synced.nodes[0].params[0].value, 77777)
 
     db.close()
   } finally {

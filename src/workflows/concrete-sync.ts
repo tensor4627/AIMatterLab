@@ -146,6 +146,12 @@ function extractValueFromFormat(line: string, format: string): string | undefine
   return m?.[1]
 }
 
+function isCommentLineSkipped(line: string, pattern: string): boolean {
+  if (!line.trimStart().startsWith('#')) return false
+  const pat = pattern.trimStart()
+  return !(pat.startsWith('^\\s*#') || pat.startsWith('^#') || pat.startsWith('#'))
+}
+
 export function applyParamsToFile(
   content: string,
   params: readonly ParamSpec[],
@@ -180,6 +186,7 @@ export function applyParamsToFile(
     const lineRe = new RegExp(param.binding.pattern)
     let replaced = false
     for (let i = 0; i < lines.length; i += 1) {
+      if (isCommentLineSkipped(lines[i], param.binding.pattern)) continue
       if (lineRe.test(lines[i])) {
         const trailingComment = /\s+(#.*)$/.exec(lines[i])
         const hasCommentInFormat = formattedLine.includes('#')
@@ -231,7 +238,7 @@ export function parseParamsFromFile(
       return param
     }
     const lineRe = new RegExp(param.binding.pattern)
-    const matchedLine = lines.find((line) => lineRe.test(line))
+    const matchedLine = lines.find((line) => !isCommentLineSkipped(line, param.binding!.kind === 'line_regex' ? param.binding!.pattern : '') && lineRe.test(line))
     if (matchedLine === undefined) return param
 
     const directGroup = lineRe.exec(matchedLine)

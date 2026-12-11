@@ -84,3 +84,32 @@ test('sortJobsForPanel enforces 3-tier priority and newest-first within tier', (
     'read-done-old',    // Tier 2 (viewed completed, older)
   ])
 })
+
+test('markViewed moves completed job to Tier 2 while failed job stays in Tier 0 until ack_error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aml-job-view-'))
+  try {
+    const db = new StateDatabase(dir)
+    const { JobService } = await import('../src/jobs/service.ts')
+    const { SshManager } = await import('../src/ssh/transport.ts')
+    const ssh = new SshManager(db, () => {})
+    const jobs = new JobService(db, ssh, () => {})
+
+    db.upsertJob(makeJob({ id: 'j-done', status: 'completed', needsAttention: true, submittedAt: '2026-12-11T08:00:00Z' }))
+    db.upsertJob(makeJob({ id: 'j-fail', status: 'failed', needsAttention: true, errorHandled: false, submittedAt: '2026-12-11T07:00:00Z' }))
+    db.upsertJob(makeJob({ id: 'j-run', status: 'running', submittedAt: '2026-12-11T06:00:00Z' }))
+
+    // Viewing completed job moves it below running (Tier 2); viewing failed job keeps it above running (Tier 0)
+    jobs.markViewed('j-done')
+    jobs.markViewed('j-fail')
+    assert.deepEqual(jobs.listJobs().map((j) => j.id), ['j-fail', 'j-run', 'j-done'])
+
+    // Acknowledging error moves failed job to Tier 2 (newest first among Tier 2)
+    await jobs.controlJob('j-fail', 'ack_error')
+    assert.deepEqual(jobs.listJobs().map((j) => j.id), ['j-run', 'j-done', 'j-fail'])
+
+    jobs.stop()
+    db.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

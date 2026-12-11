@@ -1,5 +1,6 @@
 import type { ParamSpec, WorkflowNode, WorkflowRecord } from '../shared/types.ts'
 import {
+  ApiError,
   clientApi,
   getStoreSnapshot,
   refreshBootstrap,
@@ -228,6 +229,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
     text: string
   } | null>(null)
   const [notice, setNotice] = React.useState<string | null>(null)
+  const [conflictNodeId, setConflictNodeId] = React.useState<string | null>(null)
 
   React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot()), sessionId), [sessionId])
 
@@ -265,6 +267,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
     if (!updates || Object.keys(updates).length === 0) return
     setSavingNodeId(nodeId)
     setNotice(null)
+    setConflictNodeId(null)
     try {
       await clientApi.updateParams(activeWf.id, nodeId, updates)
       setDraftsByNode((prev) => {
@@ -274,10 +277,31 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
       })
       setNotice('参数已保存并同步至确定形式文件')
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err))
+      if (err instanceof ApiError && (err.status === 409 || err.code === 'FILE_CONFLICT')) {
+        setConflictNodeId(nodeId)
+        setNotice(`磁盘上的确定形式文件已被外部修改：${err.message}`)
+      } else {
+        setNotice(err instanceof Error ? err.message : String(err))
+      }
     } finally {
       setSavingNodeId(null)
     }
+  }
+
+  const handleReloadFromDisk = async (nodeId: string) => {
+    if (!activeWf) return
+    await clientApi.syncFromDisk(activeWf.id, nodeId)
+    setDraftsByNode((prev) => {
+      const next = { ...prev }
+      delete next[nodeId]
+      return next
+    })
+    if (fileEditor && fileEditor.nodeId === nodeId) {
+      const out = await clientApi.readConcreteFile(activeWf.id, nodeId, fileEditor.fileId)
+      setFileEditor({ ...fileEditor, sha256: out.file.sha256, content: out.content })
+    }
+    setConflictNodeId(null)
+    setNotice('已从磁盘重新加载最新确定形式文件与参数')
   }
 
   const handleOpenFile = async (nodeId: string, fileId: string) => {
@@ -316,7 +340,12 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
       setFileEditor(null)
       setNotice('确定形式源文件已保存并反向同步到参数面板')
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err))
+      if (err instanceof ApiError && (err.status === 409 || err.code === 'FILE_CONFLICT')) {
+        setConflictNodeId(fileEditor.nodeId)
+        setNotice(`保存冲突：${err.message}`)
+      } else {
+        setNotice(err instanceof Error ? err.message : String(err))
+      }
     }
   }
 
@@ -416,7 +445,29 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
     h(
       'div',
       { className: `aml-flow-main${collapsed ? ' is-collapsed' : ''}` },
-      notice ? h('div', { className: 'aml-notice' }, notice, h('button', { type: 'button', className: 'aml-btn-link', onClick: () => setNotice(null) }, '×')) : null,
+      notice
+        ? h(
+            'div',
+            { className: 'aml-notice' },
+            h('span', null, notice),
+            h(
+              'span',
+              { className: 'aml-overview-actions' },
+              conflictNodeId
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'aml-btn aml-btn-primary',
+                      onClick: () => void handleReloadFromDisk(conflictNodeId),
+                    },
+                    '重新加载磁盘最新内容',
+                  )
+                : null,
+              h('button', { type: 'button', className: 'aml-btn-link', onClick: () => { setNotice(null); setConflictNodeId(null) } }, '×'),
+            ),
+          )
+        : null,
       collapsed
         ? h(
             React.Fragment,

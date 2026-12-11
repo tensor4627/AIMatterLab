@@ -49,6 +49,26 @@ export interface UpsertWorkflowInput {
   readonly resolveAnnotations?: boolean
 }
 
+export class FileConflictError extends Error {
+  readonly code = 'FILE_CONFLICT'
+  readonly status = 409
+  readonly fileId: string
+  readonly relativePath: string
+  readonly expectedSha256: string
+  readonly actualSha256: string
+
+  constructor(fileId: string, relativePath: string, expectedSha256: string, actualSha256: string) {
+    super(
+      `Concrete file ${relativePath} changed on disk (expected ${expectedSha256.slice(0, 8)}, actual ${actualSha256.slice(0, 8)}). Reload before saving.`,
+    )
+    this.name = 'FileConflictError'
+    this.fileId = fileId
+    this.relativePath = relativePath
+    this.expectedSha256 = expectedSha256
+    this.actualSha256 = actualSha256
+  }
+}
+
 export class WorkflowService {
   readonly db: StateDatabase
 
@@ -179,6 +199,7 @@ export class WorkflowService {
     nodeId: string,
     updates: Readonly<Record<string, string | number | boolean>>,
     modifiedBy: 'user' | 'agent' = 'user',
+    opts?: { readonly force?: boolean },
   ): WorkflowRecord {
     const wf = this.db.getWorkflow(workflowId)
     if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
@@ -191,6 +212,10 @@ export class WorkflowService {
       )
       const nextFiles = node.concreteFiles.map((file) => {
         const current = existsSync(file.absolutePath) ? readFileSync(file.absolutePath, 'utf8') : ''
+        const diskSha = sha256Text(current)
+        if (!opts?.force && existsSync(file.absolutePath) && file.sha256 && diskSha !== file.sha256) {
+          throw new FileConflictError(file.id, file.relativePath, file.sha256, diskSha)
+        }
         const nextContent = applyParamsToFile(current, nextParams, file.format, file.id)
         if (nextContent !== current) {
           mkdirSync(dirname(file.absolutePath), { recursive: true })
@@ -241,7 +266,7 @@ export class WorkflowService {
     const diskContent = existsSync(file.absolutePath) ? readFileSync(file.absolutePath, 'utf8') : ''
     const diskSha = sha256Text(diskContent)
     if (expectedSha256 && diskSha !== expectedSha256) {
-      throw new Error(`Concrete file ${file.relativePath} changed on disk (expected ${expectedSha256.slice(0, 8)}, actual ${diskSha.slice(0, 8)}). Reload before saving.`)
+      throw new FileConflictError(file.id, file.relativePath, expectedSha256, diskSha)
     }
 
     mkdirSync(dirname(file.absolutePath), { recursive: true })

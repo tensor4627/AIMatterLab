@@ -19,6 +19,12 @@ DeepSeek Harness（DSH）的科学计算流程生成、管理、作业监视与�
 dsh plugin --profile desktop add <插件包绝对路径>/aimatterlab-0.1.0.tgz
 ```
 
+## 文档
+
+- 软件规范：[SPEC.md](SPEC.md)
+- 开发与架构文档：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
+- 施工进度：[CONSTRUCTION.md](CONSTRUCTION.md)
+
 ## 开发构建
 
 ```sh

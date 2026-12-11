@@ -49,9 +49,14 @@
   - [x] `tests/host-api-and-tools.test.ts`
   - [x] 运行 `typecheck`、`build`、`test`、`pack:release` 并记录实测结果
 
-## 实测验证回执 (M6)
+## 实测验证回执 (M6 & 边界加固)
+- 规范与开发文档分离：`SPEC.md` 已剥离全部实现细节，技术设计迁至 `docs/DEVELOPMENT.md`。
+- 四处边界实现加固：
+  1. 重启自动恢复监控 + 断线 2FA 重连自动核对 `unknown` 与补齐状态（`parseReconcileOutput` + `onResourceReconnected` + 前端断线提示条）。
+  2. 确定形式双向同步跳过注释行（保留 `#SBATCH`/`#BSUB`）+ `FileConflictError` (`409 FILE_CONFLICT`) + 前端「重新加载磁盘最新内容」入口（`/aimlab/workflows/sync`）。
+  3. 作业面板三级排序精确生命周期：已完成点击即沉底，异常须 `ack_error` 处理后沉底。
 - `pnpm run typecheck` (`tsc --noEmit && tsc -p tsconfig.client.json --noEmit`): 退出码 0（Host 与 Client 全量零错误）
-- `pnpm run build`: 退出码 0，生成 `dist/host/index.js` 与 `dist/client/client.js`（10 模块 + 内联 `@xterm/xterm` / `@xterm/addon-fit` / CSS，402,073 bytes）
-- `node --test "tests/**/*.test.ts"`: 11/11 全部通过（252ms，覆盖 SQLite、三级排序、确定形式双向同步、OpenSSH/Win-Relay、Slurm/LSF 依赖链、HTTP+SSE 鉴权与前端 Slot 注册）
-- `pnpm run pack:release`: 退出码 0，产出 `release/aimatterlab-0.1.0.tgz`（145,831 bytes，SHA-256 `0cf27f2fb84828a6a9ee1b866956f2971c674fb699a88376d080a57f3192633b`）
+- `pnpm run build`: 退出码 0，生成 `dist/host/index.js` 与 `dist/client/client.js`
+- `node --test "tests/**/*.test.ts"`: 13/13 全部通过（263ms）
+- `pnpm run pack:release`: 退出码 0，产出 `release/aimatterlab-0.1.0.tgz`（148,467 bytes，SHA-256 `fb45fe3979cee456961d43d47b3502912817461eb4be8906f0562e9b81b7d3a9`）
 
