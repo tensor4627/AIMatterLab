@@ -187,6 +187,23 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     const bootJson = boot.json()
     assert.equal(bootJson.workflows.length, 1)
     assert.equal(bootJson.skills.length, 7)
+    assert.equal(bootJson.settings.uiFontSize, 13)
+    assert.equal(bootJson.settings.terminalFontSize, 13)
+    assert.equal(bootJson.settings.defaultFlowLayout, 'graph')
+    assert.equal(bootJson.settings.logTailLines, 200)
+
+    // Settings persistence & clamping via HTTP POST /aimlab/settings
+    const updSettings = await invokeHttp(mock.routes, 'POST', '/aimlab/settings', {
+      uiFontSize: 99,
+      terminalFontSize: 5,
+      defaultFlowLayout: 'overview',
+      logTailLines: 5000,
+    })
+    assert.equal(updSettings.statusCode, 200)
+    assert.equal(updSettings.json().settings.uiFontSize, 18)
+    assert.equal(updSettings.json().settings.terminalFontSize, 10)
+    assert.equal(updSettings.json().settings.defaultFlowLayout, 'overview')
+    assert.equal(updSettings.json().settings.logTailLines, 2000)
 
     // SSE ready event
     const sse = await invokeHttp(mock.routes, 'GET', '/aimlab/events')
@@ -391,6 +408,8 @@ test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH
 
   assert.match(code, /:root/)
   assert.match(code, /--dsw-alias-border-l2/)
+  assert.match(code, /--aml-font-size/)
+  assert.match(code, /--aml-mono-font-size/)
   assert.match(code, /\.aml-center-page/)
   assert.match(code, /\.aml-composer-disclosure\s*\{\s*display:\s*none;/)
 

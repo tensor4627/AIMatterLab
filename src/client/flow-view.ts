@@ -218,7 +218,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
   const [snap, setSnap] = React.useState(getStoreSnapshot)
   const [selectedWfId, setSelectedWfId] = React.useState<string>('')
   const [selectedNodeId, setSelectedNodeId] = React.useState<string>('')
-  const [collapsed, setCollapsed] = React.useState(false)
+  const [collapsed, setCollapsed] = React.useState(() => getStoreSnapshot().settings?.defaultFlowLayout === 'overview')
   const [draftsByNode, setDraftsByNode] = React.useState<Record<string, Record<string, string | number | boolean>>>({})
   const [savingNodeId, setSavingNodeId] = React.useState<string | null>(null)
   const [fileEditor, setFileEditor] = React.useState<ParamEditorState | null>(null)

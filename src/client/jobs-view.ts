@@ -117,7 +117,8 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
   const loadLogs = async (jobId: string, nodeId?: string) => {
     setLoadingLogs(true)
     try {
-      const res = await clientApi.inspectJobLogs(jobId, nodeId, 200)
+      const tail = getStoreSnapshot().settings?.logTailLines ?? 200
+      const res = await clientApi.inspectJobLogs(jobId, nodeId, tail)
       setLogs(res)
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err))

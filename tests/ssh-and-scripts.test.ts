@@ -75,6 +75,10 @@ test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit
     defaultResourceId: 'local',
     pollIntervalSec: 15,
     notifyOnJobDone: true,
+    uiFontSize: 13,
+    terminalFontSize: 13,
+    defaultFlowLayout: 'graph',
+    logTailLines: 200,
   }
   const resWithDefaults: ResourceRecord = {
     id: 'c1',

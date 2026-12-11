@@ -15,7 +15,7 @@ export interface ConnectionsViewProps {
   readonly sessionId: string
 }
 
-function XtermPane(props: { readonly terminal: TerminalSnapshot }) {
+function XtermPane(props: { readonly terminal: TerminalSnapshot; readonly fontSize: number }) {
   const hostRef = React.useRef<HTMLDivElement | null>(null)
   const termRef = React.useRef<Terminal | null>(null)
   const fitRef = React.useRef<FitAddon | null>(null)
@@ -25,7 +25,7 @@ function XtermPane(props: { readonly terminal: TerminalSnapshot }) {
     const el = hostRef.current
     if (!el) return
     const term = new Terminal({
-      fontSize: 13,
+      fontSize: props.fontSize,
       fontFamily: 'Consolas, "Cascadia Mono", Menlo, monospace',
       cursorBlink: true,
       scrollback: 5000,
@@ -69,6 +69,12 @@ function XtermPane(props: { readonly terminal: TerminalSnapshot }) {
       fitRef.current = null
     }
   }, [props.terminal.termId])
+
+  React.useEffect(() => {
+    if (!termRef.current) return
+    termRef.current.options.fontSize = props.fontSize
+    try { fitRef.current?.fit() } catch {}
+  }, [props.fontSize])
 
   return h('div', { ref: hostRef, className: 'aml-xterm-host' })
 }
@@ -292,7 +298,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
         'div',
         { className: 'aml-term-stage' },
         activeTerm
-          ? h(XtermPane, { key: activeTerm.termId, terminal: activeTerm })
+          ? h(XtermPane, { key: activeTerm.termId, terminal: activeTerm, fontSize: snap.settings?.terminalFontSize ?? 13 })
           : h(
               'div',
               { className: 'aml-empty-state' },

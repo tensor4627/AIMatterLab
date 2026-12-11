@@ -227,6 +227,10 @@ export interface PluginSettings {
   readonly defaultResourceId: string
   readonly pollIntervalSec: number
   readonly notifyOnJobDone: boolean
+  readonly uiFontSize: number
+  readonly terminalFontSize: number
+  readonly defaultFlowLayout: 'graph' | 'overview'
+  readonly logTailLines: number
 }
 
 export type AimlabEvent =

@@ -15,6 +15,31 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   defaultResourceId: 'local',
   pollIntervalSec: 15,
   notifyOnJobDone: true,
+  uiFontSize: 13,
+  terminalFontSize: 13,
+  defaultFlowLayout: 'graph',
+  logTailLines: 200,
+}
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback
+  return Math.min(max, Math.max(min, Math.round(val)))
+}
+
+function normalizeSettings(raw: Partial<PluginSettings>, fallback: PluginSettings): PluginSettings {
+  return {
+    defaultResourceId: typeof raw.defaultResourceId === 'string' && raw.defaultResourceId ? raw.defaultResourceId : fallback.defaultResourceId,
+    pollIntervalSec: clampInt(raw.pollIntervalSec, 5, 3600, fallback.pollIntervalSec),
+    notifyOnJobDone: typeof raw.notifyOnJobDone === 'boolean' ? raw.notifyOnJobDone : fallback.notifyOnJobDone,
+    uiFontSize: clampInt(raw.uiFontSize, 11, 18, fallback.uiFontSize),
+    terminalFontSize: clampInt(raw.terminalFontSize, 10, 20, fallback.terminalFontSize),
+    defaultFlowLayout: raw.defaultFlowLayout === 'overview'
+      ? 'overview'
+      : raw.defaultFlowLayout === 'graph'
+        ? 'graph'
+        : fallback.defaultFlowLayout,
+    logTailLines: clampInt(raw.logTailLines, 50, 2000, fallback.logTailLines),
+  }
 }
 
 export function resolveDefaultDataDir(): string {
@@ -205,23 +230,14 @@ export class StateDatabase {
     if (!existsSync(file)) return DEFAULT_SETTINGS
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PluginSettings>
-      return {
-        defaultResourceId: typeof parsed.defaultResourceId === 'string' && parsed.defaultResourceId ? parsed.defaultResourceId : DEFAULT_SETTINGS.defaultResourceId,
-        pollIntervalSec: typeof parsed.pollIntervalSec === 'number' && Number.isFinite(parsed.pollIntervalSec) ? Math.max(5, parsed.pollIntervalSec) : DEFAULT_SETTINGS.pollIntervalSec,
-        notifyOnJobDone: typeof parsed.notifyOnJobDone === 'boolean' ? parsed.notifyOnJobDone : DEFAULT_SETTINGS.notifyOnJobDone,
-      }
+      return normalizeSettings(parsed, DEFAULT_SETTINGS)
     } catch {
       return DEFAULT_SETTINGS
     }
   }
 
   saveSettings(patch: Partial<PluginSettings>): PluginSettings {
-    const current = this.getSettings()
-    const next: PluginSettings = {
-      defaultResourceId: typeof patch.defaultResourceId === 'string' && patch.defaultResourceId ? patch.defaultResourceId : current.defaultResourceId,
-      pollIntervalSec: typeof patch.pollIntervalSec === 'number' && Number.isFinite(patch.pollIntervalSec) ? Math.max(5, patch.pollIntervalSec) : current.pollIntervalSec,
-      notifyOnJobDone: typeof patch.notifyOnJobDone === 'boolean' ? patch.notifyOnJobDone : current.notifyOnJobDone,
-    }
+    const next = normalizeSettings(patch, this.getSettings())
     writeFileSync(join(this.dataDir, 'settings.json'), JSON.stringify(next, null, 2), 'utf8')
     return next
   }

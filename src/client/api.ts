@@ -119,6 +119,13 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T
 }
 
+function applySettingsToDom(settings: PluginSettings | null): void {
+  if (!settings || typeof document === 'undefined') return
+  const root = document.documentElement
+  root.style.setProperty('--aml-font-size', `${settings.uiFontSize ?? 13}px`)
+  root.style.setProperty('--aml-mono-font-size', `${settings.terminalFontSize ?? 13}px`)
+}
+
 function applyEvent(ev: AimlabEvent): void {
   if (ev.type === 'workflow.updated') {
     const rest = store.workflows.filter((w) => w.id !== ev.workflow.id)
@@ -142,6 +149,7 @@ function applyEvent(ev: AimlabEvent): void {
     emitStore()
   } else if (ev.type === 'settings.updated') {
     store = { ...store, settings: ev.settings }
+    applySettingsToDom(ev.settings)
     emitStore()
   } else if (ev.type === 'resource.updated') {
     void refreshBootstrap(activeSessionId)
@@ -199,6 +207,7 @@ export async function refreshBootstrap(sessionId?: string): Promise<void> {
       terminals: data.terminals,
       alerts: store.alerts,
     }
+    applySettingsToDom(data.settings)
   } catch (err) {
     store = {
       ...store,
@@ -229,8 +238,16 @@ export function getStoreSnapshot(): ClientStoreState {
 }
 
 export const clientApi = {
-  updateSettings: (patch: Partial<PluginSettings>) =>
-    apiFetch<{ settings: PluginSettings }>('/aimlab/settings', { method: 'POST', body: JSON.stringify(patch) }),
+  updateSettings: async (patch: Partial<PluginSettings>) => {
+    const res = await apiFetch<{ settings: PluginSettings }>('/aimlab/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    })
+    store = { ...store, settings: res.settings }
+    applySettingsToDom(res.settings)
+    emitStore()
+    return res
+  },
 
   saveTool: (tool: ToolTemplate) =>
     apiFetch<{ customTools: ToolTemplate[] }>('/aimlab/tools', { method: 'POST', body: JSON.stringify({ tool }) }),

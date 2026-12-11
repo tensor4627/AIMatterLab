@@ -180,6 +180,103 @@ export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
             h(
               'section',
               { className: 'aml-card' },
+              h(
+                'div',
+                { className: 'aml-card-head' },
+                h('strong', null, '界面与阅读偏好'),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'aml-btn aml-btn-ghost',
+                    onClick: () =>
+                      void updateSetting({
+                        uiFontSize: 13,
+                        terminalFontSize: 13,
+                        defaultFlowLayout: 'graph',
+                        logTailLines: 200,
+                      }),
+                  },
+                  '恢复默认样式',
+                ),
+              ),
+              h(
+                'div',
+                { className: 'aml-form-grid' },
+                h(
+                  'label',
+                  null,
+                  '界面字体大小',
+                  h(
+                    'div',
+                    { className: 'aml-range-row' },
+                    h('input', {
+                      type: 'range',
+                      min: 11,
+                      max: 18,
+                      step: 1,
+                      value: String(settings.uiFontSize),
+                      onChange: (e: { target: HTMLInputElement }) => void updateSetting({ uiFontSize: Number(e.target.value) }),
+                    }),
+                    h('span', { className: 'aml-range-val' }, `${settings.uiFontSize} px`),
+                  ),
+                ),
+                h(
+                  'label',
+                  null,
+                  '终端与日志字体大小',
+                  h(
+                    'div',
+                    { className: 'aml-range-row' },
+                    h('input', {
+                      type: 'range',
+                      min: 10,
+                      max: 20,
+                      step: 1,
+                      value: String(settings.terminalFontSize),
+                      onChange: (e: { target: HTMLInputElement }) => void updateSetting({ terminalFontSize: Number(e.target.value) }),
+                    }),
+                    h('span', { className: 'aml-range-val' }, `${settings.terminalFontSize} px`),
+                  ),
+                ),
+                h(
+                  'label',
+                  null,
+                  '「流程」默认展示',
+                  h(
+                    'select',
+                    {
+                      className: 'aml-input',
+                      value: settings.defaultFlowLayout,
+                      onChange: (e: { target: HTMLSelectElement }) => void updateSetting({ defaultFlowLayout: e.target.value }),
+                    },
+                    h('option', { value: 'graph' }, '流程图主视图'),
+                    h('option', { value: 'overview' }, '横向参数总览'),
+                  ),
+                ),
+                h(
+                  'label',
+                  null,
+                  '日志默认加载行数',
+                  h(
+                    'select',
+                    {
+                      className: 'aml-input',
+                      value: String(settings.logTailLines),
+                      onChange: (e: { target: HTMLSelectElement }) => void updateSetting({ logTailLines: Number(e.target.value) }),
+                    },
+                    h('option', { value: '100' }, '100 行'),
+                    h('option', { value: '200' }, '200 行'),
+                    h('option', { value: '500' }, '500 行'),
+                    h('option', { value: '1000' }, '1000 行'),
+                  ),
+                ),
+              ),
+              h('div', { className: 'aml-hint-box' }, '调整字体大小会实时作用于「流程」「作业」「连接」终端、日志以及插件控制中心面板。'),
+            ),
+            h(
+              'section',
+              { className: 'aml-card' },
               h('div', { className: 'aml-card-head' }, h('strong', null, '运行概览')),
               h('div', { className: 'aml-stat-row' }, h('span', { className: 'aml-stat-label' }, '已登记计算资源'), h('strong', { className: 'aml-stat-val' }, String(snap.resources.length))),
               h('div', { className: 'aml-stat-row' }, h('span', { className: 'aml-stat-label' }, '当前会话计算流程'), h('strong', { className: 'aml-stat-val' }, String(snap.workflows.length))),
