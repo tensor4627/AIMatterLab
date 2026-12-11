@@ -70,7 +70,7 @@ test('SSH transport resolves ControlMaster on POSIX/WSL and win_relay on pure Wi
   assert.ok(sftpArgs.includes('-b'))
   assert.ok(sftpArgs.includes('-'))
 
-  const wslPtyArgs = buildWslPtyArgs(110, 32, ['ssh', '-M', '-l', 'bastion-demo', 'bastion.example.edu'])
+  const wslPtyArgs = buildWslPtyArgs(110, 32, ['ssh', '-M', '-l', 'researcher', 'bastion.example.edu'])
   assert.equal(wslPtyArgs[0], '--')
   assert.equal(wslPtyArgs[1], 'python3')
   assert.ok(wslPtyArgs[4].includes('pty.fork()'))

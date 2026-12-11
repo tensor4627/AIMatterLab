@@ -31,7 +31,7 @@
 ## 4. 可用工具与内置手册索引
 
 - `aimlab_workflow`：读写计算流程与确定形式文件（`get` / `upsert` / `sync_file`），以及读写可复用工具模板（`list_tools` / `save_tool`）。
-- `aimlab_job`：提交单工具/计算流程/自定义作业（`submit`），查询全局作业（`list`），查看日志产物（`inspect`），以及控制作业（`control`: `cancel` / `retry` / `ack_error` / `reconcile`）。
+- `aimlab_job`：提交单工具/计算流程/自定义作业（`submit`），查询全局作业（`list`），查看日志产物（`inspect`），控制作业（`control`: `cancel` / `retry` / `ack_error` / `reconcile`），以及删除作业（`delete`，进行中作业将由后台彻底停止当前及后续步骤）。
 - `aimlab_ssh`：查询计算资源与 SSH 状态（`status`），探测集群作业系统、队列与软件环境（`probe`），绑定可复用工具环境（`bind_env`），将集群或工具配置沉淀为可复用 Skill（`save_skill`），通过复用通道执行命令（`exec`）及双向传输文件（`transfer`）。
 - 内置科学工具手册（按需读取 Skill）：`aimlab-core`、`aimlab-onboarding`、`gpumd`、`pygas`、`pydyn`、`mlip-training`、`hpc-schedulers`。
 - 当用户请求新手教程、入门介绍或使用引导时，读取 `aimlab-onboarding` 并以简短引导式步骤教学。

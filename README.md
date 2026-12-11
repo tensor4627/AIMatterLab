@@ -11,12 +11,12 @@ DeepSeek Harness（DSH）的科学计算流程生成、管理、作业监视与�
 
 ## 安装方式
 
-在 DSH 侧边栏打开 **插件 → 添加插件**，输入打包生成的 `.tgz` 文件路径（如 `release/aimatterlab-0.1.0.tgz`），安装并启用即可。
+在 DSH 侧边栏打开 **插件 → 添加插件**，输入从 GitHub Release **AIMatterLab-dsh** 下载或本地打包生成的 `.tgz` 文件路径（如 `release/aimatterlab-0.1.11.tgz`），安装并启用即可。
 
 或通过 CLI 安装：
 
 ```sh
-dsh plugin --profile desktop add <插件包绝对路径>/aimatterlab-0.1.0.tgz
+dsh plugin --profile desktop add <插件包绝对路径>/aimatterlab-0.1.11.tgz
 ```
 
 ## 文档
