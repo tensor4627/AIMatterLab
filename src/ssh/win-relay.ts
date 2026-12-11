@@ -63,6 +63,9 @@ def serve(nonce):
     kids[pid]=ch;os.set_blocking(fd,False)
     chs[ch]={'pid':pid,'fd':fd,'code':None,'pty':op=='open','pend':bytearray(),'done':False}
     sel.register(fd,selectors.EVENT_READ,ch);send('opened',ch,pid)
+  try:
+    a=termios.tcgetattr(0);a[3]&=~(termios.ECHO|termios.ICANON);termios.tcsetattr(0,termios.TCSANOW,a)
+  except Exception: pass
   os.set_blocking(0,False);sel.register(0,selectors.EVENT_READ,0);send('ready',nonce)
   while True:
     for key,_ in sel.select(0.2):
@@ -171,12 +174,12 @@ export function openWinRelay(
   ssh: SshConfig,
   onAuthOutput: (data: string) => void,
   onLost: (reason: string) => void,
-  opts?: { readonly useWsl?: boolean },
+  opts?: { readonly useWsl?: boolean; readonly commandOverride?: { readonly file: string; readonly args: readonly string[] } },
 ): WinRelaySession {
   const useWsl = Boolean(opts?.useWsl)
   const usePosixSsh = useWsl || process.platform !== 'win32'
-  let sshBin = 'ssh'
-  if (!usePosixSsh) {
+  let sshBin = opts?.commandOverride?.file ?? 'ssh'
+  if (!opts?.commandOverride && !usePosixSsh) {
     sshBin = resolveWindowsSshExe()
     if (sshBin.includes('\\') && !statSync(sshBin, { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`Windows OpenSSH client not found at ${sshBin}`)
@@ -194,11 +197,12 @@ export function openWinRelay(
 
   const term = spawnPty(
     sshBin,
-    buildRelaySshArgs(ssh, useWsl ? 'linux' : process.platform),
+    opts?.commandOverride ? [...opts.commandOverride.args] : buildRelaySshArgs(ssh, useWsl ? 'linux' : process.platform),
     { cols: 120, rows: 30 },
   )
   let phase: 'prompt' | 'authenticated' | 'starting' | 'ready' | 'closed' = 'prompt'
   let authTail = ''
+  let preReadyTail = ''
   let probeSent = false
   let handoffResolve: ((ok: boolean) => void) | null = null
   let relayWait: { resolve: () => void; reject: (err: Error) => void } | null = null
@@ -284,12 +288,16 @@ export function openWinRelay(
 
   const processRelayData = (raw: string): void => {
     if (!relayCfg) return
+    if (phase === 'starting') {
+      preReadyTail = (preReadyTail + unstyle(raw)).slice(-400)
+    }
     let buf = unstyle(relayCfg.tail + raw)
     for (;;) {
       const start = buf.indexOf(relayCfg.prefix)
       const exitAt = buf.indexOf(relayCfg.exitMarker)
       if (exitAt >= 0 && (start < 0 || exitAt < start)) {
-        failAll('ssh_relay_exited')
+        const hint = preReadyTail.replaceAll(relayCfg.exitMarker, '').replace(/\s+/g, ' ').trim().slice(-220)
+        failAll(hint ? `ssh_relay_exited: ${hint}` : 'ssh_relay_exited')
         return
       }
       if (start < 0) {
@@ -352,10 +360,13 @@ export function openWinRelay(
       })
     }
     const rNonce = randomBytes(16).toString('hex')
+    const exitA = `__AML_E_${rNonce.slice(0, 8)}`
+    const exitB = `${rNonce.slice(8)}__`
+    preReadyTail = ''
     relayCfg = {
       nonce: rNonce,
       prefix: `__AML_R_${rNonce}__:`,
-      exitMarker: `__AML_E_${rNonce}__`,
+      exitMarker: exitA + exitB,
       seq: 0,
       tail: '',
     }
@@ -373,7 +384,7 @@ export function openWinRelay(
         reject: (err) => { clearTimeout(timer); reject(err) },
       }
       term.resize(500, 30)
-      term.write(`/bin/sh -c ${shellQuote(bootstrap + ' ' + rNonce)}; printf '\\n%s\\n' '${relayCfg!.exitMarker}'\r`)
+      term.write(`/bin/sh -c ${shellQuote(bootstrap + ' ' + rNonce)}; printf '\\n%s%s\\n' '${exitA}' '${exitB}'\r`)
     })
   }
 
@@ -430,10 +441,12 @@ export function openWinRelay(
     async confirmAuthenticated() {
       if (phase === 'closed') return false
       if (phase !== 'prompt') return true
+      authTail = ''
       probeSent = true
       return new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => {
           handoffResolve = null
+          probeSent = false
           resolve(false)
         }, 4500)
         handoffResolve = (ok) => {

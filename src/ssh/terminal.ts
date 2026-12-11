@@ -65,7 +65,7 @@ export function buildWslPtyArgs(cols: number, rows: number, remoteCmdArgs: reado
   return ['--', 'python3', '-u', '-c', POSIX_PTY_SHIM, String(cols), String(rows), ...remoteCmdArgs]
 }
 
-function spawnWslPty(cols: number, rows: number, remoteCmdArgs: readonly string[]): PtyHandle {
+export function spawnWslPty(cols: number, rows: number, remoteCmdArgs: readonly string[]): PtyHandle {
   const child = spawn('wsl.exe', buildWslPtyArgs(cols, rows, remoteCmdArgs), {
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],

@@ -9,15 +9,16 @@ import {
   resolveSchedulerDefaults,
 } from '../src/jobs/scripts.ts'
 import type { JobNodeState, PluginSettings, ResourceRecord, SshConfig } from '../src/shared/types.ts'
-import { buildWslPtyArgs } from '../src/ssh/terminal.ts'
+import { buildWslPtyArgs, spawnWslPty } from '../src/ssh/terminal.ts'
 import {
   buildControlMasterArgs,
   buildMuxExecArgs,
+  detectWslAvailable,
   parseClusterProbeOutput,
   resolveTransportMode,
   truncateHeadTail,
 } from '../src/ssh/transport.ts'
-import { buildRelaySshArgs, buildWinSshArgs } from '../src/ssh/win-relay.ts'
+import { buildRelaySshArgs, buildWinSshArgs, openWinRelay } from '../src/ssh/win-relay.ts'
 
 const SAMPLE_SSH: SshConfig = {
   host: 'cluster.nju.edu.cn',
@@ -240,4 +241,37 @@ test('parseClusterProbeOutput detects Slurm/LSF/direct schedulers, queues, GPU a
   const directProbe = parseClusterProbeOutput('===HOST===\nlocalbox\n===SCHED===\ndirect\n===QUEUES===\n')
   assert.equal(directProbe.scheduler, 'direct')
   assert.deepEqual(directProbe.queues, [])
+})
+
+test('openWinRelay completes handoff, survives echoing PTY without false ssh_relay_exited, and runs exec', async (t) => {
+  const canWsl = process.platform === 'win32' && detectWslAvailable()
+  if (!canWsl && process.platform === 'win32') {
+    t.skip('WSL PTY not available on this Windows host')
+    return
+  }
+
+  const spawner = (file: string, args: string[], opts: { cols: number; rows: number }) =>
+    spawnWslPty(opts.cols, opts.rows, [file, ...args])
+
+  const lostReasons: string[] = []
+  const relay = openWinRelay(
+    spawner,
+    SAMPLE_SSH,
+    () => {},
+    (reason) => lostReasons.push(reason),
+    { useWsl: true, commandOverride: { file: '/bin/sh', args: ['-i'] } },
+  )
+  try {
+    await new Promise((r) => setTimeout(r, 300))
+    const ok = await relay.confirmAuthenticated()
+    assert.equal(ok, true, 'Expected shell confirmation over echoing PTY')
+    await relay.startRelay()
+    await relay.check()
+    const out = await relay.exec('echo RELAY_E2E_OK; uname -s')
+    assert.equal(out.exitCode, 0)
+    assert.match(out.stdout, /RELAY_E2E_OK/)
+    assert.deepEqual(lostReasons, [])
+  } finally {
+    relay.close()
+  }
 })
