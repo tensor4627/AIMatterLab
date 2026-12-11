@@ -1,0 +1,161 @@
+export interface DshCommandResult {
+  readonly kind: 'success' | 'error'
+  readonly text?: string
+}
+
+export interface DshAgentSessionHeader {
+  readonly id: string
+  readonly cwd?: string
+  readonly origin?: string
+  readonly parentSession?: string
+}
+
+export interface DshAgentSession {
+  readonly id: string
+  readonly header: DshAgentSessionHeader
+}
+
+export interface DshAgentLike {
+  readonly id: string
+  readonly session?: DshAgentSession
+}
+
+export interface DshCommandInvocation {
+  readonly commandId: string
+  readonly agent: unknown
+  readonly rawInput: string
+  readonly signal: AbortSignal
+}
+
+export interface DshCommandDefinition {
+  readonly name: string
+  readonly description: string
+  readonly input?: { readonly hint?: string }
+  readonly handler: (invocation: DshCommandInvocation) => DshCommandResult | Promise<DshCommandResult>
+}
+
+export interface DshCommandsService {
+  register(definition: DshCommandDefinition): () => void
+}
+
+export interface DshSkillCandidate {
+  readonly name: string
+  readonly description: string
+  readonly invocation: { readonly modelInvocable: boolean; readonly userInvocable: boolean }
+  readonly provider: string
+  readonly source: string
+  readonly resourceBase?: { readonly kind: 'directory'; readonly path: string }
+  readonly rank: number
+  readonly locator?: URL | string
+}
+
+export interface DshSkillDefinition {
+  readonly name: string
+  readonly description: string
+  readonly invocation: { readonly modelInvocable: boolean; readonly userInvocable: boolean }
+  readonly provider: string
+  readonly source: string
+  readonly resourceBase?: { readonly kind: 'directory'; readonly path: string }
+  readonly content: string
+}
+
+export interface DshSkillProvider {
+  readonly name: string
+  list(scope?: unknown): Promise<readonly DshSkillCandidate[]>
+  get(candidate: DshSkillCandidate): Promise<DshSkillDefinition>
+}
+
+export interface DshSkillRegistry {
+  registerProvider(factory: () => DshSkillProvider): () => void
+}
+
+export interface DshToolExecution {
+  readonly callId: string
+  readonly name: string
+  readonly arguments: unknown
+  readonly agent?: unknown
+  readonly signal: AbortSignal
+}
+
+export interface DshToolDefinition {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+  readonly output: {
+    readonly schema: Record<string, unknown>
+    readonly render: (args: unknown, value: unknown) => Array<{ readonly type: 'text'; readonly text: string }>
+  }
+  readonly execute: (args: unknown, exec: DshToolExecution) => Promise<unknown>
+  readonly isConcurrencySafe?: (args: unknown) => boolean
+}
+
+export interface DshToolsService {
+  register(definition: DshToolDefinition): () => void
+}
+
+export interface DshWorkingDirectoryService {
+  get(session: DshAgentSession): string
+}
+
+export interface DshSystemPromptAssembleContext {
+  readonly agent?: DshAgentLike
+}
+
+export interface DshSystemPromptService {
+  section(definition: {
+    readonly name: string
+    readonly order: number
+    readonly text: string | ((context: DshSystemPromptAssembleContext) => string)
+  }): () => void
+}
+
+export interface DshHttpIncomingRequest {
+  readonly method?: string
+  readonly url?: string
+  readonly headers: Record<string, string | string[] | undefined>
+  on?(event: string, listener: (...args: unknown[]) => void): void
+}
+
+export interface DshHttpServerResponse {
+  statusCode: number
+  setHeader(name: string, value: string): void
+  write?(chunk: string | Uint8Array): boolean
+  flushHeaders?(): void
+  end(chunk?: string | Uint8Array): void
+}
+
+export interface DshWebServerService {
+  register(route: {
+    readonly kind: 'exact' | 'prefix'
+    readonly path: string
+    readonly handler: (req: DshHttpIncomingRequest & AsyncIterable<Buffer>, res: DshHttpServerResponse) => void | Promise<void>
+  }): () => void
+}
+
+export interface DshConnectionService {
+  requestRejection(request: { readonly headers: Record<string, string | string[] | undefined> }): 401 | 403 | undefined
+}
+
+export interface DshPluginContext {
+  readonly commands: DshCommandsService
+  readonly skills?: DshSkillRegistry
+  readonly tools?: DshToolsService
+  readonly workingDirectory?: DshWorkingDirectoryService
+  readonly systemPrompt?: DshSystemPromptService
+  readonly webServer?: DshWebServerService
+  readonly connection?: DshConnectionService
+  readonly inject?: (deps: readonly string[], callback: (ctx: DshPluginContext) => void | (() => void)) => void
+  readonly get?: <T = unknown>(serviceName: string) => T | undefined
+  readonly effect?: (callback: () => void | (() => void), label?: string) => void | (() => void)
+  readonly on?: (event: string, listener: (...args: unknown[]) => void) => () => void
+}
+
+export function resolveHostService<K extends keyof DshPluginContext & string>(
+  ctx: DshPluginContext,
+  key: K,
+): DshPluginContext[K] | undefined {
+  if (typeof ctx.get === 'function') {
+    return ctx.get<DshPluginContext[K]>(key)
+  }
+  return ctx[key]
+}

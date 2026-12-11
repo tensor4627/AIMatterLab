@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import type { ParamSpec } from '../src/shared/types.ts'
+import { StateDatabase } from '../src/storage/db.ts'
+import { applyParamsToFile, parseParamsFromFile, topoSortNodes } from '../src/workflows/concrete-sync.ts'
+import { WorkflowService } from '../src/workflows/service.ts'
+
+test('line_regex bidirectional sync preserves comments and unmapped directives for GPUMD run.in', () => {
+  const initialRunIn = [
+    '# Equilibrium NVT stage',
+    'potential nep.txt',
+    'velocity 300',
+    'ensemble nvt_mttk temp 300 300 tperiod 100',
+    'time_step 1.0',
+    'dump_thermo 100',
+    'run 10000',
+    '',
+  ].join('\n')
+
+  const params: ParamSpec[] = [
+    {
+      key: 'dt',
+      label: 'Time Step',
+      tier: 1,
+      type: 'number',
+      value: 0.5,
+      unit: 'fs',
+      fileRef: 'run_in',
+      binding: { kind: 'line_regex', pattern: '^\\s*time_step\\s+([^\\s#]+)', format: 'time_step {{value}}' },
+    },
+    {
+      key: 'steps',
+      label: 'Steps',
+      tier: 1,
+      type: 'number',
+      value: 20000,
+      fileRef: 'run_in',
+      binding: { kind: 'line_regex', pattern: '^\\s*run\\s+([^\\s#]+)', format: 'run {{value}}' },
+    },
+  ]
+
+  const updated = applyParamsToFile(initialRunIn, params, 'key_value', 'run_in')
+  assert.match(updated, /^# Equilibrium NVT stage/m)
+  assert.match(updated, /^potential nep\.txt$/m)
+  assert.match(updated, /^time_step 0\.5$/m)
+  assert.match(updated, /^run 20000$/m)
+
+  // User edits run.in directly
+  const handEdited = updated.replace('run 20000', 'run 50000').replace('time_step 0.5', 'time_step 2')
+  const parsed = parseParamsFromFile(handEdited, params, 'key_value', 'run_in')
+  assert.equal(parsed.find((p) => p.key === 'dt')?.value, 2)
+  assert.equal(parsed.find((p) => p.key === 'steps')?.value, 50000)
+})
+
+test('json_path bidirectional sync updates nested HotPP JSON config', () => {
+  const initialJson = JSON.stringify({
+    cutoff: 5.0,
+    Train: { maxEpoch: 50, Optimizer: { learningRate: 0.01 } },
+    customTag: 'keep-me',
+  }, null, 2)
+
+  const params: ParamSpec[] = [
+    {
+      key: 'cutoff',
+      label: 'Cutoff',
+      tier: 1,
+      type: 'number',
+      value: 6.0,
+      fileRef: 'cfg',
+      binding: { kind: 'json_path', path: 'cutoff' },
+    },
+    {
+      key: 'lr',
+      label: 'Learning Rate',
+      tier: 2,
+      type: 'number',
+      value: 0.002,
+      fileRef: 'cfg',
+      binding: { kind: 'json_path', path: 'Train.Optimizer.learningRate' },
+    },
+  ]
+
+  const updated = applyParamsToFile(initialJson, params, 'json', 'cfg')
+  const obj = JSON.parse(updated) as Record<string, any>
+  assert.equal(obj.cutoff, 6)
+  assert.equal(obj.Train.Optimizer.learningRate, 0.002)
+  assert.equal(obj.customTag, 'keep-me')
+
+  obj.Train.Optimizer.learningRate = 0.005
+  const parsed = parseParamsFromFile(JSON.stringify(obj), params, 'json', 'cfg')
+  assert.equal(parsed.find((p) => p.key === 'lr')?.value, 0.005)
+})
+
+test('WorkflowService materializes concrete files, detects cycles, and enforces SHA-256 concurrency', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aml-wf-'))
+  const ws = join(dir, 'workspace')
+  try {
+    const db = new StateDatabase(join(dir, 'data'))
+    const svc = new WorkflowService(db)
+
+    // Cycle detection
+    assert.throws(() => {
+      topoSortNodes(
+        [
+          { id: 'a', label: 'A', toolId: 't', toolName: 'T', resourceId: 'local', command: 'echo', inputs: [], outputs: [], params: [], concreteFiles: [], status: 'ready' },
+          { id: 'b', label: 'B', toolId: 't', toolName: 'T', resourceId: 'local', command: 'echo', inputs: [], outputs: [], params: [], concreteFiles: [], status: 'ready' },
+        ],
+        [
+          { id: 'e1', fromNodeId: 'a', fromPort: 'o', toNodeId: 'b', toPort: 'i' },
+          { id: 'e2', fromNodeId: 'b', fromPort: 'o', toNodeId: 'a', toPort: 'i' },
+        ],
+      )
+    }, /cycle/i)
+
+    const wf = svc.upsertWorkflow({
+      id: 'wf-test',
+      sessionId: 'sess-1',
+      workspaceRoot: ws,
+      title: 'GPUMD Equilibration',
+      nodes: [
+        {
+          id: 'n1',
+          label: 'NVT Equilibration',
+          toolId: 'gpumd.md',
+          toolName: 'GPUMD',
+          command: 'gpumd',
+          params: [
+            {
+              key: 'steps',
+              label: 'Steps',
+              tier: 1,
+              type: 'number',
+              value: 5000,
+              fileRef: 'run_in',
+              binding: { kind: 'line_regex', pattern: '^\\s*run\\s+(\\S+)', format: 'run {{value}}' },
+            },
+          ],
+          concreteFiles: [
+            { id: 'run_in', label: 'run.in', relativePath: 'run.in', format: 'key_value', content: 'potential nep.txt\nrun 1000\n' },
+          ],
+        },
+      ],
+    })
+
+    const filePath = wf.nodes[0].concreteFiles[0].absolutePath
+    assert.match(readFileSync(filePath, 'utf8'), /run 5000/)
+
+    // Form update -> disk sync
+    const wf2 = svc.updateNodeParams('wf-test', 'n1', { steps: 12000 })
+    assert.match(readFileSync(filePath, 'utf8'), /run 12000/)
+
+    // Direct file edit with stale sha fails
+    const currentSha = wf2.nodes[0].concreteFiles[0].sha256
+    assert.throws(() => {
+      svc.saveConcreteFile('wf-test', 'n1', 'run_in', 'potential nep.txt\nrun 99999\n', 'deadbeef')
+    }, /changed on disk/i)
+
+    // Direct file edit with current sha reverse-syncs param
+    const saved = svc.saveConcreteFile('wf-test', 'n1', 'run_in', 'potential nep.txt\nrun 88888\n', currentSha)
+    assert.equal(saved.workflow.nodes[0].params[0].value, 88888)
+    assert.equal(saved.workflow.nodes[0].params[0].modifiedBy, 'user')
+
+    db.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

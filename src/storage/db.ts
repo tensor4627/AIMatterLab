@@ -1,0 +1,269 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import type {
+  JobRecord,
+  JobStatus,
+  PluginSettings,
+  ResourceRecord,
+  ToolTemplate,
+  WorkflowRecord,
+} from '../shared/types.ts'
+
+export const DEFAULT_SETTINGS: PluginSettings = {
+  defaultResourceId: 'local',
+  pollIntervalSec: 15,
+  defaultSlurmPartition: 'gpu',
+  defaultLsfQueue: 'gpu',
+  notifyOnJobDone: true,
+}
+
+export function resolveDefaultDataDir(): string {
+  return process.env.AIMLAB_DATA_DIR?.trim() || join(homedir(), '.dsh', 'plugin-data', 'aimatterlab')
+}
+
+export function jobSortTier(job: JobRecord): 0 | 1 | 2 {
+  const isTerminalOrIssue = job.status === 'completed' || job.status === 'failed' || job.status === 'unknown'
+  if (isTerminalOrIssue && job.needsAttention) {
+    return 0
+  }
+  if (
+    job.status === 'running' ||
+    job.status === 'queued' ||
+    job.status === 'submitting' ||
+    job.status === 'pending'
+  ) {
+    return 1
+  }
+  return 2
+}
+
+export function sortJobsForPanel(jobs: readonly JobRecord[]): JobRecord[] {
+  return [...jobs].sort((a, b) => {
+    const tierDiff = jobSortTier(a) - jobSortTier(b)
+    if (tierDiff !== 0) return tierDiff
+    if (tierDiff === 0 && jobSortTier(a) === 0) {
+      const aErr = a.status === 'failed' || a.status === 'unknown' ? 0 : 1
+      const bErr = b.status === 'failed' || b.status === 'unknown' ? 0 : 1
+      if (aErr !== bErr) return aErr - bErr
+    }
+    return b.submittedAt.localeCompare(a.submittedAt)
+  })
+}
+
+export function isActiveJobStatus(status: JobStatus): boolean {
+  return status === 'pending' || status === 'submitting' || status === 'queued' || status === 'running'
+}
+
+export class StateDatabase {
+  readonly dataDir: string
+  readonly dbPath: string
+  readonly db: DatabaseSync
+
+  constructor(dataDir = resolveDefaultDataDir()) {
+    this.dataDir = dataDir
+    mkdirSync(this.dataDir, { recursive: true })
+    this.dbPath = join(this.dataDir, 'aimatterlab.db')
+    this.db = new DatabaseSync(this.dbPath)
+    this.db.exec('PRAGMA journal_mode = WAL;')
+    this.db.exec('PRAGMA busy_timeout = 3000;')
+    this.migrate()
+    this.seedLocalResource()
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS resources (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS workflows (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        workspace_root TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_workflows_session ON workflows(session_id, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL,
+        workflow_id TEXT,
+        resource_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        needs_attention INTEGER NOT NULL DEFAULT 0,
+        submitted_at TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_jobs_submitted ON jobs(submitted_at DESC);
+    `)
+  }
+
+  private seedLocalResource(): void {
+    const existing = this.getResource('local')
+    if (existing) return
+    const now = new Date().toISOString()
+    this.upsertResource({
+      id: 'local',
+      name: '本机 (Local)',
+      kind: 'local',
+      scheduler: 'direct',
+      toolEnvs: {},
+      createdAt: now,
+      updatedAt: now,
+    })
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  // ── Resources ────────────────────────────────────────────────────────────────
+  listResources(): ResourceRecord[] {
+    const rows = this.db.prepare('SELECT data_json FROM resources ORDER BY CASE WHEN id = \'local\' THEN 0 ELSE 1 END, updated_at DESC').all() as Array<{ data_json: string }>
+    return rows.map((r) => JSON.parse(r.data_json) as ResourceRecord)
+  }
+
+  getResource(id: string): ResourceRecord | null {
+    const row = this.db.prepare('SELECT data_json FROM resources WHERE id = ?').get(id) as { data_json: string } | undefined
+    return row ? (JSON.parse(row.data_json) as ResourceRecord) : null
+  }
+
+  upsertResource(record: ResourceRecord): ResourceRecord {
+    const next: ResourceRecord = { ...record, updatedAt: new Date().toISOString() }
+    this.db.prepare(`
+      INSERT INTO resources (id, name, kind, data_json, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        kind = excluded.kind,
+        data_json = excluded.data_json,
+        updated_at = excluded.updated_at
+    `).run(next.id, next.name, next.kind, JSON.stringify(next), next.updatedAt)
+    return next
+  }
+
+  deleteResource(id: string): boolean {
+    if (id === 'local') return false
+    const res = this.db.prepare('DELETE FROM resources WHERE id = ?').run(id)
+    return res.changes > 0
+  }
+
+  // ── Workflows ────────────────────────────────────────────────────────────────
+  listWorkflows(sessionId?: string): WorkflowRecord[] {
+    const rows = sessionId
+      ? (this.db.prepare('SELECT data_json FROM workflows WHERE session_id = ? ORDER BY updated_at DESC').all(sessionId) as Array<{ data_json: string }>)
+      : (this.db.prepare('SELECT data_json FROM workflows ORDER BY updated_at DESC').all() as Array<{ data_json: string }>)
+    return rows.map((r) => JSON.parse(r.data_json) as WorkflowRecord)
+  }
+
+  getWorkflow(id: string): WorkflowRecord | null {
+    const row = this.db.prepare('SELECT data_json FROM workflows WHERE id = ?').get(id) as { data_json: string } | undefined
+    return row ? (JSON.parse(row.data_json) as WorkflowRecord) : null
+  }
+
+  upsertWorkflow(record: WorkflowRecord): WorkflowRecord {
+    this.db.prepare(`
+      INSERT INTO workflows (id, session_id, workspace_root, data_json, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        session_id = excluded.session_id,
+        workspace_root = excluded.workspace_root,
+        data_json = excluded.data_json,
+        updated_at = excluded.updated_at
+    `).run(record.id, record.sessionId, record.workspaceRoot, JSON.stringify(record), record.updatedAt)
+    return record
+  }
+
+  // ── Jobs ─────────────────────────────────────────────────────────────────────
+  listJobs(filter?: { readonly sessionId?: string; readonly status?: JobStatus }): JobRecord[] {
+    let sql = 'SELECT data_json FROM jobs'
+    const clauses: string[] = []
+    const params: string[] = []
+    if (filter?.sessionId) {
+      clauses.push('session_id = ?')
+      params.push(filter.sessionId)
+    }
+    if (filter?.status) {
+      clauses.push('status = ?')
+      params.push(filter.status)
+    }
+    if (clauses.length > 0) {
+      sql += ' WHERE ' + clauses.join(' AND ')
+    }
+    sql += ' ORDER BY submitted_at DESC'
+    const rows = this.db.prepare(sql).all(...params) as Array<{ data_json: string }>
+    return sortJobsForPanel(rows.map((r) => JSON.parse(r.data_json) as JobRecord))
+  }
+
+  getJob(id: string): JobRecord | null {
+    const row = this.db.prepare('SELECT data_json FROM jobs WHERE id = ?').get(id) as { data_json: string } | undefined
+    return row ? (JSON.parse(row.data_json) as JobRecord) : null
+  }
+
+  upsertJob(job: JobRecord): JobRecord {
+    this.db.prepare(`
+      INSERT INTO jobs (id, attempt_id, session_id, workflow_id, resource_id, status, needs_attention, submitted_at, data_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        needs_attention = excluded.needs_attention,
+        data_json = excluded.data_json,
+        updated_at = excluded.updated_at
+    `).run(
+      job.id,
+      job.attemptId,
+      job.sessionId,
+      job.workflowId ?? null,
+      job.resourceId,
+      job.status,
+      job.needsAttention ? 1 : 0,
+      job.submittedAt,
+      JSON.stringify(job),
+      job.updatedAt,
+    )
+    return job
+  }
+
+  // ── JSON Settings & Custom Tool Templates ────────────────────────────────────
+  getSettings(): PluginSettings {
+    const file = join(this.dataDir, 'settings.json')
+    if (!existsSync(file)) return DEFAULT_SETTINGS
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PluginSettings>
+      return { ...DEFAULT_SETTINGS, ...parsed }
+    } catch {
+      return DEFAULT_SETTINGS
+    }
+  }
+
+  saveSettings(patch: Partial<PluginSettings>): PluginSettings {
+    const next = { ...this.getSettings(), ...patch }
+    writeFileSync(join(this.dataDir, 'settings.json'), JSON.stringify(next, null, 2), 'utf8')
+    return next
+  }
+
+  listCustomTools(): ToolTemplate[] {
+    const file = join(this.dataDir, 'tools.json')
+    if (!existsSync(file)) return []
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as ToolTemplate[]
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+
+  upsertCustomTool(tool: ToolTemplate): ToolTemplate[] {
+    const current = this.listCustomTools().filter((t) => t.id !== tool.id)
+    const next = [{ ...tool, builtin: false }, ...current]
+    writeFileSync(join(this.dataDir, 'tools.json'), JSON.stringify(next, null, 2), 'utf8')
+    return next
+  }
+}

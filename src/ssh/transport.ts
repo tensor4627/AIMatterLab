@@ -1,0 +1,457 @@
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type {
+  AimlabEvent,
+  ResourceRecord,
+  ResourceStatusSnapshot,
+  SshConfig,
+  SshTransportMode,
+} from '../shared/types.ts'
+import type { StateDatabase } from '../storage/db.ts'
+import { openWinRelay, type PtySpawner, type WinRelaySession } from './win-relay.ts'
+
+export const shellQuote = (v: string): string => "'" + v.replaceAll("'", "'\\''") + "'"
+
+export function truncateHeadTail(text: string, maxBytes = 8192): string {
+  const buf = Buffer.from(text, 'utf8')
+  if (buf.byteLength <= maxBytes) return text
+  const half = Math.floor(maxBytes / 2) - 48
+  const head = buf.subarray(0, Math.max(256, half)).toString('utf8')
+  const tail = buf.subarray(buf.byteLength - Math.max(256, half)).toString('utf8')
+  return `${head}\n... [truncated ${buf.byteLength - maxBytes} bytes] ...\n${tail}`
+}
+
+let cachedWslAvailable: boolean | undefined
+
+export function detectWslAvailable(): boolean {
+  if (process.platform !== 'win32') return false
+  if (cachedWslAvailable !== undefined) return cachedWslAvailable
+  try {
+    const out = execFileSync('wsl.exe', ['-l', '-q'], { encoding: 'utf8', timeout: 2500, windowsHide: true })
+    cachedWslAvailable = out.replaceAll('\0', '').trim().length > 0
+  } catch {
+    cachedWslAvailable = false
+  }
+  return cachedWslAvailable
+}
+
+export function resolveTransportMode(
+  ssh: SshConfig,
+  platform: NodeJS.Platform = process.platform,
+  hasWsl: boolean = detectWslAvailable(),
+): SshTransportMode {
+  if (platform !== 'win32') return 'controlmaster'
+  if (ssh.preferWslControlMaster !== false && hasWsl) return 'wsl_controlmaster'
+  return 'win_relay'
+}
+
+export function getControlSocketPath(
+  dataDir: string,
+  resourceId: string,
+  mode: SshTransportMode,
+): { readonly hostSocket: string; readonly sshSocket: string } {
+  const hash = createHash('sha1').update(resourceId).digest('hex').slice(0, 12)
+  if (mode === 'wsl_controlmaster') {
+    const sock = `/tmp/aml-${hash}.sock`
+    return { hostSocket: sock, sshSocket: sock }
+  }
+  const dir = join(dataDir, 'ssh', hash)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try { chmodSync(dir, 0o700) } catch {}
+  const sock = join(dir, 'm.sock')
+  return { hostSocket: sock, sshSocket: sock }
+}
+
+export function buildControlMasterArgs(ssh: SshConfig, socketPath: string): string[] {
+  const isKey = ssh.authMode === 'key'
+  const args = [
+    '-M',
+    '-S', socketPath,
+    '-o', 'ControlMaster=yes',
+    '-o', 'ControlPersist=yes',
+    '-o', `StrictHostKeyChecking=${isKey ? 'yes' : 'ask'}`,
+    '-o', `BatchMode=${isKey ? 'yes' : 'no'}`,
+    '-o', 'ConnectionAttempts=1',
+    '-o', 'ConnectTimeout=15',
+    '-o', 'ForwardAgent=no',
+    '-o', 'ClearAllForwardings=yes',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=3',
+  ]
+  if (!isKey) {
+    args.push('-o', 'PreferredAuthentications=keyboard-interactive,password,publickey')
+  }
+  if (ssh.proxyJump?.trim()) {
+    args.push('-J', ssh.proxyJump.trim())
+  }
+  if (ssh.identityFile?.trim()) {
+    args.push('-i', ssh.identityFile.trim())
+  }
+  args.push('-l', ssh.username, '-p', String(ssh.port), ssh.host)
+  return args
+}
+
+export function buildMuxExecArgs(
+  ssh: SshConfig,
+  socketPath: string,
+  opts?: { readonly control?: 'check' | 'exit'; readonly tty?: boolean; readonly command?: string },
+): string[] {
+  const args = [
+    '-o', 'ProxyCommand=/bin/false',
+    '-o', 'ControlMaster=no',
+    '-o', 'ControlPersist=no',
+    '-o', 'BatchMode=yes',
+    '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'ForwardAgent=no',
+    '-o', 'ClearAllForwardings=yes',
+    '-S', socketPath,
+  ]
+  if (opts?.control) {
+    args.push('-O', opts.control)
+  } else if (opts?.tty) {
+    args.push('-tt')
+  } else {
+    args.push('-T')
+  }
+  args.push('-l', ssh.username, '-p', String(ssh.port), ssh.host)
+  if (opts?.command) {
+    args.push(opts.command)
+  }
+  return args
+}
+
+function runCommandBinary(
+  mode: SshTransportMode,
+  sshArgs: string[],
+  stdinData?: Buffer | string,
+  timeoutMs = 60000,
+): Promise<{ stdout: Buffer; stderr: Buffer; exitCode: number }> {
+  const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
+  const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...sshArgs] : sshArgs
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, fullArgs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    const out: Buffer[] = []
+    const err: Buffer[] = []
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      reject(new Error(`SSH command timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+
+    child.stdout.on('data', (c: Buffer) => out.push(c))
+    child.stderr.on('data', (c: Buffer) => err.push(c))
+    child.on('error', (e) => {
+      clearTimeout(timer)
+      reject(e)
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ stdout: Buffer.concat(out), stderr: Buffer.concat(err), exitCode: code ?? 1 })
+    })
+    if (stdinData !== undefined) {
+      child.stdin.end(stdinData)
+    } else {
+      child.stdin.end()
+    }
+  })
+}
+
+export class SshManager {
+  readonly db: StateDatabase
+  private readonly emit: (ev: AimlabEvent) => void
+  private readonly statuses = new Map<string, ResourceStatusSnapshot>()
+  private readonly relays = new Map<string, WinRelaySession>()
+
+  constructor(db: StateDatabase, emit: (ev: AimlabEvent) => void) {
+    this.db = db
+    this.emit = emit
+  }
+
+  private setStatus(snapshot: ResourceStatusSnapshot): ResourceStatusSnapshot {
+    this.statuses.set(snapshot.resourceId, snapshot)
+    this.emit({ type: 'ssh.status', status: snapshot })
+    return snapshot
+  }
+
+  getResourceOrThrow(resourceId: string): ResourceRecord {
+    const rec = this.db.getResource(resourceId)
+    if (!rec) throw new Error(`Resource not found: ${resourceId}`)
+    return rec
+  }
+
+  getStatus(resourceId: string): ResourceStatusSnapshot {
+    const res = this.db.getResource(resourceId)
+    if (!res || res.kind === 'local') {
+      return { resourceId, state: 'connected', lastCheckedAt: new Date().toISOString() }
+    }
+    return this.statuses.get(resourceId) ?? {
+      resourceId,
+      state: 'disconnected',
+      transportMode: res.ssh ? resolveTransportMode(res.ssh) : undefined,
+    }
+  }
+
+  getRelay(resourceId: string): WinRelaySession | undefined {
+    const relay = this.relays.get(resourceId)
+    if (relay && relay.isClosed()) {
+      this.relays.delete(resourceId)
+      return undefined
+    }
+    return relay
+  }
+
+  startRelaySession(
+    resourceId: string,
+    spawnPty: PtySpawner,
+    onAuthOutput: (data: string) => void,
+  ): WinRelaySession {
+    const res = this.getResourceOrThrow(resourceId)
+    if (res.kind !== 'ssh' || !res.ssh) throw new Error(`Resource ${resourceId} is not SSH`)
+    this.relays.get(resourceId)?.close()
+    this.setStatus({ resourceId, state: 'authenticating', transportMode: 'win_relay' })
+    const session = openWinRelay(spawnPty, res.ssh, onAuthOutput, (reason) => {
+      if (this.relays.get(resourceId) === session) {
+        this.relays.delete(resourceId)
+        this.setStatus({
+          resourceId,
+          state: 'disconnected',
+          transportMode: 'win_relay',
+          lastCheckedAt: new Date().toISOString(),
+          error: reason === 'ssh_disconnected_by_user' ? undefined : reason,
+        })
+      }
+    })
+    this.relays.set(resourceId, session)
+    return session
+  }
+
+  markAuthenticated(resourceId: string, mode: SshTransportMode): void {
+    this.setStatus({
+      resourceId,
+      state: 'connected',
+      transportMode: mode,
+      lastCheckedAt: new Date().toISOString(),
+    })
+  }
+
+  markAuthenticating(resourceId: string, mode: SshTransportMode): void {
+    this.setStatus({
+      resourceId,
+      state: 'authenticating',
+      transportMode: mode,
+    })
+  }
+
+  async checkAlive(resourceId: string): Promise<ResourceStatusSnapshot> {
+    const res = this.getResourceOrThrow(resourceId)
+    if (res.kind === 'local' || !res.ssh) {
+      return { resourceId, state: 'connected', lastCheckedAt: new Date().toISOString() }
+    }
+    const mode = resolveTransportMode(res.ssh)
+    const now = new Date().toISOString()
+
+    if (mode === 'win_relay') {
+      const relay = this.getRelay(resourceId)
+      if (!relay || !relay.isReady()) {
+        return this.setStatus({ resourceId, state: 'disconnected', transportMode: mode, lastCheckedAt: now })
+      }
+      try {
+        await relay.check()
+        return this.setStatus({ resourceId, state: 'connected', transportMode: mode, lastCheckedAt: now })
+      } catch (err) {
+        return this.setStatus({
+          resourceId,
+          state: 'disconnected',
+          transportMode: mode,
+          lastCheckedAt: now,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+
+    const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
+    const args = buildMuxExecArgs(res.ssh, sshSocket, { control: 'check' })
+    const result = await runCommandBinary(mode, args, undefined, 8000).catch(() => ({ exitCode: 1 }))
+    if (result.exitCode === 0) {
+      return this.setStatus({ resourceId, state: 'connected', transportMode: mode, lastCheckedAt: now })
+    }
+    // Auto-connect if key auth is configured
+    if (res.ssh.authMode === 'key') {
+      const connectArgs = ['-f', '-N', ...buildControlMasterArgs(res.ssh, sshSocket)]
+      const connRes = await runCommandBinary(mode, connectArgs, undefined, 20000).catch((e) => ({
+        exitCode: 1,
+        stderr: Buffer.from(String(e)),
+      }))
+      if (connRes.exitCode === 0) {
+        return this.setStatus({ resourceId, state: 'connected', transportMode: mode, lastCheckedAt: now })
+      }
+      return this.setStatus({
+        resourceId,
+        state: 'error',
+        transportMode: mode,
+        lastCheckedAt: now,
+        error: connRes.stderr.toString('utf8').trim() || 'Key authentication failed',
+      })
+    }
+    return this.setStatus({ resourceId, state: 'disconnected', transportMode: mode, lastCheckedAt: now })
+  }
+
+  async exec(
+    resourceId: string,
+    command: string,
+    opts?: { readonly cwd?: string; readonly timeoutMs?: number; readonly maxOutputBytes?: number },
+  ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly output: string }> {
+    const res = this.getResourceOrThrow(resourceId)
+    const timeoutMs = opts?.timeoutMs ?? 60000
+    const fullCmd = opts?.cwd ? `cd ${shellQuote(opts.cwd)} && ${command}` : command
+
+    if (res.kind === 'local') {
+      return new Promise((resolve) => {
+        const shell = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'
+        const shellArgs = process.platform === 'win32'
+          ? ['-NoProfile', '-Command', fullCmd]
+          : ['-c', fullCmd]
+        execFile(shell, shellArgs, { cwd: opts?.cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+          const code = err && typeof (err as { code?: unknown }).code === 'number'
+            ? ((err as { code: number }).code)
+            : err ? 1 : 0
+          const raw = [stdout, stderr].filter(Boolean).join('\n')
+          resolve({
+            exitCode: code,
+            stdout,
+            stderr,
+            output: opts?.maxOutputBytes ? truncateHeadTail(raw, opts.maxOutputBytes) : raw,
+          })
+        })
+      })
+    }
+
+    if (!res.ssh) throw new Error(`SSH config missing on resource ${resourceId}`)
+    const status = await this.checkAlive(resourceId)
+    if (status.state !== 'connected') {
+      throw new Error(`SSH connection "${res.name}" (${resourceId}) is not connected (${status.state}). Open the 连接 (Connections) tab to authenticate once.`)
+    }
+
+    const mode = status.transportMode ?? resolveTransportMode(res.ssh)
+    if (mode === 'win_relay') {
+      const relay = this.getRelay(resourceId)
+      if (!relay) throw new Error(`Win SSH relay unavailable for ${resourceId}`)
+      const out = await relay.exec(fullCmd, timeoutMs)
+      return {
+        exitCode: out.exitCode,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        output: opts?.maxOutputBytes ? truncateHeadTail(out.stdout, opts.maxOutputBytes) : out.stdout,
+      }
+    }
+
+    const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
+    const args = buildMuxExecArgs(res.ssh, sshSocket, { command: fullCmd })
+    const out = await runCommandBinary(mode, args, undefined, timeoutMs)
+    const stdout = out.stdout.toString('utf8')
+    const stderr = out.stderr.toString('utf8')
+    const combined = [stdout, stderr].filter(Boolean).join('\n')
+    return {
+      exitCode: out.exitCode,
+      stdout,
+      stderr,
+      output: opts?.maxOutputBytes ? truncateHeadTail(combined, opts.maxOutputBytes) : combined,
+    }
+  }
+
+  async transfer(
+    resourceId: string,
+    opts: { readonly direction: 'upload' | 'download'; readonly localPath: string; readonly remotePath: string },
+  ): Promise<{ readonly ok: true; readonly bytes?: number; readonly method: string }> {
+    const res = this.getResourceOrThrow(resourceId)
+    if (res.kind !== 'ssh' || !res.ssh) throw new Error(`Transfer requires an SSH resource (${resourceId})`)
+    const status = await this.checkAlive(resourceId)
+    if (status.state !== 'connected') {
+      throw new Error(`SSH connection "${res.name}" is not connected. Authenticate once in the 连接 tab.`)
+    }
+    const mode = status.transportMode ?? resolveTransportMode(res.ssh)
+
+    if (opts.direction === 'upload') {
+      const st = statSync(opts.localPath)
+      if (st.isDirectory()) {
+        if (mode === 'win_relay') {
+          // Tar to temp buffer or stream via tar -> base64 over relay
+          const tarBuf = execFileSync('tar', ['-czf', '-', '-C', opts.localPath, '.'], { maxBuffer: 32 * 1024 * 1024 })
+          const b64 = tarBuf.toString('base64')
+          const cmd = `mkdir -p ${shellQuote(opts.remotePath)} && printf %s ${shellQuote(b64)} | base64 -d | tar xzf - -C ${shellQuote(opts.remotePath)}`
+          const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
+          if (r.exitCode !== 0) throw new Error(`Remote tar extract failed: ${r.output}`)
+          return { ok: true, bytes: tarBuf.byteLength, method: 'relay-tar-pipe' }
+        }
+        const tarBuf = execFileSync('tar', ['-czf', '-', '-C', opts.localPath, '.'], { maxBuffer: 64 * 1024 * 1024 })
+        const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
+        const remoteCmd = `mkdir -p ${shellQuote(opts.remotePath)} && tar xzf - -C ${shellQuote(opts.remotePath)}`
+        const args = buildMuxExecArgs(res.ssh, sshSocket, { command: remoteCmd })
+        const r = await runCommandBinary(mode, args, tarBuf, 120000)
+        if (r.exitCode !== 0) throw new Error(`SSH directory upload failed: ${r.stderr.toString('utf8')}`)
+        return { ok: true, bytes: tarBuf.byteLength, method: `${mode}-tar-pipe` }
+      }
+
+      const fileBuf = readFileSync(opts.localPath)
+      if (mode === 'win_relay') {
+        const b64 = fileBuf.toString('base64')
+        const cmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && printf %s ${shellQuote(b64)} | base64 -d > ${shellQuote(opts.remotePath)}`
+        const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
+        if (r.exitCode !== 0) throw new Error(`Remote file write failed: ${r.output}`)
+        return { ok: true, bytes: fileBuf.byteLength, method: 'relay-base64' }
+      }
+      const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
+      const remoteCmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && cat > ${shellQuote(opts.remotePath)}`
+      const args = buildMuxExecArgs(res.ssh, sshSocket, { command: remoteCmd })
+      const r = await runCommandBinary(mode, args, fileBuf, 120000)
+      if (r.exitCode !== 0) throw new Error(`SSH file upload failed: ${r.stderr.toString('utf8')}`)
+      return { ok: true, bytes: fileBuf.byteLength, method: `${mode}-stream` }
+    }
+
+    // Download
+    mkdirSync(dirname(opts.localPath), { recursive: true })
+    if (mode === 'win_relay') {
+      const r = await this.exec(resourceId, `base64 -w 0 ${shellQuote(opts.remotePath)} 2>/dev/null || base64 ${shellQuote(opts.remotePath)}`, { timeoutMs: 120000 })
+      if (r.exitCode !== 0) throw new Error(`Remote file read failed: ${r.output}`)
+      const bytes = Buffer.from(r.stdout.replace(/\s+/g, ''), 'base64')
+      writeFileSync(opts.localPath, bytes)
+      return { ok: true, bytes: bytes.byteLength, method: 'relay-base64' }
+    }
+    const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
+    const args = buildMuxExecArgs(res.ssh, sshSocket, { command: `cat ${shellQuote(opts.remotePath)}` })
+    const r = await runCommandBinary(mode, args, undefined, 120000)
+    if (r.exitCode !== 0) throw new Error(`SSH download failed: ${r.stderr.toString('utf8')}`)
+    writeFileSync(opts.localPath, r.stdout)
+    return { ok: true, bytes: r.stdout.byteLength, method: `${mode}-stream` }
+  }
+
+  async disconnect(resourceId: string): Promise<void> {
+    const res = this.db.getResource(resourceId)
+    if (!res || res.kind === 'local' || !res.ssh) return
+    const relay = this.relays.get(resourceId)
+    if (relay) {
+      this.relays.delete(resourceId)
+      relay.close()
+    }
+    const mode = resolveTransportMode(res.ssh)
+    if (mode !== 'win_relay') {
+      const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
+      const args = buildMuxExecArgs(res.ssh, sshSocket, { control: 'exit' })
+      await runCommandBinary(mode, args, undefined, 5000).catch(() => {})
+    }
+    this.setStatus({
+      resourceId,
+      state: 'disconnected',
+      transportMode: mode,
+      lastCheckedAt: new Date().toISOString(),
+    })
+  }
+
+  closeAll(): void {
+    for (const relay of this.relays.values()) {
+      try { relay.close() } catch {}
+    }
+    this.relays.clear()
+  }
+}

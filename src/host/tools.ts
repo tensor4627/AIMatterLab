@@ -1,0 +1,260 @@
+import type { JobService } from '../jobs/service.ts'
+import type { AimlabEvent, ParamSpec, WorkflowEdge } from '../shared/types.ts'
+import type { SshManager } from '../ssh/transport.ts'
+import type { WorkflowService } from '../workflows/service.ts'
+import { resolveHostService, type DshAgentLike, type DshPluginContext, type DshToolDefinition } from './dsh-types.ts'
+
+export interface HostServicesAccessor {
+  readonly workflows: () => WorkflowService
+  readonly jobs: () => JobService
+  readonly ssh: () => SshManager
+  readonly emit: (ev: AimlabEvent) => void
+}
+
+function resolveSessionContext(ctx: DshPluginContext, agentRaw: unknown): {
+  readonly sessionId: string
+  readonly workspaceRoot: string
+} {
+  const agent = agentRaw as DshAgentLike | undefined
+  const wd = resolveHostService(ctx, 'workingDirectory')
+  const cwd = (agent?.session && wd?.get(agent.session)) || agent?.session?.header?.cwd || process.cwd()
+  const sessionId = agent?.session?.id || 'default-session'
+  return { sessionId, workspaceRoot: cwd }
+}
+
+function renderJson(_args: unknown, value: unknown): Array<{ readonly type: 'text'; readonly text: string }> {
+  return [{ type: 'text', text: JSON.stringify(value) }]
+}
+
+export function registerAimlabTools(ctx: DshPluginContext, services: HostServicesAccessor): () => void {
+  const tools = resolveHostService(ctx, 'tools')
+  if (!tools) return () => {}
+
+  const defs: DshToolDefinition[] = [
+    {
+      name: 'aimlab_workflow',
+      description: 'Manage AIMatterLab scientific calculation workflows (DAG), Tier 1/2 parameters, concrete executable files, and user review annotations.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['get', 'upsert', 'sync_file'] },
+          workflowId: { type: 'string', description: 'Workflow ID (optional for get/upsert).' },
+          nodeId: { type: 'string', description: 'Target node ID (for sync_file).' },
+          title: { type: 'string', description: 'Workflow title (for upsert).' },
+          summary: { type: 'string', description: 'Short workflow description.' },
+          nodes: {
+            type: 'array',
+            description: 'Workflow DAG nodes with Tier 1/2 params and concreteFiles.',
+            items: { type: 'object' },
+          },
+          edges: {
+            type: 'array',
+            description: 'Directed edges connecting fromNodeId/fromPort to toNodeId/toPort.',
+            items: { type: 'object' },
+          },
+          resolveAnnotations: {
+            type: 'boolean',
+            description: 'Set true when this upsert resolves pending user review annotations.',
+          },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output: { schema: { type: 'object' }, render: renderJson },
+      isConcurrencySafe: (args) => (args as { action?: string })?.action === 'get',
+      async execute(rawArgs, exec) {
+        const args = (rawArgs ?? {}) as Record<string, unknown>
+        const { sessionId, workspaceRoot } = resolveSessionContext(ctx, exec.agent)
+        const wfSvc = services.workflows()
+        const action = String(args.action || 'get')
+
+        if (action === 'get') {
+          if (typeof args.workflowId === 'string' && args.workflowId) {
+            return { workflow: wfSvc.getWorkflow(args.workflowId) }
+          }
+          return { workflows: wfSvc.listWorkflows(sessionId) }
+        }
+
+        if (action === 'sync_file') {
+          if (typeof args.workflowId !== 'string' || !args.workflowId) {
+            throw new Error('workflowId is required for sync_file')
+          }
+          const updated = wfSvc.syncNodeFilesFromDisk(
+            args.workflowId,
+            typeof args.nodeId === 'string' ? args.nodeId : undefined,
+          )
+          services.emit({ type: 'workflow.updated', workflow: updated })
+          return { workflow: updated }
+        }
+
+        if (action === 'upsert') {
+          const nodesRaw = Array.isArray(args.nodes) ? args.nodes : []
+          if (nodesRaw.length === 0) throw new Error('nodes array is required for upsert')
+          const saved = wfSvc.upsertWorkflow({
+            id: typeof args.workflowId === 'string' ? args.workflowId : undefined,
+            sessionId,
+            workspaceRoot,
+            title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : '科学计算流程',
+            summary: typeof args.summary === 'string' ? args.summary : undefined,
+            nodes: nodesRaw as ReadonlyArray<{
+              id: string
+              label: string
+              toolId: string
+              toolName: string
+              resourceId?: string
+              command: string
+              inputs?: Array<{ name: string; required?: boolean; format?: string; description?: string }>
+              outputs?: Array<{ name: string; required?: boolean; format?: string; description?: string }>
+              params?: ParamSpec[]
+              concreteFiles?: Array<{
+                id: string
+                label: string
+                relativePath: string
+                format: 'json' | 'key_value' | 'script' | 'text'
+                content?: string
+              }>
+              status?: 'ready' | 'missing_input' | 'needs_env'
+              biasValidation?: { required: boolean; explicitAoti?: boolean }
+              position?: { x: number; y: number }
+            }>,
+            edges: (Array.isArray(args.edges) ? args.edges : []) as WorkflowEdge[],
+            resolveAnnotations: args.resolveAnnotations === true,
+          })
+          services.emit({ type: 'workflow.updated', workflow: saved })
+          return { workflow: saved }
+        }
+
+        throw new Error(`Unsupported aimlab_workflow action: ${action}`)
+      },
+    },
+    {
+      name: 'aimlab_job',
+      description: 'Submit, list, inspect logs/outputs, and control (cancel/retry/ack_error/reconcile) local or cluster (Slurm/LSF/SSH) jobs and DAG workflows.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['submit', 'list', 'inspect', 'control'] },
+          kind: { type: 'string', enum: ['workflow', 'single', 'custom'] },
+          workflowId: { type: 'string' },
+          jobId: { type: 'string' },
+          nodeId: { type: 'string' },
+          resourceId: { type: 'string' },
+          title: { type: 'string' },
+          command: { type: 'string' },
+          workDir: { type: 'string' },
+          tailLines: { type: 'integer' },
+          controlAction: { type: 'string', enum: ['cancel', 'ack_error', 'retry', 'reconcile'] },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output: { schema: { type: 'object' }, render: renderJson },
+      isConcurrencySafe: (args) => {
+        const a = (args as { action?: string })?.action
+        return a === 'list' || a === 'inspect'
+      },
+      async execute(rawArgs, exec) {
+        const args = (rawArgs ?? {}) as Record<string, unknown>
+        const { sessionId } = resolveSessionContext(ctx, exec.agent)
+        const jobSvc = services.jobs()
+        const action = String(args.action || 'list')
+
+        if (action === 'list') {
+          return { jobs: jobSvc.listJobs() }
+        }
+        if (action === 'submit') {
+          const job = await jobSvc.submitJob({
+            sessionId,
+            kind: (args.kind as 'workflow' | 'single' | 'custom') || (args.workflowId ? 'workflow' : 'single'),
+            workflowId: typeof args.workflowId === 'string' ? args.workflowId : undefined,
+            resourceId: typeof args.resourceId === 'string' ? args.resourceId : undefined,
+            title: typeof args.title === 'string' ? args.title : undefined,
+            command: typeof args.command === 'string' ? args.command : undefined,
+            workDir: typeof args.workDir === 'string' ? args.workDir : undefined,
+          })
+          return { job }
+        }
+        if (action === 'inspect') {
+          if (typeof args.jobId !== 'string' || !args.jobId) throw new Error('jobId is required for inspect')
+          return jobSvc.inspectLogs(
+            args.jobId,
+            typeof args.nodeId === 'string' ? args.nodeId : undefined,
+            typeof args.tailLines === 'number' ? args.tailLines : 200,
+          )
+        }
+        if (action === 'control') {
+          if (typeof args.jobId !== 'string' || !args.jobId) throw new Error('jobId is required for control')
+          const ca = (args.controlAction as 'cancel' | 'ack_error' | 'retry' | 'reconcile') || 'reconcile'
+          const job = await jobSvc.controlJob(
+            args.jobId,
+            ca,
+            typeof args.nodeId === 'string' ? args.nodeId : undefined,
+          )
+          return { job }
+        }
+        throw new Error(`Unsupported aimlab_job action: ${action}`)
+      },
+    },
+    {
+      name: 'aimlab_ssh',
+      description: 'Check SSH compute resource status, execute commands via multiplexed ControlMaster/Relay channel, or transfer files/directories.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['status', 'exec', 'transfer'] },
+          resourceId: { type: 'string', description: 'Target resource ID (e.g. "local" or SSH resource ID).' },
+          command: { type: 'string', description: 'Shell command for action=exec.' },
+          cwd: { type: 'string', description: 'Working directory for action=exec.' },
+          direction: { type: 'string', enum: ['upload', 'download'] },
+          localPath: { type: 'string' },
+          remotePath: { type: 'string' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output: { schema: { type: 'object' }, render: renderJson },
+      isConcurrencySafe: (args) => (args as { action?: string })?.action === 'status',
+      async execute(rawArgs) {
+        const args = (rawArgs ?? {}) as Record<string, unknown>
+        const sshMgr = services.ssh()
+        const action = String(args.action || 'status')
+
+        if (action === 'status') {
+          const resources = sshMgr.db.listResources()
+          const snapshots = await Promise.all(resources.map(async (r) => ({
+            ...r,
+            status: r.kind === 'ssh' ? await sshMgr.checkAlive(r.id).catch(() => sshMgr.getStatus(r.id)) : sshMgr.getStatus(r.id),
+          })))
+          return { resources: snapshots }
+        }
+        const resourceId = typeof args.resourceId === 'string' ? args.resourceId : 'local'
+        if (action === 'exec') {
+          if (typeof args.command !== 'string' || !args.command) throw new Error('command is required for exec')
+          return sshMgr.exec(resourceId, args.command, {
+            cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+            maxOutputBytes: 8192,
+          })
+        }
+        if (action === 'transfer') {
+          if (typeof args.localPath !== 'string' || typeof args.remotePath !== 'string') {
+            throw new Error('localPath and remotePath are required for transfer')
+          }
+          const direction = args.direction === 'download' ? 'download' : 'upload'
+          return sshMgr.transfer(resourceId, {
+            direction,
+            localPath: args.localPath,
+            remotePath: args.remotePath,
+          })
+        }
+        throw new Error(`Unsupported aimlab_ssh action: ${action}`)
+      },
+    },
+  ]
+
+  const disposers = defs.map((def) => tools.register(def))
+  return () => {
+    for (const d of disposers) {
+      try { d() } catch {}
+    }
+  }
+}

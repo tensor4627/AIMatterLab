@@ -1,0 +1,4 @@
+- insert:
+    - id: aimatterlab-host
+      name: aimatterlab
+      inject: [commands]

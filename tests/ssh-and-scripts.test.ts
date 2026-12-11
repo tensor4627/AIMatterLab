@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  buildBatchedDagSubmitCommand,
+  buildBatchedPollCommand,
+  buildRunWrapperScript,
+  parseBatchedPollOutput,
+} from '../src/jobs/scripts.ts'
+import type { JobNodeState, SshConfig } from '../src/shared/types.ts'
+import {
+  buildControlMasterArgs,
+  buildMuxExecArgs,
+  resolveTransportMode,
+  truncateHeadTail,
+} from '../src/ssh/transport.ts'
+import { buildWinSshArgs } from '../src/ssh/win-relay.ts'
+
+const SAMPLE_SSH: SshConfig = {
+  host: 'cluster.nju.edu.cn',
+  port: 22,
+  username: 'researcher',
+  authMode: 'interactive_2fa',
+  proxyJump: 'bastion@jump.nju.edu.cn:22',
+  remoteWorkspaceRoot: '/home/researcher/work',
+}
+
+test('SSH transport resolves ControlMaster on POSIX/WSL and win_relay on pure Windows', () => {
+  assert.equal(resolveTransportMode(SAMPLE_SSH, 'linux', false), 'controlmaster')
+  assert.equal(resolveTransportMode(SAMPLE_SSH, 'darwin', false), 'controlmaster')
+  assert.equal(resolveTransportMode(SAMPLE_SSH, 'win32', true), 'wsl_controlmaster')
+  assert.equal(resolveTransportMode(SAMPLE_SSH, 'win32', false), 'win_relay')
+
+  const cmArgs = buildControlMasterArgs(SAMPLE_SSH, '/tmp/aml.sock')
+  assert.ok(cmArgs.includes('-M'))
+  assert.ok(cmArgs.includes('ControlMaster=yes'))
+  assert.ok(cmArgs.includes('BatchMode=no'))
+  assert.ok(cmArgs.includes('-J'))
+
+  const muxArgs = buildMuxExecArgs(SAMPLE_SSH, '/tmp/aml.sock', { command: 'squeue' })
+  assert.ok(muxArgs.includes('BatchMode=yes'))
+  assert.ok(muxArgs.includes('ControlMaster=no'))
+  assert.equal(muxArgs[muxArgs.length - 1], 'squeue')
+
+  const winArgs = buildWinSshArgs({ ...SAMPLE_SSH, authMode: 'key', identityFile: 'C:\\keys\\id_ed25519' })
+  assert.ok(winArgs.includes('BatchMode=yes'))
+  assert.ok(winArgs.includes('-i'))
+})
+
+test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit trap + AOTI gate', () => {
+  const wrapper = buildRunWrapperScript({
+    attemptId: 'att-123',
+    command: 'gpu-sampling',
+    envActivate: 'conda activate pygas',
+    biasValidation: { required: true, explicitAoti: true },
+  })
+  assert.match(wrapper, /trap aimlab_write_exit EXIT/)
+  assert.match(wrapper, /\.aimlab-exit\.json/)
+  assert.match(wrapper, /no fallback allowed/i)
+
+  const slurmCmd = buildBatchedDagSubmitCommand('slurm', [
+    { nodeId: 'n1', workDir: '/work/n1', scriptName: 'job.slurm', parentNodeIds: [] },
+    { nodeId: 'n2', workDir: '/work/n2', scriptName: 'job.slurm', parentNodeIds: ['n1'] },
+  ])
+  assert.match(slurmCmd, /sbatch --parsable\s+'job\.slurm'/)
+  assert.match(slurmCmd, /--dependency=afterok:\$JID_0/)
+
+  const lsfCmd = buildBatchedDagSubmitCommand('lsf', [
+    { nodeId: 'n1', workDir: '/work/n1', scriptName: 'job.lsf', parentNodeIds: [] },
+    { nodeId: 'n2', workDir: '/work/n2', scriptName: 'job.lsf', parentNodeIds: ['n1'] },
+  ])
+  assert.match(lsfCmd, /bsub -w "done\(\$JID_0\)" < 'job\.lsf'/)
+})
+
+test('Batched poll output parser prefers .aimlab-exit.json and parses squeue/sacct', () => {
+  const nodes: JobNodeState[] = [
+    {
+      nodeId: 'job1:n1',
+      label: 'N1',
+      toolId: 'gpumd.md',
+      resourceId: 'c1',
+      scheduler: 'slurm',
+      schedulerJobId: '1001',
+      attemptId: 'att-1',
+      localDir: '/tmp/n1',
+      remoteDir: '/work/n1',
+      status: 'running',
+      paramsSnapshot: [],
+      concreteFiles: [],
+      outputs: [],
+    },
+    {
+      nodeId: 'job1:n2',
+      label: 'N2',
+      toolId: 'pygas.reweight',
+      resourceId: 'c1',
+      scheduler: 'slurm',
+      schedulerJobId: '1002',
+      attemptId: 'att-2',
+      localDir: '/tmp/n2',
+      remoteDir: '/work/n2',
+      status: 'queued',
+      paramsSnapshot: [],
+      concreteFiles: [],
+      outputs: [],
+    },
+  ]
+
+  const pollCmd = buildBatchedPollCommand('slurm', [
+    { nodeId: 'job1:n1', schedulerJobId: '1001', workDir: '/work/n1' },
+    { nodeId: 'job1:n2', schedulerJobId: '1002', workDir: '/work/n2' },
+  ])
+  assert.match(pollCmd, /squeue -h -j 1001,1002/)
+
+  const fakeOut = [
+    '===SQUEUE===',
+    '1002|PENDING',
+    '===SACCT===',
+    '1001|COMPLETED|0:0',
+    '===EXITS===',
+    'job1:n1|{"attemptId":"att-1","exitCode":0,"startedAt":"2026-12-11T00:00:00Z","finishedAt":"2026-12-11T00:01:00Z"}',
+  ].join('\n')
+
+  const parsed = parseBatchedPollOutput('slurm', fakeOut, nodes)
+  assert.equal(parsed.get('job1:n1')?.status, 'completed')
+  assert.equal(parsed.get('job1:n1')?.exitCode, 0)
+  assert.equal(parsed.get('job1:n2')?.status, 'queued')
+})
+
+test('truncateHeadTail bounds oversized remote command output', () => {
+  const big = 'A'.repeat(6000) + 'B'.repeat(6000)
+  const trimmed = truncateHeadTail(big, 2048)
+  assert.ok(trimmed.length < 2500)
+  assert.match(trimmed, /truncated/i)
+})

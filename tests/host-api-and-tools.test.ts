@@ -1,0 +1,290 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { Readable } from 'node:stream'
+import test from 'node:test'
+import vm from 'node:vm'
+import type {
+  DshCommandDefinition,
+  DshHttpIncomingRequest,
+  DshHttpServerResponse,
+  DshPluginContext,
+  DshSkillProvider,
+  DshToolDefinition,
+} from '../src/host/dsh-types.ts'
+import { apply as applyHost } from '../src/host/index.ts'
+
+function createMockContext() {
+  const commands = new Map<string, DshCommandDefinition>()
+  const tools = new Map<string, DshToolDefinition>()
+  const skillFactories: Array<() => DshSkillProvider> = []
+  const routes: Array<{ kind: string; path: string; handler: (req: any, res: any) => Promise<void> | void }> = []
+  const promptSections: Array<{ name: string; text: unknown }> = []
+  const disposeCallbacks: Array<() => void> = []
+  let authRejection: 401 | 403 | undefined
+
+  const ctx: DshPluginContext = {
+    commands: {
+      register(def) {
+        commands.set(def.name, def)
+        return () => commands.delete(def.name)
+      },
+    },
+    skills: {
+      registerProvider(factory) {
+        skillFactories.push(factory)
+        return () => {}
+      },
+    },
+    tools: {
+      register(def) {
+        tools.set(def.name, def)
+        return () => tools.delete(def.name)
+      },
+    },
+    workingDirectory: {
+      get: (s) => s.header.cwd || process.cwd(),
+    },
+    systemPrompt: {
+      section(def) {
+        promptSections.push(def)
+        return () => {}
+      },
+    },
+    webServer: {
+      register(route) {
+        routes.push(route)
+        return () => {}
+      },
+    },
+    connection: {
+      requestRejection: () => authRejection,
+    },
+    on(_event, fn) {
+      disposeCallbacks.push(fn)
+      return () => {}
+    },
+  }
+
+  return {
+    ctx,
+    commands,
+    tools,
+    skillFactories,
+    routes,
+    promptSections,
+    setAuthRejection: (code?: 401 | 403) => { authRejection = code },
+    dispose: () => { for (const fn of disposeCallbacks) fn() },
+  }
+}
+
+async function invokeHttp(
+  routes: Array<{ path: string; handler: (req: any, res: any) => Promise<void> | void }>,
+  method: string,
+  url: string,
+  body?: unknown,
+) {
+  const prefixRoute = routes.find((r) => url.startsWith(r.path))
+  assert.ok(prefixRoute, `No route mounted for ${url}`)
+  const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : Buffer.alloc(0)
+  const req = Readable.from(payload.length > 0 ? [payload] : []) as unknown as DshHttpIncomingRequest & AsyncIterable<Buffer>
+  Object.assign(req, { method, url, headers: { 'content-type': 'application/json' } })
+
+  let statusCode = 200
+  let outText = ''
+  const headers: Record<string, string> = {}
+  const res: DshHttpServerResponse = {
+    get statusCode() { return statusCode },
+    set statusCode(v: number) { statusCode = v },
+    setHeader(k, v) { headers[k.toLowerCase()] = v },
+    write(chunk) { outText += String(chunk); return true },
+    end(chunk) { if (chunk) outText += String(chunk) },
+  }
+  await prefixRoute.handler(req, res)
+  return { statusCode, headers, body: outText, json: () => JSON.parse(outText) as Record<string, any> }
+}
+
+test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authenticated HTTP+SSE routes', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'aml-host-'))
+  const wsDir = join(tmpDir, 'workspace')
+  const prevDataDir = process.env.AIMLAB_DATA_DIR
+  process.env.AIMLAB_DATA_DIR = join(tmpDir, 'data')
+
+  const mock = createMockContext()
+  try {
+    applyHost(mock.ctx)
+
+    assert.ok(mock.commands.has('aimlab'))
+    assert.deepEqual([...mock.tools.keys()], ['aimlab_workflow', 'aimlab_job', 'aimlab_ssh'])
+    assert.equal(mock.skillFactories.length, 1)
+    assert.equal(mock.promptSections.length, 1)
+
+    // Verify skills load cleanly
+    const skillProvider = mock.skillFactories[0]()
+    const candidates = await skillProvider.list()
+    assert.equal(candidates.length, 6)
+    const gpumdSkill = await skillProvider.get(candidates.find((c) => c.name === 'gpumd')!)
+    assert.match(gpumdSkill.content, /run\.in/)
+
+    // Verify /aimlab command
+    const cmdRes = await mock.commands.get('aimlab')!.handler({
+      commandId: 'c1',
+      agent: undefined,
+      rawInput: 'status',
+      signal: new AbortController().signal,
+    })
+    assert.equal(cmdRes.kind, 'success')
+    assert.match(cmdRes.text!, /AIMatterLab 就绪/)
+
+    // Verify Agent workflow upsert -> concrete file -> HTTP bootstrap -> annotation -> params update
+    const agent = { id: 'a1', session: { id: 'sess-demo', header: { id: 'sess-demo', cwd: wsDir } } }
+    const wfTool = mock.tools.get('aimlab_workflow')!
+    const upserted = (await wfTool.execute({
+      action: 'upsert',
+      workflowId: 'wf-demo',
+      title: 'Test MD',
+      nodes: [
+        {
+          id: 'md1',
+          label: 'MD Run',
+          toolId: 'gpumd.md',
+          toolName: 'GPUMD',
+          command: 'echo ok',
+          params: [
+            {
+              key: 'steps',
+              label: 'Steps',
+              tier: 1,
+              type: 'number',
+              value: 1000,
+              fileRef: 'run_in',
+              binding: { kind: 'line_regex', pattern: '^\\s*run\\s+(\\S+)', format: 'run {{value}}' },
+            },
+          ],
+          concreteFiles: [
+            { id: 'run_in', label: 'run.in', relativePath: 'run.in', format: 'key_value', content: 'run 500\n' },
+          ],
+        },
+      ],
+    }, { callId: 'call1', name: 'aimlab_workflow', arguments: {}, agent, signal: new AbortController().signal })) as { workflow: any }
+
+    assert.equal(upserted.workflow.id, 'wf-demo')
+
+    // HTTP auth rejection
+    mock.setAuthRejection(401)
+    const unauth = await invokeHttp(mock.routes, 'GET', '/aimlab/bootstrap?sessionId=sess-demo')
+    assert.equal(unauth.statusCode, 401)
+    mock.setAuthRejection(undefined)
+
+    // Bootstrap
+    const boot = await invokeHttp(mock.routes, 'GET', '/aimlab/bootstrap?sessionId=sess-demo')
+    assert.equal(boot.statusCode, 200)
+    const bootJson = boot.json()
+    assert.equal(bootJson.workflows.length, 1)
+    assert.equal(bootJson.skills.length, 6)
+
+    // SSE ready event
+    const sse = await invokeHttp(mock.routes, 'GET', '/aimlab/events')
+    assert.equal(sse.statusCode, 200)
+    assert.match(sse.body, /"type":"ready"/)
+
+    // Annotate via HTTP
+    const annRes = await invokeHttp(mock.routes, 'POST', '/aimlab/workflows/annotate', {
+      workflowId: 'wf-demo',
+      scope: 'param',
+      nodeId: 'md1',
+      paramKey: 'steps',
+      text: 'Increase steps to 5000',
+    })
+    assert.equal(annRes.statusCode, 200)
+    assert.equal(annRes.json().workflow.annotations.length, 1)
+
+    // Submit custom local job via aimlab_job tool
+    const jobTool = mock.tools.get('aimlab_job')!
+    const submitted = (await jobTool.execute({
+      action: 'submit',
+      kind: 'custom',
+      title: 'Echo Smoke',
+      resourceId: 'local',
+      command: 'echo AIMLAB_SMOKE_OK',
+    }, { callId: 'call2', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })) as { job: any }
+    assert.equal(submitted.job.status, 'running')
+    await jobTool.execute({
+      action: 'control',
+      jobId: submitted.job.id,
+      controlAction: 'cancel',
+    }, { callId: 'call3', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })
+  } finally {
+    mock.dispose()
+    if (prevDataDir === undefined) delete process.env.AIMLAB_DATA_DIR
+    else process.env.AIMLAB_DATA_DIR = prevDataDir
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH UI slots', () => {
+  const clientPath = resolve('dist/client/client.js')
+  const code = readFileSync(clientPath, 'utf8')
+
+  let loadedPlugin: { id: string; factory: (hostRequire: (id: string) => unknown) => { apply: (ctx: any) => void } } | null = null
+  const sandbox: Record<string, unknown> = {
+    window: {
+      __ModuleLoader__: {
+        load(entry: any) { loadedPlugin = entry },
+      },
+    },
+    globalThis: {},
+    self: {},
+    navigator: { userAgent: 'Mozilla/5.0', platform: 'Win32' },
+  }
+  sandbox.globalThis = sandbox
+  sandbox.self = sandbox.window
+
+  vm.runInNewContext(code, sandbox)
+  assert.ok(loadedPlugin, 'Client bundle did not register with __ModuleLoader__.load')
+  assert.equal((loadedPlugin as any).id, 'aimatterlab')
+
+  const mockReact = {
+    Fragment: Symbol('Fragment'),
+    createElement: (...args: unknown[]) => args,
+    useState: (v: unknown) => [typeof v === 'function' ? (v as () => unknown)() : v, () => {}],
+    useEffect: () => {},
+    useMemo: (f: () => unknown) => f(),
+    useRef: (v: unknown) => ({ current: v }),
+    useCallback: (f: unknown) => f,
+  }
+  const mod = (loadedPlugin as any).factory((id: string) => {
+    if (id === 'react') return mockReact
+    throw new Error(`Unexpected hostRequire(${id})`)
+  })
+
+  const registeredSlots: Array<{ name: string; id?: string; key?: string; label?: string }> = []
+  const disposers: Array<() => void> = []
+  mod.apply({
+    slots: {
+      inject(_name: string, fn: () => () => void) {
+        const d = fn()
+        if (d) disposers.push(d)
+        return () => {}
+      },
+      register(opts: any) {
+        registeredSlots.push({
+          name: opts.name,
+          id: opts.id,
+          key: opts.key,
+          label: typeof opts.label === 'function' ? opts.label() : opts.label,
+        })
+        return () => {}
+      },
+    },
+  })
+
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.panellist' && s.id === 'aimatterlab' && s.label === 'AIMatterLab'))
+  assert.ok(registeredSlots.some((s) => s.name === 'main' && s.key === 'aimatterlab'))
+  assert.ok(registeredSlots.some((s) => s.name === 'plugins.bundle.config' && s.key === 'aimatterlab'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.dock' && s.id === 'aimlab-composer-disclosure'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-flow' && s.label === '流程'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-jobs' && s.label === '作业'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-connections' && s.label === '连接'))
+})

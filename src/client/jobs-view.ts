@@ -1,0 +1,355 @@
+import type { JobNodeState, JobRecord, WorkflowEdge, WorkflowNode } from '../shared/types.ts'
+import {
+  clientApi,
+  getStoreSnapshot,
+  refreshBootstrap,
+  sendPromptToSession,
+  subscribeStore,
+} from './api.ts'
+import { DagCanvas } from './dag-canvas.ts'
+import { formatShortTime, h, React, type ClientContext } from './runtime.ts'
+
+export interface JobsViewProps {
+  readonly ctx: ClientContext
+  readonly sessionId: string
+}
+
+function SvgLineChart(props: {
+  readonly title: string
+  readonly columns: readonly string[]
+  readonly points: ReadonlyArray<readonly number[]>
+}) {
+  const [colIdx, setColIdx] = React.useState(() => (props.columns.length > 1 ? 1 : 0))
+  const w = 520
+  const ht = 160
+  const pad = 24
+  const xs = props.points.map((r) => r[0] ?? 0)
+  const ys = props.points.map((r) => r[colIdx] ?? r[0] ?? 0)
+  const minX = Math.min(...xs)
+  const maxX = Math.max(...xs)
+  const minY = Math.min(...ys)
+  const maxY = Math.max(...ys)
+  const dx = maxX - minX || 1
+  const dy = maxY - minY || 1
+
+  const path = props.points
+    .map((_, i) => {
+      const px = pad + ((xs[i] - minX) / dx) * (w - pad * 2)
+      const py = ht - pad - ((ys[i] - minY) / dy) * (ht - pad * 2)
+      return `${i === 0 ? 'M' : 'L'}${px.toFixed(1)},${py.toFixed(1)}`
+    })
+    .join(' ')
+
+  return h(
+    'div',
+    { className: 'aml-chart-card' },
+    h(
+      'div',
+      { className: 'aml-chart-head' },
+      h('strong', null, `${props.title} (${props.points.length} 点抽样)`),
+      props.columns.length > 1
+        ? h(
+            'select',
+            {
+              className: 'aml-input aml-input-sm',
+              value: String(colIdx),
+              onChange: (e: { target: HTMLSelectElement }) => setColIdx(Number(e.target.value)),
+            },
+            props.columns.map((c, idx) => (idx === 0 ? null : h('option', { key: c, value: String(idx) }, c))),
+          )
+        : null,
+    ),
+    h(
+      'svg',
+      { className: 'aml-chart-svg', viewBox: `0 0 ${w} ${ht}` },
+      h('line', { x1: pad, y1: ht - pad, x2: w - pad, y2: ht - pad, stroke: 'currentColor', opacity: 0.2 }),
+      h('line', { x1: pad, y1: pad, x2: pad, y2: ht - pad, stroke: 'currentColor', opacity: 0.2 }),
+      h('path', { d: path, fill: 'none', stroke: 'var(--aml-accent, #2563eb)', strokeWidth: 2 }),
+      h('text', { x: pad, y: 14, fontSize: 10, fill: 'currentColor', opacity: 0.7 }, `max ${maxY.toPrecision(4)}`),
+      h('text', { x: pad, y: ht - 6, fontSize: 10, fill: 'currentColor', opacity: 0.7 }, `min ${minY.toPrecision(4)}`),
+    ),
+  )
+}
+
+function statusLabel(job: JobRecord): string {
+  if (job.status === 'completed') return job.needsAttention ? '已完成 · 未查看' : '已完成'
+  if (job.status === 'failed') return job.errorHandled ? '异常 · 已处理' : '异常 · 待介入'
+  if (job.status === 'unknown') return job.errorHandled ? '状态未知 · 已处理' : '状态未知 · 待核对'
+  if (job.status === 'running') return '运行中'
+  if (job.status === 'queued') return '排队中'
+  if (job.status === 'submitting') return '提交中'
+  if (job.status === 'cancelled') return '已取消'
+  return '等待中'
+}
+
+export function JobsView({ ctx, sessionId }: JobsViewProps) {
+  const [snap, setSnap] = React.useState(getStoreSnapshot)
+  const [selectedJobId, setSelectedJobId] = React.useState<string>('')
+  const [selectedNodeId, setSelectedNodeId] = React.useState<string>('')
+  const [logs, setLogs] = React.useState<{ stdout: string; stderr: string; files: string[] } | null>(null)
+  const [loadingLogs, setLoadingLogs] = React.useState(false)
+  const [plotData, setPlotData] = React.useState<{ fileName: string; columns: string[]; points: number[][] } | null>(null)
+  const [notice, setNotice] = React.useState<string | null>(null)
+
+  React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot()), sessionId), [sessionId])
+
+  const selectedJob = React.useMemo(
+    () => snap.jobs.find((j) => j.id === selectedJobId) ?? snap.jobs[0] ?? null,
+    [snap.jobs, selectedJobId],
+  )
+
+  const selectedNode: JobNodeState | null = React.useMemo(() => {
+    if (!selectedJob) return null
+    return selectedJob.nodes.find((n) => n.nodeId === selectedNodeId) ?? selectedJob.nodes[0] ?? null
+  }, [selectedJob, selectedNodeId])
+
+  const linkedWorkflow = React.useMemo(() => {
+    if (!selectedJob?.workflowId) return null
+    return snap.workflows.find((w) => w.id === selectedJob.workflowId) ?? null
+  }, [snap.workflows, selectedJob])
+
+  const loadLogs = async (jobId: string, nodeId?: string) => {
+    setLoadingLogs(true)
+    try {
+      const res = await clientApi.inspectJobLogs(jobId, nodeId, 200)
+      setLogs(res)
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoadingLogs(false)
+    }
+  }
+
+  React.useEffect(() => {
+    if (!selectedJob) return
+    setPlotData(null)
+    void loadLogs(selectedJob.id, selectedNode?.nodeId)
+  }, [selectedJob?.id, selectedNode?.nodeId])
+
+  const handleSelectJob = async (job: JobRecord) => {
+    setSelectedJobId(job.id)
+    setSelectedNodeId(job.nodes[0]?.nodeId ?? '')
+    if (job.needsAttention && (job.status === 'completed' || !job.lastViewedAt)) {
+      await clientApi.markJobViewed(job.id).catch(() => {})
+    }
+  }
+
+  const handleAskAgentDiagnose = async (job: JobRecord, node?: JobNodeState | null) => {
+    const target = node ? `节点「${node.label}」` : `作业「${job.title}」`
+    const sent = await sendPromptToSession(
+      ctx,
+      sessionId,
+      `请诊断修复异常作业 ${job.id}（${target}，状态=${job.status}，资源=${job.resourceId}）。\n异常摘要：${node?.errorSummary || job.errorSummary || '请先调用 aimlab_job(action="inspect", jobId="' + job.id + '") 查看日志与产物。'}`,
+    )
+    setNotice(sent ? '已将异常诊断请求发送至当前会话 Agent' : '请在下方对话栏向 Agent 描述此作业异常')
+  }
+
+  const dagGraphData = React.useMemo(() => {
+    if (!selectedJob || selectedJob.kind !== 'workflow') return null
+    const wfNodes: WorkflowNode[] = selectedJob.nodes.map((jn) => {
+      const wfNode = linkedWorkflow?.nodes.find((wn) => wn.id === jn.nodeId)
+      return {
+        id: jn.nodeId,
+        label: jn.label,
+        toolId: jn.toolId,
+        toolName: wfNode?.toolName || jn.toolId,
+        resourceId: jn.resourceId,
+        command: wfNode?.command || '',
+        inputs: wfNode?.inputs ?? [],
+        outputs: wfNode?.outputs ?? [],
+        params: jn.paramsSnapshot,
+        concreteFiles: jn.concreteFiles,
+        status: 'ready',
+      }
+    })
+    const wfEdges: WorkflowEdge[] = linkedWorkflow
+      ? [...linkedWorkflow.edges]
+      : wfNodes.slice(1).map((n, idx) => ({
+          id: `e-${idx}`,
+          fromNodeId: wfNodes[idx].id,
+          fromPort: 'out',
+          toNodeId: n.id,
+          toPort: 'in',
+        }))
+    return { nodes: wfNodes, edges: wfEdges }
+  }, [selectedJob, linkedWorkflow])
+
+  if (snap.jobs.length === 0) {
+    return h(
+      'div',
+      { className: 'aml-empty-state' },
+      h('h3', null, '暂无已提交的作业'),
+      h('p', { className: 'aml-muted' }, '在「流程」页签点击提交运行，或在对话中委托 Agent 提交本地/集群任务。'),
+      h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void refreshBootstrap(sessionId) }, '刷新'),
+    )
+  }
+
+  return h(
+    'div',
+    { className: 'aml-jobs-shell' },
+    // Leftmost global 3-tier sorted job list
+    h(
+      'aside',
+      { className: 'aml-rail aml-jobs-rail' },
+      h(
+        'div',
+        { className: 'aml-rail-header' },
+        h('div', { className: 'aml-rail-title' }, '全局作业队列'),
+        h('div', { className: 'aml-muted' }, `共 ${snap.jobs.length} 项 · 未读/异常置顶`),
+      ),
+      h(
+        'div',
+        { className: 'aml-rail-list' },
+        snap.jobs.map((job) => {
+          const active = job.id === selectedJob?.id
+          const isAlert = job.needsAttention && (job.status === 'failed' || job.status === 'unknown')
+          const isUnreadDone = job.needsAttention && job.status === 'completed'
+          return h(
+            'button',
+            {
+              key: job.id,
+              type: 'button',
+              className: `aml-job-item${active ? ' is-selected' : ''}${isAlert ? ' is-alert' : isUnreadDone ? ' is-unread' : ''}`,
+              onClick: () => void handleSelectJob(job),
+            },
+            h(
+              'div',
+              { className: 'aml-job-item-top' },
+              h('span', { className: `aml-dot aml-dot-${job.status === 'completed' ? 'done' : job.status === 'failed' || job.status === 'unknown' ? 'error' : job.status === 'running' || job.status === 'queued' ? 'active' : 'pending'}` }),
+              h('strong', { className: 'aml-job-title' }, job.title),
+            ),
+            h(
+              'div',
+              { className: 'aml-job-item-meta' },
+              h('span', null, statusLabel(job)),
+              h('span', null, `${job.resourceId} · ${formatShortTime(job.submittedAt)}`),
+            ),
+          )
+        }),
+      ),
+    ),
+
+    // Main detail pane
+    selectedJob
+      ? h(
+          'div',
+          { className: 'aml-jobs-main' },
+          notice ? h('div', { className: 'aml-notice' }, notice, h('button', { type: 'button', className: 'aml-btn-link', onClick: () => setNotice(null) }, '×')) : null,
+          h(
+            'header',
+            { className: 'aml-job-header' },
+            h(
+              'div',
+              null,
+              h('h2', { className: 'aml-h2' }, selectedJob.title),
+              h(
+                'div',
+                { className: 'aml-muted' },
+                `ID: ${selectedJob.id} · 类型: ${selectedJob.kind} · 资源: ${selectedJob.resourceId} (${selectedJob.scheduler}) · 提交于 ${formatShortTime(selectedJob.submittedAt)} · 最近观测 ${formatShortTime(selectedJob.lastObservedAt)}`,
+              ),
+            ),
+            h(
+              'div',
+              { className: 'aml-job-actions' },
+              h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void loadLogs(selectedJob.id, selectedNode?.nodeId) }, loadingLogs ? '刷新中...' : '刷新日志'),
+              (selectedJob.status === 'running' || selectedJob.status === 'queued' || selectedJob.status === 'submitting')
+                ? h('button', { type: 'button', className: 'aml-btn aml-btn-danger', onClick: () => void clientApi.controlJob(selectedJob.id, 'cancel') }, '取消作业')
+                : null,
+              selectedJob.status === 'unknown'
+                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'reconcile') }, '核对状态 (不重提)')
+                : null,
+              (selectedJob.status === 'failed' || selectedJob.status === 'unknown')
+                ? h(
+                    React.Fragment,
+                    null,
+                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'ack_error') }, '标记已处理'),
+                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'retry', selectedNode?.nodeId) }, '重试该节点'),
+                    h('button', { type: 'button', className: 'aml-btn aml-btn-primary', onClick: () => void handleAskAgentDiagnose(selectedJob, selectedNode) }, '交给 Agent 诊断修复'),
+                  )
+                : null,
+            ),
+          ),
+
+          selectedJob.errorSummary
+            ? h('div', { className: 'aml-alert-banner' }, `异常说明：${selectedJob.errorSummary}`)
+            : null,
+
+          // Workflow DAG status visualization
+          dagGraphData
+            ? h(
+                'div',
+                { className: 'aml-job-dag-box' },
+                h(DagCanvas, {
+                  mode: 'job',
+                  nodes: dagGraphData.nodes,
+                  edges: dagGraphData.edges,
+                  jobNodes: selectedJob.nodes,
+                  selectedNodeId: selectedNode?.nodeId,
+                  onSelectNode: (id: string) => setSelectedNodeId(id),
+                }),
+              )
+            : null,
+
+          // Selected node / single job details + logs + plot preview
+          selectedNode
+            ? h(
+                'div',
+                { className: 'aml-job-detail-grid' },
+                h(
+                  'section',
+                  { className: 'aml-card' },
+                  h(
+                    'div',
+                    { className: 'aml-card-head' },
+                    h('strong', null, `${selectedNode.label} · 执行回执`),
+                    h('span', { className: 'aml-tag' }, selectedNode.schedulerJobId ? `#${selectedNode.schedulerJobId}` : selectedNode.status),
+                  ),
+                  h('div', { className: 'aml-kv' }, `工作目录: ${selectedNode.remoteDir || selectedNode.localDir}`),
+                  h('div', { className: 'aml-kv' }, `状态: ${selectedNode.status}${selectedNode.exitCode !== undefined && selectedNode.exitCode !== null ? ` (exit ${selectedNode.exitCode})` : ''}`),
+                  h('div', { className: 'aml-subhead' }, '标准输出 (stdout 尾部)'),
+                  h('pre', { className: 'aml-log-pre' }, logs?.stdout || '(暂无输出)'),
+                  logs?.stderr ? h('div', { className: 'aml-subhead' }, '标准错误 (stderr)') : null,
+                  logs?.stderr ? h('pre', { className: 'aml-log-pre is-err' }, logs.stderr) : null,
+                ),
+                h(
+                  'section',
+                  { className: 'aml-card' },
+                  h('div', { className: 'aml-card-head' }, h('strong', null, '产物文件与科学曲线预览')),
+                  logs && logs.files.length > 0
+                    ? h(
+                        'div',
+                        { className: 'aml-file-list' },
+                        logs.files.map((f) => {
+                          const plottable = /\.(out|txt|csv|tsv|dat|log)$/i.test(f) && f !== 'stderr.log' && f !== 'stdout.log'
+                          return h(
+                            'div',
+                            { key: f, className: 'aml-file-row' },
+                            h('span', { className: 'aml-mono' }, f),
+                            plottable
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'aml-btn-link',
+                                    onClick: () =>
+                                      void clientApi.sampleJobPlot(selectedJob.id, f, selectedNode.nodeId)
+                                        .then(setPlotData)
+                                        .catch((e) => setNotice(e instanceof Error ? e.message : String(e))),
+                                  },
+                                  '预览曲线',
+                                )
+                              : null,
+                          )
+                        }),
+                      )
+                    : h('div', { className: 'aml-muted' }, '暂无输出文件'),
+                  plotData && plotData.points.length > 0
+                    ? h(SvgLineChart, { title: plotData.fileName, columns: plotData.columns, points: plotData.points })
+                    : null,
+                ),
+              )
+            : null,
+        )
+      : null,
+  )
+}

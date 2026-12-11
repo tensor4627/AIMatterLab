@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.build-client/
+release/
+*.tgz
+*.db
+*.db-wal
+*.db-shm
+.aimatterlab/

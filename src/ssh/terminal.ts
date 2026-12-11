@@ -1,0 +1,338 @@
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { AimlabEvent } from '../shared/types.ts'
+import {
+  buildControlMasterArgs,
+  buildMuxExecArgs,
+  getControlSocketPath,
+  resolveTransportMode,
+  type SshManager,
+} from './transport.ts'
+import type { PtyHandle, PtySpawner, WinRelayChannel, WinRelaySession } from './win-relay.ts'
+
+const require = createRequire(import.meta.url)
+
+function tryLoadNodePty(): ((file: string, args: string[], opts: Record<string, unknown>) => PtyHandle) | null {
+  const candidates = [
+    '@lydell/node-pty',
+    join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', '@lydell', 'node-pty'),
+    join(process.cwd(), 'node_modules', '@lydell', 'node-pty'),
+  ]
+  for (const id of candidates) {
+    try {
+      const mod = require(id) as { spawn?: (file: string, args: string[], opts: Record<string, unknown>) => PtyHandle }
+      if (typeof mod?.spawn === 'function') {
+        return mod.spawn.bind(mod)
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null
+}
+
+const POSIX_PTY_SHIM = `
+import os,pty,selectors,sys,fcntl,termios,struct
+cols,rows=int(sys.argv[1]),int(sys.argv[2]);cmd=sys.argv[3:]
+pid,fd=pty.fork()
+if pid==0: os.execvp(cmd[0],cmd)
+fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',rows,cols,0,0))
+sel=selectors.DefaultSelector();os.set_blocking(fd,False);os.set_blocking(0,False)
+sel.register(fd,selectors.EVENT_READ,1);sel.register(0,selectors.EVENT_READ,0)
+while True:
+  for k,_ in sel.select():
+    if k.data==1:
+      try: d=os.read(fd,4096)
+      except OSError: d=b''
+      if not d: _,st=os.waitpid(pid,0);sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1)
+      os.write(1,d)
+    else:
+      d=os.read(0,4096)
+      if not d: break
+      os.write(fd,d)
+`.trim()
+
+function createFallbackPtySpawner(): PtySpawner {
+  const nodePty = tryLoadNodePty()
+  if (nodePty) {
+    return (file, args, opts) => nodePty(file, args, {
+      name: 'xterm-256color',
+      cols: opts.cols,
+      rows: opts.rows,
+      cwd: opts.cwd || process.cwd(),
+      env: { ...process.env, ...opts.env, TERM: 'xterm-256color' },
+      useConptyDll: process.platform === 'win32',
+    })
+  }
+
+  // Fallback without native node-pty: Python pty shim on POSIX, piped child on Windows
+  return (file, args, opts) => {
+    const child = process.platform === 'win32'
+      ? spawn(file, args, { cwd: opts.cwd, env: { ...process.env, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'] })
+      : spawn('python3', ['-u', '-c', POSIX_PTY_SHIM, String(opts.cols), String(opts.rows), file, ...args], {
+          cwd: opts.cwd,
+          env: { ...process.env, ...opts.env, TERM: 'xterm-256color' },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+    return {
+      write: (d) => { try { child.stdin.write(d) } catch {} },
+      resize: () => {},
+      kill: () => { try { child.kill() } catch {} },
+      onData: (cb) => {
+        child.stdout.on('data', (b: Buffer) => cb(b.toString('utf8')))
+        child.stderr.on('data', (b: Buffer) => cb(b.toString('utf8')))
+      },
+      onExit: (cb) => {
+        child.on('close', (code) => cb({ exitCode: code }))
+      },
+    }
+  }
+}
+
+export interface TerminalInfo {
+  readonly termId: string
+  readonly kind: 'local' | 'ssh-login' | 'ssh-shell'
+  readonly resourceId: string
+  readonly title: string
+  readonly buffer: string
+  readonly alive: boolean
+}
+
+interface ActiveTerminal {
+  readonly info: TerminalInfo
+  buffer: string
+  alive: boolean
+  pendingChunk: string
+  flushTimer?: ReturnType<typeof setTimeout>
+  pollTimer?: ReturnType<typeof setInterval>
+  write: (data: string) => void
+  resize: (cols: number, rows: number) => void
+  kill: () => void
+}
+
+export class TerminalPool {
+  private readonly ssh: SshManager
+  private readonly emit: (ev: AimlabEvent) => void
+  private readonly terminals = new Map<string, ActiveTerminal>()
+  private readonly spawnPty: PtySpawner
+
+  constructor(ssh: SshManager, emit: (ev: AimlabEvent) => void) {
+    this.ssh = ssh
+    this.emit = emit
+    this.spawnPty = createFallbackPtySpawner()
+  }
+
+  list(): TerminalInfo[] {
+    return [...this.terminals.values()].map((t) => ({
+      ...t.info,
+      buffer: t.buffer,
+      alive: t.alive,
+    }))
+  }
+
+  private pushOutput(entry: ActiveTerminal, data: string): void {
+    entry.buffer = (entry.buffer + data).slice(-65536)
+    entry.pendingChunk += data
+    if (!entry.flushTimer) {
+      entry.flushTimer = setTimeout(() => {
+        entry.flushTimer = undefined
+        const chunk = entry.pendingChunk
+        entry.pendingChunk = ''
+        if (chunk) {
+          this.emit({ type: 'terminal.data', termId: entry.info.termId, data: chunk })
+        }
+      }, 16)
+    }
+  }
+
+  private finishTerminal(entry: ActiveTerminal, code: number | null): void {
+    if (!entry.alive) return
+    entry.alive = false
+    if (entry.pollTimer) {
+      clearInterval(entry.pollTimer)
+      entry.pollTimer = undefined
+    }
+    if (entry.flushTimer) {
+      clearTimeout(entry.flushTimer)
+      entry.flushTimer = undefined
+    }
+    if (entry.pendingChunk) {
+      this.emit({ type: 'terminal.data', termId: entry.info.termId, data: entry.pendingChunk })
+      entry.pendingChunk = ''
+    }
+    this.emit({ type: 'terminal.exit', termId: entry.info.termId, code })
+  }
+
+  async open(opts: {
+    readonly kind: 'local' | 'ssh-login' | 'ssh-shell'
+    readonly resourceId: string
+    readonly cwd?: string
+    readonly cols?: number
+    readonly rows?: number
+  }): Promise<TerminalInfo> {
+    const termId = `term-${randomUUID().slice(0, 8)}`
+    const cols = opts.cols ?? 100
+    const rows = opts.rows ?? 28
+    const res = this.ssh.getResourceOrThrow(opts.resourceId)
+
+    if (opts.kind === 'local' || res.kind === 'local') {
+      const shell = process.platform === 'win32' ? 'powershell.exe' : (process.env.SHELL || '/bin/bash')
+      const pty = this.spawnPty(shell, [], { cols, rows, cwd: opts.cwd })
+      const entry: ActiveTerminal = {
+        info: { termId, kind: 'local', resourceId: 'local', title: '本机终端', buffer: '', alive: true },
+        buffer: '',
+        alive: true,
+        pendingChunk: '',
+        write: (d) => pty.write(d),
+        resize: (c, r) => pty.resize(c, r),
+        kill: () => pty.kill(),
+      }
+      this.terminals.set(termId, entry)
+      pty.onData((d) => this.pushOutput(entry, d))
+      pty.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
+      return { ...entry.info }
+    }
+
+    if (!res.ssh) throw new Error(`SSH config missing on resource ${res.id}`)
+    const mode = resolveTransportMode(res.ssh)
+
+    if (opts.kind === 'ssh-login') {
+      if (mode === 'win_relay') {
+        let entryRef: ActiveTerminal | null = null
+        const relay: WinRelaySession = this.ssh.startRelaySession(res.id, this.spawnPty, (d) => {
+          if (entryRef) this.pushOutput(entryRef, d)
+        })
+        const entry: ActiveTerminal = {
+          info: { termId, kind: 'ssh-login', resourceId: res.id, title: `登录 · ${res.name}`, buffer: '', alive: true },
+          buffer: '',
+          alive: true,
+          pendingChunk: '',
+          write: (d) => relay.writeAuth(d),
+          resize: (c, r) => relay.resizeAuth(c, r),
+          kill: () => relay.close(),
+        }
+        entryRef = entry
+        this.terminals.set(termId, entry)
+        // Poll handoff lightly after user types Enter
+        entry.pollTimer = setInterval(async () => {
+          if (!entry.alive || relay.isReady()) return
+          const ok = await relay.confirmAuthenticated().catch(() => false)
+          if (ok) {
+            if (entry.pollTimer) { clearInterval(entry.pollTimer); entry.pollTimer = undefined }
+            this.ssh.markAuthenticated(res.id, 'win_relay')
+            this.pushOutput(entry, '\r\n\x1b[32m[AIMatterLab] SSH 登录成功，复用通道已激活！\x1b[0m\r\n')
+          }
+        }, 2500)
+        relay.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
+        return { ...entry.info }
+      }
+
+      // OpenSSH ControlMaster (native or WSL)
+      const { sshSocket } = getControlSocketPath(this.ssh.db.dataDir, res.id, mode)
+      const sshArgs = buildControlMasterArgs(res.ssh, sshSocket)
+      const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
+      const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...sshArgs] : sshArgs
+      this.ssh.markAuthenticating(res.id, mode)
+      const pty = this.spawnPty(bin, fullArgs, { cols, rows })
+      const entry: ActiveTerminal = {
+        info: { termId, kind: 'ssh-login', resourceId: res.id, title: `登录 · ${res.name}`, buffer: '', alive: true },
+        buffer: '',
+        alive: true,
+        pendingChunk: '',
+        write: (d) => pty.write(d),
+        resize: (c, r) => pty.resize(c, r),
+        kill: () => pty.kill(),
+      }
+      this.terminals.set(termId, entry)
+      pty.onData((d) => this.pushOutput(entry, d))
+      entry.pollTimer = setInterval(async () => {
+        if (!entry.alive) return
+        const snap = await this.ssh.checkAlive(res.id).catch(() => null)
+        if (snap?.state === 'connected') {
+          if (entry.pollTimer) { clearInterval(entry.pollTimer); entry.pollTimer = undefined }
+          this.pushOutput(entry, `\r\n\x1b[32m[AIMatterLab] OpenSSH ControlMaster (${mode}) 已建立，可复用！\x1b[0m\r\n`)
+        }
+      }, 1500)
+      pty.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
+      return { ...entry.info }
+    }
+
+    // ssh-shell (reuses already authenticated channel)
+    const status = await this.ssh.checkAlive(res.id)
+    if (status.state !== 'connected') {
+      throw new Error(`请先点击「终端登录」完成 ${res.name} 的认证后再打开复用终端`)
+    }
+    if (mode === 'win_relay') {
+      const relay = this.ssh.getRelay(res.id)
+      if (!relay) throw new Error('Win SSH relay session missing')
+      const ch: WinRelayChannel = await relay.openShell()
+      const entry: ActiveTerminal = {
+        info: { termId, kind: 'ssh-shell', resourceId: res.id, title: `终端 · ${res.name}`, buffer: '', alive: true },
+        buffer: '',
+        alive: true,
+        pendingChunk: '',
+        write: (d) => ch.write(d),
+        resize: (c, r) => ch.resize(c, r),
+        kill: () => ch.kill(),
+      }
+      this.terminals.set(termId, entry)
+      ch.onData((d) => this.pushOutput(entry, d))
+      ch.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
+      return { ...entry.info }
+    }
+
+    const { sshSocket } = getControlSocketPath(this.ssh.db.dataDir, res.id, mode)
+    const muxArgs = buildMuxExecArgs(res.ssh, sshSocket, { tty: true })
+    const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
+    const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...muxArgs] : muxArgs
+    const pty = this.spawnPty(bin, fullArgs, { cols, rows })
+    const entry: ActiveTerminal = {
+      info: { termId, kind: 'ssh-shell', resourceId: res.id, title: `终端 · ${res.name}`, buffer: '', alive: true },
+      buffer: '',
+      alive: true,
+      pendingChunk: '',
+      write: (d) => pty.write(d),
+      resize: (c, r) => pty.resize(c, r),
+      kill: () => pty.kill(),
+    }
+    this.terminals.set(termId, entry)
+    pty.onData((d) => this.pushOutput(entry, d))
+    pty.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
+    return { ...entry.info }
+  }
+
+  writeInput(termId: string, data: string): void {
+    const entry = this.terminals.get(termId)
+    if (!entry || !entry.alive) return
+    entry.write(data)
+  }
+
+  resize(termId: string, cols: number, rows: number): void {
+    const entry = this.terminals.get(termId)
+    if (!entry || !entry.alive) return
+    entry.resize(cols, rows)
+  }
+
+  close(termId: string): void {
+    const entry = this.terminals.get(termId)
+    if (!entry) return
+    entry.kill()
+    this.finishTerminal(entry, null)
+    this.terminals.delete(termId)
+  }
+
+  closeAll(): void {
+    for (const id of [...this.terminals.keys()]) {
+      this.close(id)
+    }
+  }
+}
+
+export function isSshClientAvailable(): boolean {
+  if (process.platform !== 'win32') return true
+  return existsSync('C:\\Windows\\System32\\OpenSSH\\ssh.exe') || existsSync('C:\\Windows\\System32\\wsl.exe')
+}

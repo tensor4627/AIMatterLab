@@ -1,0 +1,174 @@
+import { JobService } from '../jobs/service.ts'
+import type { AimlabEvent } from '../shared/types.ts'
+import { isActiveJobStatus, StateDatabase } from '../storage/db.ts'
+import { TerminalPool } from '../ssh/terminal.ts'
+import { SshManager } from '../ssh/transport.ts'
+import { WorkflowService } from '../workflows/service.ts'
+import { resolveHostService, type DshPluginContext } from './dsh-types.ts'
+import { registerAimlabHttpApi } from './http-api.ts'
+import { createAimlabSkillProvider } from './skill-provider.ts'
+import { registerAimlabTools } from './tools.ts'
+
+export const name = 'aimatterlab-host'
+export const inject = ['commands'] as const
+
+export function apply(ctx: DshPluginContext): void {
+  let db: StateDatabase | null = null
+  let workflows: WorkflowService | null = null
+  let ssh: SshManager | null = null
+  let terminals: TerminalPool | null = null
+  let jobs: JobService | null = null
+
+  const listeners = new Set<(ev: AimlabEvent) => void>()
+  const emit = (ev: AimlabEvent): void => {
+    for (const fn of listeners) {
+      try { fn(ev) } catch {}
+    }
+  }
+  const subscribe = (fn: (ev: AimlabEvent) => void): (() => void) => {
+    listeners.add(fn)
+    return () => { listeners.delete(fn) }
+  }
+
+  const getDb = (): StateDatabase => (db ??= new StateDatabase())
+  const getWorkflows = (): WorkflowService => (workflows ??= new WorkflowService(getDb()))
+  const getSsh = (): SshManager => (ssh ??= new SshManager(getDb(), emit))
+  const getTerminals = (): TerminalPool => (terminals ??= new TerminalPool(getSsh(), emit))
+  const getJobs = (): JobService => {
+    if (!jobs) {
+      jobs = new JobService(getDb(), getSsh(), emit)
+      jobs.startMonitor()
+    }
+    return jobs
+  }
+
+  const disposers: Array<() => void> = []
+
+  const cleanup = (): void => {
+    while (disposers.length > 0) {
+      try { disposers.pop()?.() } catch {}
+    }
+    jobs?.stop()
+    terminals?.closeAll()
+    ssh?.closeAll()
+    db?.close()
+    jobs = null
+    terminals = null
+    ssh = null
+    workflows = null
+    db = null
+    listeners.clear()
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => cleanup)
+  } else if (typeof ctx.on === 'function') {
+    ctx.on('dispose', cleanup)
+  }
+
+  // 1. /aimlab human slash command
+  disposers.push(
+    ctx.commands.register({
+      name: 'aimlab',
+      description: '查看 AIMatterLab 计算流程、计算资源 SSH 连接与作业监视状态。',
+      input: { hint: 'status | resources | jobs | recover | help' },
+      handler: async (invocation) => {
+        const sub = invocation.rawInput.trim().split(/\s+/)[0] || 'status'
+        if (sub === 'help') {
+          return {
+            kind: 'success',
+            text: [
+              '/aimlab status — 查看当前计算资源、未读/运行中作业汇总',
+              '/aimlab resources — 列出已配置的本地与 SSH 计算资源',
+              '/aimlab jobs — 列出全局作业状态（未读置顶）',
+              '/aimlab recover — 立即同步一次活跃作业状态并核对 unknown 任务',
+            ].join('\n'),
+          }
+        }
+        const database = getDb()
+        const jobSvc = getJobs()
+        if (sub === 'recover') {
+          await jobSvc.pollOnce()
+        }
+        const resources = database.listResources()
+        const allJobs = jobSvc.listJobs()
+        if (sub === 'resources') {
+          const lines = resources.map((r) => `- ${r.id} (${r.name}, ${r.kind}/${r.scheduler}) -> ${getSsh().getStatus(r.id).state}`)
+          return { kind: 'success', text: lines.join('\n') || '暂无计算资源' }
+        }
+        if (sub === 'jobs') {
+          const lines = allJobs.slice(0, 15).map((j) => `- [${j.status}${j.needsAttention ? ' · 未读' : ''}] ${j.title} (${j.id} @ ${j.resourceId})`)
+          return { kind: 'success', text: lines.join('\n') || '暂无作业记录' }
+        }
+        const activeCount = allJobs.filter((j) => isActiveJobStatus(j.status)).length
+        const attentionCount = allJobs.filter((j) => j.needsAttention).length
+        return {
+          kind: 'success',
+          text: `AIMatterLab 就绪 | 资源: ${resources.length} | 运行/排队作业: ${activeCount} | 待查看/异常: ${attentionCount}`,
+        }
+      },
+    }),
+  )
+
+  // 2. Scientific bundled skills
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['skills'], (sCtx) => sCtx.skills?.registerProvider(createAimlabSkillProvider))
+  } else {
+    const skills = resolveHostService(ctx, 'skills')
+    if (skills) disposers.push(skills.registerProvider(createAimlabSkillProvider))
+  }
+
+  // 3. Three cohesive Agent tools
+  const toolDeps = { workflows: getWorkflows, jobs: getJobs, ssh: getSsh, emit }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['tools'], (tCtx) => registerAimlabTools(tCtx, toolDeps))
+  } else if (resolveHostService(ctx, 'tools')) {
+    disposers.push(registerAimlabTools(ctx, toolDeps))
+  }
+
+  // 4. Compact systemPrompt summary (~150-250 tokens, preserves KV cache)
+  const mountPrompt = (pCtx: DshPluginContext): (() => void) => {
+    const sp = resolveHostService(pCtx, 'systemPrompt')
+    if (!sp) return () => {}
+    return sp.section({
+      name: 'aimatterlab-context',
+      order: 65,
+      text: ({ agent }) => {
+        const database = getDb()
+        const sessionId = agent?.session?.id
+        const resources = database.listResources().map((r) => `${r.id}(${r.scheduler}:${getSsh().getStatus(r.id).state})`).join(', ')
+        const wfs = sessionId ? database.listWorkflows(sessionId) : []
+        const latestWf = wfs[0]
+        const openAnns = latestWf ? latestWf.annotations.filter((a) => a.status !== 'resolved').length : 0
+        const allJobs = database.listJobs()
+        const active = allJobs.filter((j) => isActiveJobStatus(j.status)).length
+        const unread = allJobs.filter((j) => j.needsAttention).length
+        return [
+          '[AIMatterLab 科学工作流插件]',
+          `可用工具: aimlab_workflow / aimlab_job / aimlab_ssh（需要各引擎参数细节时读取 skill: aimlab-core, gpumd, pygas, pydyn, mlip-training, hpc-schedulers）。`,
+          `计算资源: ${resources || 'local'}`,
+          latestWf ? `当前会话流程图: ${latestWf.title} (${latestWf.id}, 节点=${latestWf.nodes.length}, 待处理批注=${openAnns})` : '当前会话流程图: 暂无',
+          `全局作业: 运行中=${active}, 待查看完成/异常=${unread}`,
+        ].join('\n')
+      },
+    })
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['systemPrompt'], (pCtx) => mountPrompt(pCtx))
+  } else if (resolveHostService(ctx, 'systemPrompt')) {
+    disposers.push(mountPrompt(ctx))
+  }
+
+  // 5. Authenticated HTTP + SSE routes (/aimlab/*)
+  disposers.push(
+    registerAimlabHttpApi(ctx, {
+      db: getDb,
+      workflows: getWorkflows,
+      jobs: getJobs,
+      ssh: getSsh,
+      terminals: getTerminals,
+      subscribe,
+      emit,
+    }),
+  )
+}

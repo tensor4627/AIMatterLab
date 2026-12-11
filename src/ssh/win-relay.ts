@@ -1,0 +1,466 @@
+import { randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, statSync } from 'node:fs'
+import { StringDecoder } from 'node:string_decoder'
+import { deflateSync } from 'node:zlib'
+import type { SshConfig } from '../shared/types.ts'
+
+export interface PtyHandle {
+  write(data: string): void
+  resize(cols: number, rows: number): void
+  kill(): void
+  onData(cb: (data: string) => void): void
+  onExit(cb: (ev: { exitCode: number | null; signal?: number | null }) => void): void
+}
+
+export type PtySpawner = (
+  file: string,
+  args: string[],
+  opts: { cols: number; rows: number; cwd?: string; env?: Record<string, string | undefined> },
+) => PtyHandle
+
+const RELAY_PY = `
+import base64,fcntl,json,os,pty,selectors,signal,struct,sys,termios
+def serve(nonce):
+  sel=selectors.DefaultSelector();chs={};kids={};buf=bytearray();pfx=('__AML_R_'+nonce+'__:').encode();seq=0
+  def send(*m):
+    nonlocal seq;seq+=1
+    sys.stdout.buffer.write(pfx+json.dumps((seq,*m),separators=(',',':')).encode()+b':__AML_E__\\r\\n');sys.stdout.buffer.flush()
+  def send_out(ch,d):
+    for i in range(0,len(d),256): send('data',ch,base64.b64encode(d[i:i+256]).decode())
+  def rsz(fd,c,r): fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',max(2,min(300,r)),max(10,min(500,c)),0,0))
+  def reap():
+    for pid,ch in list(kids.items()):
+      k,st=os.waitpid(pid,os.WNOHANG)
+      if k:
+        del kids[pid];row=chs.get(ch)
+        if row: row['code']=os.WEXITSTATUS(st) if os.WIFEXITED(st) else -os.WTERMSIG(st);fin(ch,row)
+  def fin(ch,row):
+    if row['done'] and row['code'] is not None: del chs[ch];os.close(row['fd']);send('exit',ch,row['code'])
+  def stop(ch,rep=True):
+    row=chs.pop(ch,None)
+    if not row: return
+    if not row['done']: sel.unregister(row['fd']);row['done']=True
+    os.close(row['fd'])
+    if row['pid'] in kids:
+      try: os.killpg(row['pid'],signal.SIGHUP)
+      except OSError: pass
+    if rep: send('exit',ch,row['code'])
+  def open_ch(op,ch,args):
+    reap()
+    if ch in chs or len(chs)>=16: return send('error',ch,'channel_refused')
+    if op=='open':
+      pid,fd=pty.fork()
+      if pid==0:
+        rsz(0,args[0],args[1]);sh=os.environ.get('SHELL') or '/bin/sh'
+        os.execl('/bin/sh','sh','-c',args[2]) if args[2] else os.execl(sh,'-'+os.path.basename(sh))
+    else:
+      rfd,wfd=os.pipe();pid=os.fork()
+      if pid==0:
+        os.close(rfd);os.setsid()
+        with open(os.devnull,'rb') as dn: os.dup2(dn.fileno(),0)
+        os.dup2(wfd,1);os.dup2(wfd,2);os.close(wfd);os.execl('/bin/sh','sh','-c',args[0])
+      os.close(wfd);fd=rfd
+    kids[pid]=ch;os.set_blocking(fd,False)
+    chs[ch]={'pid':pid,'fd':fd,'code':None,'pty':op=='open','pend':bytearray(),'done':False}
+    sel.register(fd,selectors.EVENT_READ,ch);send('opened',ch,pid)
+  os.set_blocking(0,False);sel.register(0,selectors.EVENT_READ,0);send('ready',nonce)
+  while True:
+    for key,_ in sel.select(0.2):
+      if key.data==0:
+        d=os.read(0,4096)
+        if not d: return
+        buf.extend(d)
+        while b'\\n' in buf:
+          ln,_,rest=buf.partition(b'\\n');buf=bytearray(rest);s=ln.strip()
+          if not s: continue
+          op,ch,*args=json.loads(s)
+          if op=='ping': send('pong',ch)
+          elif op in ('open','exec'): open_ch(op,ch,args)
+          elif ch in chs:
+            if op=='close': stop(ch)
+            elif op=='write' and chs[ch]['pty']:
+              chs[ch]['pend'].extend(base64.b64decode(args[0]));sel.modify(chs[ch]['fd'],selectors.EVENT_READ|selectors.EVENT_WRITE,ch)
+            elif op=='resize' and chs[ch]['pty']: rsz(chs[ch]['fd'],*args)
+      else:
+        ch=key.data;row=chs.get(ch)
+        if not row: continue
+        try:
+          if row['pend']:
+            n=os.write(row['fd'],bytes(row['pend']));del row['pend'][:n]
+            if not row['pend']: sel.modify(row['fd'],selectors.EVENT_READ,ch)
+          else:
+            d=os.read(row['fd'],4096)
+            if d: send_out(ch,d)
+            else: sel.unregister(row['fd']);row['done']=True;fin(ch,row)
+        except OSError:
+          sel.unregister(row['fd']);row['done']=True;fin(ch,row)
+    reap()
+serve(sys.argv[1])
+`.trim()
+
+const unstyle = (s: string): string =>
+  s.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+const shellQuote = (s: string): string => "'" + s.replaceAll("'", "'\\''") + "'"
+
+export function resolveWindowsSshExe(): string {
+  const candidates = [
+    'C:\\Windows\\System32\\OpenSSH\\ssh.exe',
+    'C:\\Program Files\\OpenSSH\\ssh.exe',
+  ]
+  for (const c of candidates) {
+    if (existsSync(c)) return c
+  }
+  return 'ssh.exe'
+}
+
+export function buildWinSshArgs(ssh: SshConfig): string[] {
+  const isKey = ssh.authMode === 'key'
+  const args = [
+    '-tt',
+    '-F', 'NUL',
+    '-o', `StrictHostKeyChecking=${isKey ? 'yes' : 'ask'}`,
+    '-o', `BatchMode=${isKey ? 'yes' : 'no'}`,
+    '-o', 'ConnectionAttempts=1',
+    '-o', 'ConnectTimeout=15',
+    '-o', 'ForwardAgent=no',
+    '-o', 'ClearAllForwardings=yes',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=3',
+  ]
+  if (!isKey) {
+    args.push('-o', 'PreferredAuthentications=keyboard-interactive,password,publickey')
+  }
+  if (ssh.proxyJump?.trim()) {
+    args.push('-J', ssh.proxyJump.trim())
+  }
+  if (ssh.identityFile?.trim()) {
+    args.push('-i', ssh.identityFile.trim())
+  }
+  args.push('-l', ssh.username, '-p', String(ssh.port), ssh.host)
+  return args
+}
+
+export interface WinRelayChannel {
+  write(data: string): void
+  resize(cols: number, rows: number): void
+  kill(): void
+  onData(fn: (data: string) => void): void
+  onExit(fn: (ev: { exitCode: number | null }) => void): void
+}
+
+export interface WinRelaySession {
+  writeAuth(data: string): void
+  resizeAuth(cols: number, rows: number): void
+  confirmAuthenticated(): Promise<boolean>
+  isReady(): boolean
+  isClosed(): boolean
+  check(): Promise<void>
+  exec(command: string, timeoutMs?: number): Promise<{ stdout: string; stderr: string; exitCode: number }>
+  openShell(command?: string): Promise<WinRelayChannel>
+  close(): void
+  onExit(fn: (ev: { exitCode: number | null }) => void): void
+}
+
+export function openWinRelay(
+  spawnPty: PtySpawner,
+  ssh: SshConfig,
+  onAuthOutput: (data: string) => void,
+  onLost: (reason: string) => void,
+): WinRelaySession {
+  const sshExe = resolveWindowsSshExe()
+  if (sshExe.includes('\\') && !statSync(sshExe, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Windows OpenSSH client not found at ${sshExe}`)
+  }
+
+  const nonce = randomBytes(16).toString('hex')
+  const proof = `__AML_SHELL_${nonce}__`
+  const probe = `printf '\\n%s\\n' '${proof}'\r`
+  const relayZlib = deflateSync(Buffer.from(RELAY_PY, 'utf8')).toString('base64')
+  const pyCmd = `import base64,zlib;exec(zlib.decompress(base64.b64decode('${relayZlib}')))`
+  const bootstrap = `p=$(command -v python3 || command -v python) && exec "$p" -u -c ${shellQuote(pyCmd)}`
+
+  const term = spawnPty(sshExe, buildWinSshArgs(ssh), { cols: 120, rows: 30 })
+  let phase: 'prompt' | 'authenticated' | 'starting' | 'ready' | 'closed' = 'prompt'
+  let authTail = ''
+  let probeSent = false
+  let handoffResolve: ((ok: boolean) => void) | null = null
+  let relayWait: { resolve: () => void; reject: (err: Error) => void } | null = null
+  let relayCfg: { nonce: string; prefix: string; exitMarker: string; seq: number; tail: string } | null = null
+  let pingWait: { id: string; resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null
+  let serial = 0
+  const exitCallbacks = new Set<(ev: { exitCode: number | null }) => void>()
+
+  const channels = new Map<number, {
+    onOpened: (ch: WinRelayChannel) => void
+    onOpenErr: (err: Error) => void
+    onData?: (data: string) => void
+    onExit?: (ev: { exitCode: number | null }) => void
+    queued: string
+    decoder: StringDecoder
+    ended: boolean
+    handle: WinRelayChannel
+  }>()
+
+  const sendFrame = (msg: unknown[]): void => {
+    if (phase === 'closed') throw new Error('Win SSH relay closed')
+    term.write(JSON.stringify(msg) + '\n')
+  }
+
+  const failAll = (reason: string): void => {
+    if (phase === 'closed') return
+    phase = 'closed'
+    handoffResolve?.(false)
+    handoffResolve = null
+    relayWait?.reject(new Error(reason))
+    relayWait = null
+    if (pingWait) {
+      clearTimeout(pingWait.timer)
+      pingWait.reject(new Error(reason))
+      pingWait = null
+    }
+    for (const ch of channels.values()) {
+      if (!ch.ended) {
+        ch.ended = true
+        ch.onOpenErr(new Error(reason))
+        ch.onExit?.({ exitCode: null })
+      }
+    }
+    channels.clear()
+    onLost(reason)
+  }
+
+  const dispatch = (msg: unknown[]): void => {
+    const [type, id, val] = msg as [string, unknown, unknown]
+    if (type === 'pong') {
+      if (pingWait && pingWait.id === id) {
+        clearTimeout(pingWait.timer)
+        pingWait.resolve()
+        pingWait = null
+      }
+      return
+    }
+    const ch = channels.get(Number(id))
+    if (!ch) return
+    if (type === 'opened') {
+      ch.onOpened(ch.handle)
+    } else if (type === 'data' && typeof val === 'string') {
+      const text = ch.decoder.write(Buffer.from(val, 'base64'))
+      if (ch.onData) ch.onData(text)
+      else ch.queued += text
+    } else if (type === 'exit') {
+      if (ch.ended) return
+      ch.ended = true
+      channels.delete(Number(id))
+      const tail = ch.decoder.end()
+      if (tail) {
+        if (ch.onData) ch.onData(tail)
+        else ch.queued += tail
+      }
+      ch.onExit?.({ exitCode: typeof val === 'number' ? val : null })
+    } else if (type === 'error') {
+      ch.ended = true
+      channels.delete(Number(id))
+      ch.onOpenErr(new Error(String(val)))
+      ch.onExit?.({ exitCode: null })
+    }
+  }
+
+  const processRelayData = (raw: string): void => {
+    if (!relayCfg) return
+    let buf = unstyle(relayCfg.tail + raw)
+    for (;;) {
+      const start = buf.indexOf(relayCfg.prefix)
+      const exitAt = buf.indexOf(relayCfg.exitMarker)
+      if (exitAt >= 0 && (start < 0 || exitAt < start)) {
+        failAll('ssh_relay_exited')
+        return
+      }
+      if (start < 0) {
+        relayCfg.tail = buf.slice(-relayCfg.exitMarker.length)
+        return
+      }
+      const payloadAt = start + relayCfg.prefix.length
+      const endAt = buf.indexOf(':__AML_E__', payloadAt)
+      if (endAt < 0) {
+        relayCfg.tail = buf.slice(start)
+        return
+      }
+      const parsed = JSON.parse(buf.slice(payloadAt, endAt).replace(/[\r\n]/g, '')) as [number, ...unknown[]]
+      buf = buf.slice(endAt + ':__AML_E__'.length)
+      const [seq, ...rest] = parsed
+      if (seq <= relayCfg.seq) continue
+      relayCfg.seq = seq
+      if (phase === 'starting' && rest[0] === 'ready' && rest[1] === relayCfg.nonce) {
+        phase = 'ready'
+        relayWait?.resolve()
+        relayWait = null
+      } else {
+        dispatch(rest)
+      }
+    }
+  }
+
+  term.onData((data) => {
+    if (phase === 'closed') return
+    if (phase === 'prompt') {
+      onAuthOutput(data)
+      authTail = (authTail + data).slice(-8192)
+      if (probeSent && unstyle(authTail).replace(/[\r\n]/g, '').includes(proof)) {
+        phase = 'authenticated'
+        authTail = ''
+        handoffResolve?.(true)
+        handoffResolve = null
+      }
+      return
+    }
+    if (relayCfg) processRelayData(data)
+  })
+
+  term.onExit((ev) => {
+    failAll('ssh_connection_closed')
+    for (const cb of exitCallbacks) cb({ exitCode: ev.exitCode })
+    exitCallbacks.clear()
+  })
+
+  const ensureRelay = async (): Promise<void> => {
+    if (phase === 'ready') return
+    if (phase === 'prompt' || phase === 'closed') throw new Error('SSH authentication required')
+    if (relayWait) {
+      return new Promise((resolve, reject) => {
+        const prev = relayWait!
+        relayWait = {
+          resolve: () => { prev.resolve(); resolve() },
+          reject: (e) => { prev.reject(e); reject(e) },
+        }
+      })
+    }
+    const rNonce = randomBytes(16).toString('hex')
+    relayCfg = {
+      nonce: rNonce,
+      prefix: `__AML_R_${rNonce}__:`,
+      exitMarker: `__AML_E_${rNonce}__`,
+      seq: 0,
+      tail: '',
+    }
+    phase = 'starting'
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (phase === 'starting') {
+          phase = 'authenticated'
+          relayCfg = null
+          reject(new Error('Timed out starting remote SSH relay'))
+        }
+      }, 15000)
+      relayWait = {
+        resolve: () => { clearTimeout(timer); resolve() },
+        reject: (err) => { clearTimeout(timer); reject(err) },
+      }
+      term.resize(500, 30)
+      term.write(`/bin/sh -c ${shellQuote(bootstrap + ' ' + rNonce)}; printf '\\n%s\\n' '${relayCfg!.exitMarker}'\r`)
+    })
+  }
+
+  const openChannel = async (ptyMode: boolean, command?: string): Promise<WinRelayChannel> => {
+    await ensureRelay()
+    const id = ++serial
+    return new Promise<WinRelayChannel>((resolve, reject) => {
+      const handle: WinRelayChannel = {
+        write: (data) => {
+          const buf = Buffer.from(data, 'utf8')
+          for (let i = 0; i < buf.length; i += 8192) {
+            sendFrame(['write', id, buf.subarray(i, i + 8192).toString('base64')])
+          }
+        },
+        resize: (cols, rows) => sendFrame(['resize', id, cols, rows]),
+        kill: () => sendFrame(['close', id]),
+        onData: (fn) => {
+          const entry = channels.get(id)
+          if (!entry) return
+          entry.onData = fn
+          if (entry.queued) {
+            fn(entry.queued)
+            entry.queued = ''
+          }
+        },
+        onExit: (fn) => {
+          const entry = channels.get(id)
+          if (!entry) { fn({ exitCode: null }); return }
+          entry.onExit = fn
+        },
+      }
+      channels.set(id, {
+        onOpened: resolve,
+        onOpenErr: reject,
+        queued: '',
+        decoder: new StringDecoder('utf8'),
+        ended: false,
+        handle,
+      })
+      sendFrame(ptyMode ? ['open', id, 120, 30, command ?? null] : ['exec', id, command ?? ''])
+    })
+  }
+
+  return {
+    writeAuth: (data) => {
+      if (phase === 'prompt') term.write(data)
+    },
+    resizeAuth: (cols, rows) => {
+      if (phase === 'prompt') term.resize(cols, rows)
+    },
+    isReady: () => phase === 'authenticated' || phase === 'starting' || phase === 'ready',
+    isClosed: () => phase === 'closed',
+    async confirmAuthenticated() {
+      if (phase === 'closed') return false
+      if (phase !== 'prompt') return true
+      probeSent = true
+      return new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          handoffResolve = null
+          resolve(false)
+        }, 4500)
+        handoffResolve = (ok) => {
+          clearTimeout(timer)
+          resolve(ok)
+        }
+        term.write(probe)
+      })
+    },
+    async check() {
+      if (phase === 'closed' || phase === 'prompt') throw new Error('Not authenticated')
+      if (phase !== 'ready') return
+      const id = randomUUID()
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pingWait = null
+          reject(new Error('SSH relay ping timeout'))
+        }, 5000)
+        pingWait = { id, resolve, reject, timer }
+        sendFrame(['ping', id])
+      })
+    },
+    async exec(command, timeoutMs = 60000) {
+      const ch = await openChannel(false, command)
+      return new Promise((resolve, reject) => {
+        let out = ''
+        const timer = setTimeout(() => {
+          ch.kill()
+          reject(new Error(`Remote command timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+        ch.onData((d) => { out += d })
+        ch.onExit((ev) => {
+          clearTimeout(timer)
+          resolve({ stdout: out, stderr: '', exitCode: ev.exitCode ?? 1 })
+        })
+      })
+    },
+    openShell: (command) => openChannel(true, command),
+    close: () => {
+      try { term.kill() } catch {}
+      failAll('ssh_disconnected_by_user')
+    },
+    onExit: (fn) => {
+      if (phase === 'closed') fn({ exitCode: null })
+      else exitCallbacks.add(fn)
+    },
+  }
+}
