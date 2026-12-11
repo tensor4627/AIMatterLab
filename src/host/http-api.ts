@@ -55,10 +55,10 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
   const mount = (webCtx: DshPluginContext): (() => void) => {
     const webServer = resolveHostService(webCtx, 'webServer')
     const connection = resolveHostService(webCtx, 'connection')
-    if (!webServer) return () => {}
+    if (!webServer || !connection) return () => {}
 
     const rejectIfUnauthorized = (req: DshHttpIncomingRequest, res: DshHttpServerResponse): boolean => {
-      const code = connection?.requestRejection(req)
+      const code = connection.requestRejection(req)
       if (code === 401 || code === 403) {
         sendJson(res, code, { error: 'Unauthorized' })
         return true
@@ -67,8 +67,9 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
     }
 
     const sseClients = new Set<DshHttpServerResponse>()
+    let eventSequence = 0
     const unsubscribeEvents = deps.subscribe((ev) => {
-      const frame = `data: ${JSON.stringify(ev)}\n\n`
+      const frame = `data: ${JSON.stringify({ ...ev, eventSequence: ++eventSequence })}\n\n`
       for (const client of sseClients) {
         try {
           client.write?.(frame)
@@ -123,6 +124,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
               jobs: deps.jobs().listJobs(),
               pendingStops: deps.jobs().listPendingStops(),
               terminals: deps.terminals().list(),
+                eventSequence,
             })
             return
           }
@@ -300,6 +302,9 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
                 || prev.ssh.username !== nextSsh.username
                 || prev.ssh.authMode !== nextSsh.authMode
                 || Boolean(prev.ssh.bastionMenu) !== Boolean(nextSsh.bastionMenu)
+                || (prev.ssh.identityFile ?? '').trim() !== (nextSsh.identityFile ?? '').trim()
+                || (prev.ssh.proxyJump ?? '').trim() !== (nextSsh.proxyJump ?? '').trim()
+                || (prev.ssh.preferWslControlMaster !== false) !== (nextSsh.preferWslControlMaster !== false)
               ),
             )
             if (sshChanged) {
@@ -392,6 +397,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
             const resRec = deps.db().getResource(term.resourceId)
             sendJson(res, 200, {
               terminal: term,
+              status: deps.ssh().getStatus(term.resourceId),
               transportMode: resRec?.ssh ? resolveTransportMode(resRec.ssh) : undefined,
             })
             return

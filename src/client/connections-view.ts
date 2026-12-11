@@ -15,11 +15,14 @@ export interface ConnectionsViewProps {
   readonly sessionId: string
 }
 
-function XtermPane(props: { readonly terminal: TerminalSnapshot; readonly fontSize: number }) {
+function XtermPane(props: {
+  readonly terminal: TerminalSnapshot
+  readonly fontSize: number
+  readonly onInputError: (error: string) => void
+}) {
   const hostRef = React.useRef<HTMLDivElement | null>(null)
   const termRef = React.useRef<Terminal | null>(null)
   const fitRef = React.useRef<FitAddon | null>(null)
-  const writtenLenRef = React.useRef<number>(0)
 
   React.useEffect(() => {
     const el = hostRef.current
@@ -35,23 +38,35 @@ function XtermPane(props: { readonly terminal: TerminalSnapshot; readonly fontSi
     term.loadAddon(fit)
     term.open(el)
     fit.fit()
-    if (props.terminal.buffer) {
-      term.write(props.terminal.buffer)
-      writtenLenRef.current = props.terminal.buffer.length
+    let writtenOffset: number | undefined
+    let writtenFrom: number | undefined
+    const writeOutput = (snapshot: TerminalSnapshot) => {
+      const offset = snapshot.outputOffset ?? snapshot.buffer.length
+      const start = offset - snapshot.buffer.length
+      const backfilled = writtenFrom !== undefined && start < writtenFrom
+      if (writtenOffset !== undefined && offset <= writtenOffset && !backfilled) return
+      const reset = writtenOffset !== undefined && (writtenOffset < start || backfilled)
+      if (reset) term.reset()
+      const delta = writtenOffset === undefined || reset ? snapshot.buffer : snapshot.buffer.slice(writtenOffset - start)
+      if (delta) term.write(delta)
+      if (writtenFrom === undefined || reset) writtenFrom = start
+      writtenOffset = offset
     }
+    const termId = props.terminal.termId
+    writeOutput(getStoreSnapshot().terminals.find((snapshot) => snapshot.termId === termId) ?? props.terminal)
     termRef.current = term
     fitRef.current = fit
 
     const d1 = term.onData((data) => {
-      void clientApi.sendTerminalInput(props.terminal.termId, data)
+      void clientApi.sendTerminalInput(termId, data).catch(() => {
+        props.onInputError('终端输入发送失败。请确认当前终端提示，清空尚未提交的输入后重试。')
+      })
     })
     const d2 = term.onResize(({ cols, rows }) => {
-      void clientApi.resizeTerminal(props.terminal.termId, cols, rows)
+      void clientApi.resizeTerminal(termId, cols, rows)
     })
-    const unsubData = subscribeTerminalData((tid, chunk) => {
-      if (tid === props.terminal.termId) {
-        term.write(chunk)
-      }
+    const unsubData = subscribeTerminalData((snapshot) => {
+      if (snapshot.termId === termId) writeOutput(snapshot)
     })
     const ro = new ResizeObserver(() => {
       try { fit.fit() } catch {}
@@ -68,13 +83,17 @@ function XtermPane(props: { readonly terminal: TerminalSnapshot; readonly fontSi
       termRef.current = null
       fitRef.current = null
     }
-  }, [props.terminal.termId])
+  }, [props.terminal.termId, props.onInputError])
 
   React.useEffect(() => {
     if (!termRef.current) return
     termRef.current.options.fontSize = props.fontSize
     try { fitRef.current?.fit() } catch {}
   }, [props.fontSize])
+
+  React.useEffect(() => {
+    if (termRef.current) termRef.current.options.disableStdin = !props.terminal.alive
+  }, [props.terminal.alive])
 
   return h('div', { ref: hostRef, className: 'aml-xterm-host' })
 }
@@ -90,6 +109,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
     username: string
     authMode: SshAuthMode
     bastionMenu: boolean
+    preferWslControlMaster?: boolean
     identityFile: string
     proxyJump: string
     scheduler: SchedulerKind
@@ -135,6 +155,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
       username: r?.ssh?.username ?? '',
       authMode: r?.ssh?.authMode ?? 'interactive_2fa',
       bastionMenu: r?.ssh?.bastionMenu === true,
+      preferWslControlMaster: r?.ssh?.preferWslControlMaster,
       identityFile: r?.ssh?.identityFile ?? '',
       proxyJump: r?.ssh?.proxyJump ?? '',
       scheduler: r?.scheduler ?? 'slurm',
@@ -167,6 +188,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
         username: editing.username.trim(),
         authMode: editing.authMode,
         bastionMenu: editing.bastionMenu || undefined,
+        preferWslControlMaster: editing.preferWslControlMaster,
         identityFile: editing.identityFile.trim() || undefined,
         proxyJump: editing.proxyJump.trim() || undefined,
         remoteWorkspaceRoot: editing.remoteWorkspaceRoot.trim() || '~/aimatterlab',
@@ -331,7 +353,12 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
         'div',
         { className: 'aml-term-stage' },
         activeTerm
-          ? h(XtermPane, { key: activeTerm.termId, terminal: activeTerm, fontSize: snap.settings?.terminalFontSize ?? 13 })
+          ? h(XtermPane, {
+              key: activeTerm.termId,
+              terminal: activeTerm,
+              fontSize: snap.settings?.terminalFontSize ?? 13,
+              onInputError: setNotice,
+            })
           : h(
               'div',
               { className: 'aml-empty-state' },

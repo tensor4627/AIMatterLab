@@ -2,6 +2,14 @@
 
 All notable user-visible changes for the AIMatterLab DeepSeek Harness (DSH) plugin (`dsh-plugin` branch) are documented here.
 
+## [0.1.13] - 2026-12-11 (AIMatterLab-dsh)
+
+- 基于 `0.1.11` 重修 SSH 登录、连接复用和传输。合并同资源密钥建连，失败后退避；Windows SSH 使用 ConPTY，WSL 转换 Windows 私钥路径。
+- 按资源合并和错开后台查询。排队作业降频，断线时暂停主动认证，Slurm 仅查询缺失作业的历史记录。
+- 校验中继分帧和目录归档，文件先写入临时目标再替换。跨资源产物经本机暂存，缺少上游文件时阻止下游提交。
+- 区分上传失败和未知提交，持久化待确认的停止请求，继续监视仍在运行的节点，并修复 Windows 本地退出回执。
+- 保留终端的初始提示和退出状态。隔离会话状态与流程草稿，多文件参数保存失败时恢复已改写的内容。
+
 ## [0.1.11] - 2026-12-11 (AIMatterLab-dsh)
 
 - **Workflow Visualization & Concrete-Form Sync (`流程`)**: Interactive DAG canvas with graph collapse to horizontal parameter grid overview, Tier 1/Tier 2 parameter panels, SHA-256 guarded concrete file editing with bidirectional disk sync, and node/param/graph annotations sent back to the session agent.

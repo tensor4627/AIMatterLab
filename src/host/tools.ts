@@ -269,10 +269,13 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
         const action = String(args.action || 'status')
 
         if (action === 'status') {
-          const resources = sshMgr.db.listResources()
+          const target = typeof args.resourceId === 'string' ? args.resourceId.trim() : ''
+          const resources = target ? [sshMgr.getResourceOrThrow(target)] : sshMgr.db.listResources()
           const snapshots = await Promise.all(resources.map(async (r) => ({
             ...r,
-            status: r.kind === 'ssh' ? await sshMgr.checkAlive(r.id).catch(() => sshMgr.getStatus(r.id)) : sshMgr.getStatus(r.id),
+            status: r.kind === 'ssh'
+              ? await sshMgr.checkAlive(r.id, { autoConnect: false }).catch(() => sshMgr.getStatus(r.id))
+              : sshMgr.getStatus(r.id),
           })))
           return toJsonSafe({ resources: snapshots })
         }

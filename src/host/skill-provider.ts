@@ -183,7 +183,7 @@ export function createAimlabSkillProvider(): DshSkillProvider {
       return Promise.resolve([...BUNDLED_CANDIDATES, ...userCandidates])
     },
     async get(candidate: DshSkillCandidate): Promise<DshSkillDefinition> {
-      const spec = byName.get(candidate.name)
+      const spec = candidate.source === 'user' ? undefined : byName.get(candidate.name)
       if (spec) {
         const content = await readFile(spec.fileUrl, 'utf8')
         return {

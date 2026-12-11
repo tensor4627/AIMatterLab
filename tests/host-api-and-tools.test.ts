@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import vm from 'node:vm'
 import type {
   DshCommandDefinition,
@@ -14,6 +15,11 @@ import type {
   DshToolDefinition,
 } from '../src/host/dsh-types.ts'
 import { apply as applyHost } from '../src/host/index.ts'
+import { registerAimlabTools } from '../src/host/tools.ts'
+import { JobService } from '../src/jobs/service.ts'
+import type { ResourceRecord } from '../src/shared/types.ts'
+import { SshManager } from '../src/ssh/transport.ts'
+import type { StateDatabase } from '../src/storage/db.ts'
 
 function createMockContext() {
   const commands = new Map<string, DshCommandDefinition>()
@@ -105,7 +111,47 @@ async function invokeHttp(
   return { statusCode, headers, body: outText, json: () => JSON.parse(outText) as Record<string, any> }
 }
 
-test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authenticated HTTP+SSE routes', async () => {
+test('Host does not mount HTTP endpoints without the connection service', () => {
+  const mock = createMockContext()
+  try {
+    applyHost({ ...mock.ctx, connection: undefined })
+    assert.equal(mock.routes.length, 0)
+  } finally {
+    mock.dispose()
+  }
+})
+
+test('SSH tool status checks only the requested resource and does not authenticate', async (t) => {
+  const mock = createMockContext()
+  const resources: ResourceRecord[] = ['left', 'right'].map((id) => ({
+    id, name: id, kind: 'ssh', scheduler: 'slurm', toolEnvs: {}, createdAt: '', updatedAt: '',
+    ssh: { host: `${id}.invalid`, port: 22, username: 'fixture', authMode: 'key', remoteWorkspaceRoot: '~/fixture' },
+  }))
+  const db = { listResources: () => resources, getResource: (id: string) => resources.find((entry) => entry.id === id) } as unknown as StateDatabase
+  const manager = new SshManager(db, () => {})
+  const calls: Array<{ resourceId: string; autoConnect?: boolean }> = []
+  t.mock.method(manager, 'checkAlive', async (resourceId: string, opts?: { autoConnect?: boolean }) => {
+    calls.push({ resourceId, autoConnect: opts?.autoConnect })
+    return { resourceId, state: 'disconnected' as const }
+  })
+  const unregister = registerAimlabTools(mock.ctx, {
+    workflows: () => { throw new Error('Unexpected workflow access') },
+    jobs: () => { throw new Error('Unexpected job access') },
+    ssh: () => manager,
+    emit: () => {},
+  })
+  t.after(unregister)
+  const ssh = mock.tools.get('aimlab_ssh')
+  assert.ok(ssh)
+  const args = { action: 'status', resourceId: 'right' }
+  const result = await ssh.execute(args, {
+    callId: 'fixture-call', name: 'aimlab_ssh', arguments: args, signal: new AbortController().signal,
+  }) as { resources: ResourceRecord[] }
+  assert.deepEqual(result.resources.map((entry) => entry.id), ['right'])
+  assert.deepEqual(calls, [{ resourceId: 'right', autoConnect: false }])
+})
+
+test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authenticated HTTP+SSE routes', async (t) => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'aml-host-'))
   const wsDir = join(tmpDir, 'workspace')
   const prevDataDir = process.env.AIMLAB_DATA_DIR
@@ -291,6 +337,50 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.equal(afterFailedProbe.scheduler, 'slurm')
     assert.equal(afterFailedProbe.clusterProbe, undefined)
 
+    // Repeated healthy status notifications must not reset scheduler polling
+    // backoff or start another remote probe. A real reconnect still resumes work.
+    const reconnects = t.mock.method(JobService.prototype, 'onResourceReconnected', async () => {})
+    const probes = t.mock.method(SshManager.prototype, 'probeResource', async () => { throw new Error('fixture probe') })
+    let reconnect = false
+    const health = t.mock.method(SshManager.prototype, 'checkAlive', async function (this: SshManager, resourceId: string) {
+      if (reconnect) this.markAuthenticating(resourceId, 'win_relay')
+      this.markAuthenticated(resourceId, 'win_relay')
+      return this.getStatus(resourceId)
+    })
+    try {
+      for (let i = 0; i < 3; i++) {
+        await invokeHttp(mock.routes, 'POST', '/aimlab/ssh/check', { resourceId: failingRes.id })
+      }
+      assert.equal(reconnects.mock.callCount(), 1)
+      assert.equal(probes.mock.callCount(), 1)
+      reconnect = true
+      await invokeHttp(mock.routes, 'POST', '/aimlab/ssh/check', { resourceId: failingRes.id })
+      assert.equal(reconnects.mock.callCount(), 2)
+      assert.equal(probes.mock.callCount(), 2)
+    } finally {
+      reconnects.mock.restore()
+      probes.mock.restore()
+      health.mock.restore()
+    }
+
+    const disconnect = t.mock.method(SshManager.prototype, 'disconnect', async () => {})
+    try {
+      const patchResource = (ssh: object) => invokeHttp(mock.routes, 'POST', '/aimlab/resources', {
+        ...failingRes, schedulerDefaults: { partition: 'fixture' }, ssh,
+      })
+      const workspaceOnly = { ...failingRes.ssh, remoteWorkspaceRoot: '~/alternate', preferWslControlMaster: true }
+      assert.equal((await patchResource(workspaceOnly)).statusCode, 200)
+      assert.equal(disconnect.mock.callCount(), 0)
+      const newIdentity = { ...workspaceOnly, identityFile: '/fixture-key' }
+      const newJump = { ...newIdentity, proxyJump: 'fixture-jump' }
+      assert.equal((await patchResource(newIdentity)).statusCode, 200)
+      assert.equal((await patchResource(newJump)).statusCode, 200)
+      assert.equal((await patchResource({ ...newJump, preferWslControlMaster: false })).statusCode, 200)
+      assert.equal(disconnect.mock.callCount(), 3)
+    } finally {
+      disconnect.mock.restore()
+    }
+
     const bound = (await sshTool.execute({
       action: 'bind_env',
       resourceId: 'local',
@@ -367,6 +457,11 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
       command: 'echo AIMLAB_SMOKE_OK',
     }, { callId: 'call2', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })) as { job: any }
     assert.equal(submitted.job.status, 'running')
+    assert.match(promptFn({ agent }), /当前会话作业: 运行\/排队=1/)
+    const otherSession = { ...agent, session: { ...agent.session, id: 'unrelated-session' } }
+    assert.match(promptFn({ agent: otherSession }), /当前会话作业: 运行\/排队=0/)
+    const globalJobs = (await invokeHttp(mock.routes, 'GET', '/aimlab/jobs')).json().jobs as { id: string }[]
+    assert.ok(globalJobs.some((job) => job.id === submitted.job.id))
     await jobTool.execute({
       action: 'control',
       jobId: submitted.job.id,
@@ -407,7 +502,7 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
   }
 })
 
-test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH UI slots', () => {
+test('Built client bundle registers DSH UI slots and scopes parameter drafts to their workflow', async () => {
   const clientPath = resolve('dist/client/client.js')
   const code = readFileSync(clientPath, 'utf8')
 
@@ -429,11 +524,20 @@ test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH
   assert.ok(loadedPlugin, 'Client bundle did not register with __ModuleLoader__.load')
   assert.equal((loadedPlugin as any).id, 'aimatterlab')
 
+  const hookStates: unknown[] = []
+  let hookIndex = 0
+  const startupEffects: Array<() => void> = []
   const mockReact = {
     Fragment: Symbol('Fragment'),
     createElement: (...args: unknown[]) => args,
-    useState: (v: unknown) => [typeof v === 'function' ? (v as () => unknown)() : v, () => {}],
-    useEffect: () => {},
+    useState: (v: unknown) => {
+      const index = hookIndex++
+      if (!(index in hookStates)) hookStates[index] = typeof v === 'function' ? (v as () => unknown)() : v
+      return [hookStates[index], (next: unknown) => {
+        hookStates[index] = typeof next === 'function' ? next(hookStates[index]) : next
+      }]
+    },
+    useEffect: (fn: () => void) => { startupEffects.push(fn) },
     useMemo: (f: () => unknown) => f(),
     useRef: (v: unknown) => ({ current: v }),
     useCallback: (f: unknown) => f,
@@ -485,7 +589,62 @@ test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH
   assert.ok(registeredSlots.some((s) => s.name === 'plugins.bundle.config' && s.key === 'aimatterlab'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.left' && s.id === 'aimlab-quick-pill'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.dock' && s.id === 'aimlab-composer-disclosure'))
-  assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-flow' && s.label === '流程'))
+  const flowSlot = registeredSlots.find((s) => s.name === 'conversation.view' && s.id === 'aimlab-flow')
+  assert.equal(flowSlot?.label, '流程')
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-jobs' && s.label === '作业'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-connections' && s.label === '连接'))
+
+  const workflows = ['one', 'two'].map((id) => ({
+    id, title: id, sessionId: 'draft-session', revision: 1, updatedAt: '2026-12-11', edges: [], annotations: [],
+    nodes: [{ id: 'shared', label: id, params: [{ key: 'steps', label: 'Steps', type: 'number', value: 1, tier: 1 }], concreteFiles: [] }],
+  }))
+  const saved: unknown[] = []
+  sandbox.AbortController = AbortController
+  sandbox.fetch = async (url: string, init: RequestInit) => {
+    if (url === '/aimlab/workflows/params') {
+      saved.push(JSON.parse(String(init.body)))
+      return Response.json({})
+    }
+    assert.equal(url, '/aimlab/bootstrap?sessionId=draft-session')
+    return Response.json({ settings: {}, skills: [], customTools: [], resources: [], sshStatuses: [], workflows, jobs: [], terminals: [] })
+  }
+  const renderFlow = () => {
+    hookIndex = 0
+    const wrapped = flowSlot!.component({ ctx: {}, sessionId: 'draft-session', viewKey: 'flow' })
+    const flow = wrapped[2] as [(props: unknown) => unknown, unknown]
+    return flow[0](flow[1])
+  }
+  function findProps(tree: unknown, matches: (type: unknown, props: Record<string, any>) => boolean): Record<string, any> | undefined {
+    if (!Array.isArray(tree)) return undefined
+    const [type, props, ...children] = tree
+    if (props && typeof props === 'object' && matches(type, props)) return props
+    for (const child of typeof type === 'function' || typeof type === 'string' || typeof type === 'symbol' ? children : tree) {
+      const found = findProps(child, matches)
+      if (found) return found
+    }
+    return undefined
+  }
+  const nodePanel = (tree: unknown) => {
+    const panel = findProps(tree, (_type, props) => typeof props.onDraftChange === 'function')
+    assert.ok(panel)
+    return panel
+  }
+  renderFlow()
+  for (const effect of startupEffects.splice(0)) effect()
+  await setImmediate()
+  const firstWorkflow = renderFlow()
+  nodePanel(firstWorkflow).onDraftChange('steps', 99)
+  const selector = findProps(firstWorkflow, (type, props) => type === 'select' && props.value === 'one')
+  assert.ok(selector)
+  selector.onChange({ target: { value: 'two' } })
+  const otherWorkflow = renderFlow()
+  assert.equal(nodePanel(otherWorkflow).drafts.steps, undefined)
+  nodePanel(otherWorkflow).onSaveParams()
+  assert.deepEqual(saved, [])
+  nodePanel(otherWorkflow).onDraftChange('steps', 2)
+  nodePanel(renderFlow()).onSaveParams()
+  await setImmediate()
+  assert.deepEqual(saved, [{ workflowId: 'two', nodeId: 'shared', updates: { steps: 2 } }])
+  selector.onChange({ target: { value: 'one' } })
+  assert.equal(nodePanel(renderFlow()).drafts.steps, 99)
 })

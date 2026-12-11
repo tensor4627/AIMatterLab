@@ -15,7 +15,7 @@ import type {
 } from '../shared/types.ts'
 import type { StateDatabase } from '../storage/db.ts'
 import { isActiveJobStatus } from '../storage/db.ts'
-import { shellQuote, type SshManager } from '../ssh/transport.ts'
+import { remotePathQuote, shellQuote, type SshManager } from '../ssh/transport.ts'
 import { topoSortNodes } from '../workflows/concrete-sync.ts'
 import {
   buildBatchedDagSubmitCommand,
@@ -25,6 +25,7 @@ import {
   buildSlurmHeader,
   buildStopJobCommand,
   parseBatchedPollOutput,
+  parseExitReceipt,
   parseReconcileOutput,
   resolveSchedulerDefaults,
 } from './scripts.ts'
@@ -35,7 +36,7 @@ export function isJobInProgress(job: JobRecord): boolean {
 }
 
 function killLocalProcessTree(pidStr?: string): void {
-  if (!pidStr || !/^\d+$/.test(pidStr)) return
+  if (!pidStr || !/^[1-9]\d*$/.test(pidStr) || !Number.isSafeInteger(Number(pidStr))) return
   if (process.platform === 'win32') {
     try {
       execFileSync('taskkill', ['/PID', pidStr, '/T', '/F'], { stdio: 'ignore', windowsHide: true })
@@ -80,43 +81,126 @@ function aggregateWorkflowJobStatus(nodes: readonly JobNodeState[]): {
 }
 
 function isProcessAliveLocal(pidStr?: string): boolean {
-  if (!pidStr || !/^\d+$/.test(pidStr)) return false
+  if (!pidStr || !/^[1-9]\d*$/.test(pidStr) || !Number.isSafeInteger(Number(pidStr))) return false
   try {
     process.kill(Number(pidStr), 0)
     return true
-  } catch {
-    return false
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
   }
 }
+
+function observesNode(node: JobNodeState): boolean {
+  return node.status === 'running' || node.status === 'queued'
+}
+
+const ARRIVAL_UNCONFIRMED = '已请求取消，等待确认作业停止'
 
 export class JobService {
   readonly db: StateDatabase
   private readonly ssh: SshManager
   private readonly emit: (ev: AimlabEvent) => void
   private pollTimer: ReturnType<typeof setTimeout> | null = null
+  private pollTimerAt = Number.POSITIVE_INFINITY
   private pollingInFlight = false
   private stoppingInFlight = false
   private disposed = false
   private readonly deletedJobIds = new Set<string>()
+  private readonly stagingJobs = new Set<string>()
+  private readonly dispatchingRemoteJobs = new Set<string>()
+  private readonly advancingJobs = new Set<string>()
+  private readonly pollSchedule = new Map<string, { nextAt: number; failures: number }>()
+  private readonly stopSchedule = new Map<string, { nextAt: number; failures: number }>()
 
   constructor(db: StateDatabase, ssh: SshManager, emit: (ev: AimlabEvent) => void) {
     this.db = db
     this.ssh = ssh
     this.emit = emit
+    // An in-memory submission will never resume after a process restart.
+    // Older same-resource workflows could also leave all nodes pending here.
+    for (const job of this.db.listJobs()) {
+      if (job.cancelRequestedAt) continue
+      const nodeWasSubmitting = job.nodes.some((node) => node.status === 'submitting')
+      if (!nodeWasSubmitting && job.status !== 'submitting') continue
+      const errorSummary = '进程退出前未确认提交回执，请先核对作业状态'
+      const nodes = job.nodes.map((node): JobNodeState =>
+        node.status === 'submitting' || (!nodeWasSubmitting && node.status === 'pending')
+          ? { ...node, status: 'unknown', errorSummary } : node,
+      )
+      this.db.upsertJob({
+        ...job,
+        status: aggregateWorkflowJobStatus(nodes).status,
+        errorSummary,
+        needsAttention: true,
+        errorHandled: false,
+        nodes,
+        updatedAt: new Date().toISOString(),
+      })
+    }
   }
 
   startMonitor(): void {
-    if (this.disposed || this.pollTimer) return
-    const hasWork = this.db.listJobs().some((j) => isActiveJobStatus(j.status))
-      || this.db.listPendingJobStops().length > 0
-    if (!hasWork) return
-    const intervalMs = Math.max(5000, this.db.getSettings().pollIntervalSec * 1000)
+    if (this.disposed || this.pollingInFlight) return
+    const now = Date.now()
+    const active = new Map<string, boolean>()
+    for (const job of this.db.listJobs()) {
+      if (job.cancelRequestedAt) continue
+      for (const node of job.nodes) {
+        if (!observesNode(node)) continue
+        active.set(node.resourceId, active.get(node.resourceId) === true || node.status === 'running')
+      }
+    }
+    const stops = new Set(this.db.listPendingJobStops().map((stop) => stop.resourceId))
+    for (const id of this.pollSchedule.keys()) if (!active.has(id)) this.pollSchedule.delete(id)
+    for (const id of this.stopSchedule.keys()) if (!stops.has(id)) this.stopSchedule.delete(id)
+    if (!active.size && !stops.size) {
+      if (this.pollTimer) clearTimeout(this.pollTimer)
+      this.pollTimer = null
+      return
+    }
+
+    let nextAt = Number.POSITIVE_INFINITY
+    for (const [id, running] of active) {
+      if (this.db.getResource(id)?.kind === 'ssh') {
+        let due = this.pollSchedule.get(id)?.nextAt
+        if (due === undefined) due = this.setResourceSchedule(this.pollSchedule, id, running, true)
+        nextAt = Math.min(nextAt, due)
+      } else {
+        nextAt = Math.min(nextAt, now + this.pollIntervalMs(true))
+      }
+    }
+    for (const id of stops) {
+      let due = this.stopSchedule.get(id)?.nextAt
+      if (due === undefined) due = this.setResourceSchedule(this.stopSchedule, id, true, true)
+      nextAt = Math.min(nextAt, due)
+    }
+    if (this.pollTimer && this.pollTimerAt <= nextAt) return
+    if (this.pollTimer) clearTimeout(this.pollTimer)
+    this.pollTimerAt = nextAt
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null
-      void this.pollOnce().finally(() => {
-        if (!this.disposed) this.startMonitor()
-      })
-    }, intervalMs)
+      void this.pollOnce({ background: true }).catch(() => {})
+    }, Math.max(50, nextAt - now))
+  }
+
+  private pollIntervalMs(running: boolean): number {
+    const seconds = this.db.getSettings().pollIntervalSec
+    return Math.max(running ? 15_000 : 30_000, Number.isFinite(seconds) ? seconds * 1000 : 15_000)
+  }
+
+  private setResourceSchedule(
+    schedule: Map<string, { nextAt: number; failures: number }>,
+    id: string,
+    running: boolean,
+    succeeded: boolean,
+  ): number {
+    const failures = succeeded ? 0 : Math.min((schedule.get(id)?.failures ?? 0) + 1, 5)
+    const base = this.pollIntervalMs(running)
+    const backoffLimit = Math.max(300_000, base)
+    const delay = Math.round(base * (2 ** failures) * (1 + Math.random() / 10))
+    const nextAt = Date.now() + (succeeded ? delay : Math.min(backoffLimit, delay))
+    schedule.set(id, { nextAt, failures })
+    return nextAt
   }
 
   stop(): void {
@@ -146,32 +230,36 @@ export class JobService {
   private enqueueStopsForJob(
     job: JobRecord,
     extraIdsByResource?: ReadonlyMap<string, readonly string[]>,
+    cancelling = false,
   ): PendingJobStop[] {
     const grouped = new Map<string, {
       scheduler: SchedulerKind
       schedulerJobIds: Set<string>
       attemptIds: Set<string>
+      unconfirmedAttemptIds: Set<string>
     }>()
 
     const ensureBucket = (resourceId: string, scheduler: SchedulerKind) => {
       let b = grouped.get(resourceId)
       if (!b) {
-        b = { scheduler, schedulerJobIds: new Set(), attemptIds: new Set() }
+        b = { scheduler, schedulerJobIds: new Set(), attemptIds: new Set(), unconfirmedAttemptIds: new Set() }
         grouped.set(resourceId, b)
       }
       return b
     }
 
     for (const node of job.nodes) {
-      const res = this.db.getResource(node.resourceId)
-      const b = ensureBucket(node.resourceId, res?.scheduler ?? node.scheduler)
+      if (cancelling && !isActiveJobStatus(node.status) && node.status !== 'unknown') continue
+      const b = ensureBucket(node.resourceId, node.scheduler)
       if (node.schedulerJobId) b.schedulerJobIds.add(node.schedulerJobId)
       if (node.attemptId) b.attemptIds.add(node.attemptId)
+      if (!node.schedulerJobId && (node.status === 'submitting' || node.status === 'unknown')) {
+        b.unconfirmedAttemptIds.add(node.attemptId)
+      }
       if (job.attemptId) b.attemptIds.add(job.attemptId)
     }
-    if (grouped.size === 0 || job.schedulerJobId) {
-      const res = this.db.getResource(job.resourceId)
-      const b = ensureBucket(job.resourceId, res?.scheduler ?? job.scheduler)
+    if (!cancelling && (grouped.size === 0 || job.schedulerJobId)) {
+      const b = ensureBucket(job.resourceId, job.scheduler)
       if (job.schedulerJobId) b.schedulerJobIds.add(job.schedulerJobId)
       if (job.attemptId) b.attemptIds.add(job.attemptId)
     }
@@ -189,15 +277,18 @@ export class JobService {
     const created: PendingJobStop[] = []
     const now = new Date().toISOString()
     for (const [resourceId, bucket] of grouped) {
+      const existing = cancelling ? this.db.listPendingJobStops(resourceId).find((stop) => stop.jobId === job.id) : undefined
       const stop: PendingJobStop = {
-        id: `stop-${randomUUID().slice(0, 8)}`,
+        ...existing,
+        id: existing?.id ?? `stop-${randomUUID().slice(0, 8)}`,
         jobId: job.id,
         title: job.title,
         resourceId,
         scheduler: bucket.scheduler,
         schedulerJobIds: [...bucket.schedulerJobIds],
         attemptIds: [...bucket.attemptIds],
-        createdAt: now,
+        unconfirmedAttemptIds: [...bucket.unconfirmedAttemptIds],
+        createdAt: existing?.createdAt ?? now,
       }
       created.push(this.db.upsertPendingJobStop(stop))
     }
@@ -241,66 +332,94 @@ export class JobService {
     }
   }
 
-  async processPendingStops(targetResourceId?: string): Promise<void> {
+  async processPendingStops(targetResourceId?: string, background = false): Promise<void> {
     if (this.stoppingInFlight || this.disposed) return
     this.stoppingInFlight = true
     let changed = false
     try {
       const stops = this.db.listPendingJobStops(targetResourceId)
+        .sort((a, b) => (a.lastAttemptAt ?? '').localeCompare(b.lastAttemptAt ?? ''))
+      const usedResources = new Set<string>()
       for (const stop of stops) {
+        // A receipt may still provide a scheduler ID that the stop must include.
+        if (this.dispatchingRemoteJobs.has(stop.jobId)) {
+          if (background) this.setResourceSchedule(this.stopSchedule, stop.resourceId, true, true)
+          continue
+        }
+        if (background && (usedResources.has(stop.resourceId) || (this.stopSchedule.get(stop.resourceId)?.nextAt ?? 0) > Date.now())) continue
+        usedResources.add(stop.resourceId)
+        const finish = (ok: boolean, detail?: string, seenAttempts: readonly string[] = []) => {
+          this.setResourceSchedule(this.stopSchedule, stop.resourceId, true, ok)
+          if (ok) {
+            this.db.deletePendingJobStop(stop.id)
+            this.completeCancellation(stop.jobId)
+          } else {
+            this.db.upsertPendingJobStop({
+              ...stop,
+              unconfirmedAttemptIds: stop.unconfirmedAttemptIds?.filter((attempt) => !seenAttempts.includes(attempt)),
+              lastAttemptAt: new Date().toISOString(),
+              lastError: detail,
+            })
+          }
+          changed = true
+        }
         const res = this.db.getResource(stop.resourceId)
         if (!res) {
-          this.db.deletePendingJobStop(stop.id)
-          changed = true
+          finish(false, '计算资源配置缺失，无法确认作业停止')
           continue
         }
         if (res.kind === 'local') {
           for (const pid of stop.schedulerJobIds) {
             killLocalProcessTree(pid)
           }
-          this.db.deletePendingJobStop(stop.id)
-          changed = true
+          const live = stop.schedulerJobIds.some(isProcessAliveLocal)
+          finish(!live && !stop.unconfirmedAttemptIds?.length, '本机作业尚未确认停止')
           continue
         }
 
-        const st = await this.ssh.checkAlive(res.id).catch(() => null)
+        const st = await this.ssh.checkAlive(res.id, { autoConnect: false }).catch(() => null)
         if (!st || st.state !== 'connected') {
-          this.db.upsertPendingJobStop({
-            ...stop,
-            lastAttemptAt: new Date().toISOString(),
-            lastError: 'SSH 连接已断开，重连后将自动彻底停止该作业',
-          })
-          changed = true
+          finish(false, 'SSH 连接已断开，重连后将继续确认作业停止')
           continue
         }
 
-        const cmd = buildStopJobCommand(res.scheduler, {
+        const cmd = buildStopJobCommand(stop.scheduler, {
           schedulerJobIds: stop.schedulerJobIds,
           attemptIds: stop.attemptIds,
+          unconfirmedAttemptIds: stop.unconfirmedAttemptIds,
         })
-        const out = await this.ssh.exec(res.id, cmd, { timeoutMs: 25000 }).catch((e) => ({
+        const out = await this.ssh.exec(res.id, cmd, { timeoutMs: 25000, autoConnect: false }).catch((e) => ({
           exitCode: 1,
           stdout: '',
           output: e instanceof Error ? e.message : String(e),
         }))
-        if (out.exitCode === 0 && out.stdout.includes('AIMLAB_STOP_OK')) {
-          this.db.deletePendingJobStop(stop.id)
-          changed = true
-        } else {
-          this.db.upsertPendingJobStop({
-            ...stop,
-            lastAttemptAt: new Date().toISOString(),
-            lastError: (out.output || 'stop command failed').slice(0, 200),
-          })
-          changed = true
-        }
+        const observed = [...out.stdout.matchAll(/^AIMLAB_STOP_OBSERVED ([A-Za-z0-9_.-]+)\r?$/gm)]
+          .map((match) => match[1])
+        const ok = out.exitCode === 0 && out.stdout.split(/\r?\n/).includes('AIMLAB_STOP_OK')
+        finish(ok, (out.output || '未收到确认停止的回执').slice(0, 200), observed)
       }
     } finally {
       this.stoppingInFlight = false
       if (changed) {
         this.emit({ type: 'job.stops.updated', pendingStops: this.db.listPendingJobStops() })
       }
+      this.startMonitor()
     }
+  }
+
+  private completeCancellation(jobId: string): void {
+    const current = this.db.getJob(jobId)
+    if (!current?.cancelRequestedAt || this.db.listPendingJobStops().some((stop) => stop.jobId === jobId)) return
+    this.saveAndEmit({
+      ...current,
+      status: 'cancelled',
+      cancelRequestedAt: undefined,
+      errorSummary: undefined,
+      needsAttention: false,
+      nodes: current.nodes.map((node) => (isActiveJobStatus(node.status) || node.status === 'unknown')
+        ? { ...node, status: 'cancelled', errorSummary: undefined } : node),
+      updatedAt: new Date().toISOString(),
+    }, current)
   }
 
   private saveAndEmit(next: JobRecord, prev?: JobRecord): JobRecord {
@@ -313,7 +432,7 @@ export class JobService {
     ) {
       this.emit({ type: 'job.alert', jobId: saved.id, status: saved.status, title: saved.title })
     }
-    if (isActiveJobStatus(saved.status)) {
+    if (saved.nodes.some(observesNode) || saved.cancelRequestedAt) {
       this.startMonitor()
     }
     return saved
@@ -350,6 +469,7 @@ export class JobService {
       resourceId: resource.id,
       scheduler: resource.scheduler,
       attemptId,
+      command,
       localDir,
       remoteDir,
       status: 'submitting',
@@ -425,75 +545,137 @@ export class JobService {
     biasValidation?: { readonly required: boolean; readonly explicitAoti?: boolean },
     preCommands?: readonly string[],
   ): Promise<JobRecord> {
-    const now = new Date().toISOString()
-    const scriptName = this.writeNodeExecutionScript(node, resource, command, this.db.getSettings(), {
-      envActivate,
-      preCommands,
-      biasValidation,
-    })
-
-    if (resource.kind === 'local') {
-      const pid = this.spawnDetachedLocal(node.localDir, command, node.attemptId)
-      if (this.isDeleted(job.id)) {
-        killLocalProcessTree(String(pid))
-        return job
-      }
-      const nextNode: JobNodeState = { ...node, schedulerJobId: String(pid), status: 'running', startedAt: now }
-      return this.saveAndEmit({
-        ...job,
-        schedulerJobId: String(pid),
-        status: 'running',
-        nodes: job.nodes.map((n) => (n.nodeId === node.nodeId ? nextNode : n)),
-        lastObservedAt: now,
-        updatedAt: now,
-      }, job)
-    }
-
-    const remoteDir = node.remoteDir!
-
+    const original = this.db.getJob(job.id)
+    if (!original || original.cancelRequestedAt || original.status === 'cancelled') return original ?? job
+    let dispatched = false
     try {
+      const scriptName = this.writeNodeExecutionScript(node, resource, command, this.db.getSettings(), {
+        envActivate,
+        preCommands,
+        biasValidation,
+      })
+      if (resource.kind === 'local') {
+        const pid = this.spawnDetachedLocal(node.localDir, command, node.attemptId)
+        return this.recordSubmissionReceipt(job, new Map([[node.nodeId, String(pid)]]), 'running')
+      }
+
+      const remoteDir = node.remoteDir!
+      this.stagingJobs.add(job.id)
       await this.ssh.transfer(resource.id, { direction: 'upload', localPath: node.localDir, remotePath: remoteDir })
+      this.stagingJobs.delete(job.id)
+      const latest = this.db.getJob(job.id)
+      if (!latest || latest.cancelRequestedAt || latest.status === 'cancelled') return latest ?? job
       const submitCmd = buildBatchedDagSubmitCommand(resource.scheduler, [
         { nodeId: node.nodeId, workDir: remoteDir, scriptName, parentNodeIds: [] },
       ])
+      if (latest.nodes.find((current) => current.nodeId === node.nodeId)?.status === 'pending') {
+        this.saveAndEmit({
+          ...latest,
+          nodes: latest.nodes.map((current) => current.nodeId === node.nodeId ? { ...current, status: 'submitting' } : current),
+        }, latest)
+      }
+      const beforeSubmit = this.db.getJob(job.id)
+      if (!beforeSubmit || beforeSubmit.cancelRequestedAt || beforeSubmit.status === 'cancelled') return beforeSubmit ?? job
+      this.dispatchingRemoteJobs.add(job.id)
+      dispatched = true
       const res = await this.ssh.exec(resource.id, submitCmd, { timeoutMs: 45000 })
       if (res.exitCode !== 0) throw new Error(res.output || `Submit exited ${res.exitCode}`)
-      const parsed = JSON.parse(res.stdout.trim()) as Record<string, string>
-      const jid = parsed[node.nodeId]
-      if (!jid) throw new Error(`Missing scheduler job id in response: ${res.stdout}`)
-      if (this.isDeleted(job.id)) {
-        this.enqueueStopsForJob(job, new Map([[resource.id, [jid]]]))
-        void this.processPendingStops()
-        return job
-      }
-      const nextStatus: JobStatus = resource.scheduler === 'direct' ? 'running' : 'queued'
-      const nextNode: JobNodeState = { ...node, schedulerJobId: jid, status: nextStatus }
-      const nextNodes = job.nodes.map((n) => (n.nodeId === node.nodeId ? nextNode : n))
-      const agg = aggregateWorkflowJobStatus(nextNodes)
-      return this.saveAndEmit({
-        ...job,
-        schedulerJobId: jid,
-        status: agg.status,
-        nodes: nextNodes,
-        lastObservedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      }, job)
+      const receipts = this.parseSubmissionReceipt(res.stdout, [node.nodeId])
+      return this.recordSubmissionReceipt(job, receipts, resource.scheduler === 'direct' ? 'running' : 'queued', [node.nodeId])
     } catch (err) {
-      if (this.isDeleted(job.id)) {
-        return job
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const nextNode: JobNodeState = { ...node, status: 'unknown', errorSummary: msg }
-      return this.saveAndEmit({
-        ...job,
-        status: 'unknown',
-        needsAttention: true,
-        errorSummary: msg,
-        nodes: job.nodes.map((n) => (n.nodeId === node.nodeId ? nextNode : n)),
-        lastObservedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      }, job)
+      return this.recordSubmissionError(job, [node.nodeId], dispatched, err)
+    } finally {
+      this.finishRemoteDispatch(job.id)
     }
+  }
+
+  private finishRemoteDispatch(jobId: string): void {
+    this.stagingJobs.delete(jobId)
+    if (this.dispatchingRemoteJobs.delete(jobId) && !this.disposed && this.db.listPendingJobStops().some((stop) => stop.jobId === jobId)) {
+      void this.processPendingStops().catch(() => {})
+    }
+  }
+
+  private parseSubmissionReceipt(stdout: string, nodeIds: readonly string[]): Map<string, string> {
+    const parsed = JSON.parse(stdout.trim()) as Record<string, unknown> | null
+    const receipts = new Map<string, string>()
+    for (const nodeId of nodeIds) {
+      const id = parsed && Object.hasOwn(parsed, nodeId) ? parsed[nodeId] : undefined
+      if (typeof id === 'string' && /^[1-9]\d*$/.test(id)) receipts.set(nodeId, id)
+    }
+    return receipts
+  }
+
+  private recordSubmissionReceipt(
+    job: JobRecord,
+    receipts: ReadonlyMap<string, string>,
+    status: 'queued' | 'running',
+    attemptedNodeIds: readonly string[] = [...receipts.keys()],
+  ): JobRecord {
+    const current = this.db.getJob(job.id)
+    if (!current) {
+      const byResource = new Map<string, string[]>()
+      for (const node of job.nodes) {
+        const receipt = receipts.get(node.nodeId)
+        if (receipt) byResource.set(node.resourceId, [...(byResource.get(node.resourceId) ?? []), receipt])
+      }
+      if (byResource.size) this.enqueueStopsForJob(job, byResource)
+      return job
+    }
+    if (!receipts.size && !current.cancelRequestedAt) {
+      return this.recordSubmissionError(current, attemptedNodeIds, true, new Error('提交命令未返回有效作业 ID'))
+    }
+
+    const now = new Date().toISOString()
+    const nextNodes: JobNodeState[] = current.nodes.map((node) => {
+      if (!attemptedNodeIds.includes(node.nodeId)) return node
+      const id = receipts.get(node.nodeId)
+      if (current.cancelRequestedAt) return id ? { ...node, schedulerJobId: id } : node
+      if (!id) return { ...node, status: 'unknown', errorSummary: '提交命令未返回有效作业 ID' }
+      return {
+        ...node,
+        status,
+        schedulerJobId: id,
+        startedAt: status === 'running' && node.scheduler === 'direct' ? now : node.startedAt,
+      }
+    })
+    const first = current.nodes[0]
+    const aggregate = current.cancelRequestedAt ? { status: current.status, errorSummary: current.errorSummary } : aggregateWorkflowJobStatus(nextNodes)
+    const saved = this.saveAndEmit({
+      ...current,
+      schedulerJobId: (first && receipts.get(first.nodeId)) ?? current.schedulerJobId,
+      status: aggregate.status,
+      errorSummary: aggregate.errorSummary,
+      needsAttention: current.needsAttention || aggregate.status === 'unknown',
+      nodes: nextNodes,
+      lastObservedAt: now,
+      updatedAt: now,
+    }, current)
+    if (saved.cancelRequestedAt) {
+      if (!this.enqueueStopsForJob(saved, undefined, true).length) this.completeCancellation(saved.id)
+      return this.db.getJob(saved.id) ?? saved
+    }
+    return saved
+  }
+
+  private recordSubmissionError(job: JobRecord, nodeIds: readonly string[], dispatched: boolean, err: unknown): JobRecord {
+    const current = this.db.getJob(job.id)
+    if (!current || current.cancelRequestedAt || current.status === 'cancelled') return current ?? job
+    const detail = err instanceof Error ? err.message : String(err)
+    const errorSummary = dispatched ? `提交回执待核对：${detail}` : `提交前准备或上传失败，未调用调度提交：${detail}`
+    const status: JobStatus = dispatched ? 'unknown' : 'failed'
+    const nodes = current.nodes.map((node) => nodeIds.includes(node.nodeId) ? { ...node, status, errorSummary } : node)
+    const now = new Date().toISOString()
+    return this.saveAndEmit({
+      ...current,
+      status: aggregateWorkflowJobStatus(nodes).status,
+      needsAttention: true,
+      errorHandled: false,
+      errorSummary,
+      nodes,
+      lastObservedAt: now,
+      updatedAt: now,
+    }, current)
   }
 
   private async submitWorkflowJob(
@@ -529,6 +711,7 @@ export class JobService {
         resourceId: res.id,
         scheduler: res.scheduler,
         attemptId: `${attemptId}-${n.id}`,
+        command: n.command,
         localDir,
         remoteDir,
         status: 'pending',
@@ -574,68 +757,47 @@ export class JobService {
       }
 
       const settings = this.db.getSettings()
-      const submitEntries = ordered.map((n, i) => {
-        const st = nodeStates[i]
-        const envBinding = primaryRes.toolEnvs[n.toolId]
-        const incomingArtifactCmds = wf.edges
-          .filter((e) => e.toNodeId === n.id && e.artifactName?.trim())
-          .map((e) => {
-            const art = e.artifactName!.trim()
-            const src = `../${e.fromNodeId}/${art}`
-            return `if [ -e ${shellQuote(src)} ]; then ln -sf ${shellQuote(src)} ${shellQuote(art)}; fi`
-          })
-        const scriptName = this.writeNodeExecutionScript(st, primaryRes, n.command, settings, {
-          envActivate: envBinding?.envActivate,
-          preCommands: incomingArtifactCmds,
-          biasValidation: n.biasValidation,
-        })
-        return {
-          nodeId: n.id,
-          workDir: st.remoteDir!,
-          scriptName,
-          parentNodeIds: parentMap.get(n.id) ?? [],
-        }
-      })
-
+      const nodeIds = nodeStates.map((node) => node.nodeId)
+      let dispatched = false
       try {
+        const submitEntries = ordered.map((n, i) => {
+          const st = nodeStates[i]
+          const envBinding = primaryRes.toolEnvs[n.toolId]
+          const incomingArtifactCmds = wf.edges
+            .filter((e) => e.toNodeId === n.id && e.artifactName?.trim())
+            .map((e) => {
+              const art = e.artifactName!.trim()
+              return this.linkRemoteArtifact(e.fromNodeId, art)
+            })
+          const scriptName = this.writeNodeExecutionScript(st, primaryRes, n.command, settings, {
+            envActivate: envBinding?.envActivate,
+            preCommands: incomingArtifactCmds,
+            biasValidation: n.biasValidation,
+          })
+          return {
+            nodeId: n.id,
+            workDir: st.remoteDir!,
+            scriptName,
+            parentNodeIds: parentMap.get(n.id) ?? [],
+          }
+        })
+        this.stagingJobs.add(job.id)
         await this.ssh.transfer(primaryRes.id, { direction: 'upload', localPath: runRoot, remotePath: job.remoteDir! })
+        this.stagingJobs.delete(job.id)
+        const latest = this.db.getJob(job.id)
+        if (!latest || latest.cancelRequestedAt || latest.status === 'cancelled') return latest ?? job
         const submitCmd = buildBatchedDagSubmitCommand(primaryRes.scheduler, submitEntries)
+        this.dispatchingRemoteJobs.add(job.id)
+        const started = this.saveAndEmit({ ...latest, nodes: latest.nodes.map((node) => ({ ...node, status: 'submitting' })) }, latest)
+        if (this.db.getJob(started.id)?.cancelRequestedAt || this.isDeleted(started.id)) return this.db.getJob(started.id) ?? started
+        dispatched = true
         const res = await this.ssh.exec(primaryRes.id, submitCmd, { timeoutMs: 60000 })
         if (res.exitCode !== 0) throw new Error(res.output || `DAG submit exited ${res.exitCode}`)
-        const idMap = JSON.parse(res.stdout.trim()) as Record<string, string>
-        if (this.isDeleted(job.id)) {
-          this.enqueueStopsForJob(job, new Map([[primaryRes.id, Object.values(idMap).filter(Boolean)]]))
-          void this.processPendingStops()
-          return job
-        }
-        const nextNodes = nodeStates.map((ns) => ({
-          ...ns,
-          schedulerJobId: idMap[ns.nodeId],
-          status: (idMap[ns.nodeId] ? 'queued' : 'unknown') as JobStatus,
-        }))
-        const agg = aggregateWorkflowJobStatus(nextNodes)
-        return this.saveAndEmit({
-          ...job,
-          schedulerJobId: idMap[ordered[0].id],
-          status: agg.status,
-          nodes: nextNodes,
-          lastObservedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }, job)
+        return this.recordSubmissionReceipt(started, this.parseSubmissionReceipt(res.stdout, nodeIds), 'queued', nodeIds)
       } catch (err) {
-        if (this.isDeleted(job.id)) {
-          return job
-        }
-        const msg = err instanceof Error ? err.message : String(err)
-        return this.saveAndEmit({
-          ...job,
-          status: 'unknown',
-          needsAttention: true,
-          errorSummary: msg,
-          nodes: nodeStates.map((ns) => ({ ...ns, status: 'unknown', errorSummary: msg })),
-          lastObservedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }, job)
+        return this.recordSubmissionError(job, nodeIds, dispatched, err)
+      } finally {
+        this.finishRemoteDispatch(job.id)
       }
     }
 
@@ -656,67 +818,79 @@ export class JobService {
       const art = edge.artifactName.trim()
       const parentState = job.nodes.find((n) => n.nodeId === edge.fromNodeId)
       const parentRes = parentState ? this.db.getResource(parentState.resourceId) : null
-      if (!parentState || !parentRes) continue
+      if (!parentState || !parentRes) throw new Error(`找不到上游文件 ${art} 的计算资源`)
 
-      if (parentRes.kind === 'local' && targetRes.kind === 'local') {
+      if (parentRes.kind === 'local') {
         const src = join(parentState.localDir, art)
         const dst = join(targetNode.localDir, art)
-        if (existsSync(src)) {
-          mkdirSync(dirname(dst), { recursive: true })
-          copyFileSync(src, dst)
-        }
-      } else if (parentRes.kind === 'ssh' && parentState.remoteDir) {
+        mkdirSync(dirname(dst), { recursive: true })
+        copyFileSync(src, dst)
+      } else if (parentState.remoteDir) {
         if (parentRes.id === targetRes.id && targetRes.kind === 'ssh') {
-          const src = `../${parentState.nodeId}/${art}`
-          preCommands.push(`if [ -e ${shellQuote(src)} ]; then ln -sf ${shellQuote(src)} ${shellQuote(art)}; fi`)
+          preCommands.push(this.linkRemoteArtifact(parentState.nodeId, art))
         } else {
           // Cross-resource remote -> local staging (dispatchSingleNode uploads localDir if target is SSH)
           const dst = join(targetNode.localDir, art)
+          mkdirSync(dirname(dst), { recursive: true })
           await this.ssh.transfer(parentRes.id, {
             direction: 'download',
             localPath: dst,
             remotePath: `${parentState.remoteDir}/${art}`,
-          }).catch(() => {})
+          })
         }
-      }
-      // Note: parent local -> target remote SSH is staged directly into targetNode.localDir (already uploaded by dispatchSingleNode)
-      if (parentRes.kind === 'local' && targetRes.kind === 'ssh') {
-        const src = join(parentState.localDir, art)
-        const dst = join(targetNode.localDir, art)
-        if (existsSync(src)) {
-          mkdirSync(dirname(dst), { recursive: true })
-          copyFileSync(src, dst)
-        }
+      } else {
+        throw new Error(`找不到上游文件 ${art} 的远程目录`)
       }
     }
     return preCommands
   }
 
-  private async advanceReadyWorkflowNodes(job: JobRecord, wf: WorkflowRecord): Promise<JobRecord> {
-    let curJob = job
-    for (const wfNode of wf.nodes) {
-      if (this.isDeleted(curJob.id)) return curJob
-      const nodeState = curJob.nodes.find((n) => n.nodeId === wfNode.id)
-      if (!nodeState || nodeState.status !== 'pending') continue
-      const parents = wf.edges.filter((e) => e.toNodeId === wfNode.id).map((e) => e.fromNodeId)
-      const allParentsDone = parents.every((pid) => curJob.nodes.find((n) => n.nodeId === pid)?.status === 'completed')
-      if (!allParentsDone) continue
+  private linkRemoteArtifact(parentId: string, file: string): string {
+    const source = shellQuote(`../${parentId}/${file}`)
+    const dest = shellQuote(file)
+    return `[ -e ${source} ] && mkdir -p -- "$(dirname -- ${dest})" && ln -sf -- "$PWD"/${source} ${dest} || exit 43`
+  }
 
-      const res = this.db.getResource(nodeState.resourceId)
-      if (!res) continue
-      const envBinding = res.toolEnvs[wfNode.toolId]
-      const preCommands = await this.stageIncomingArtifacts(curJob, wf, nodeState, res)
-      curJob = await this.dispatchSingleNode(
-        curJob,
-        nodeState,
-        res,
-        wfNode.command,
-        envBinding?.envActivate,
-        wfNode.biasValidation,
-        preCommands,
-      )
+  private async advanceReadyWorkflowNodes(job: JobRecord, wf: WorkflowRecord): Promise<JobRecord> {
+    if (this.advancingJobs.has(job.id)) return this.db.getJob(job.id) ?? job
+    this.advancingJobs.add(job.id)
+    let curJob = job
+    try {
+      for (const wfNode of wf.nodes) {
+        const latest = this.db.getJob(curJob.id)
+        if (!latest || latest.cancelRequestedAt || latest.status === 'cancelled') return latest ?? curJob
+        curJob = latest
+        const node = curJob.nodes.find((n) => n.nodeId === wfNode.id)
+        if (!node || node.status !== 'pending') continue
+        const parents = wf.edges.filter((e) => e.toNodeId === wfNode.id).map((e) => e.fromNodeId)
+        if (!parents.every((p) => latest.nodes.find((n) => n.nodeId === p)?.status === 'completed')) continue
+        const res = this.db.getResource(node.resourceId)
+        if (!res) continue
+        const envBinding = res.toolEnvs[wfNode.toolId]
+        let preCommands: string[]
+        this.stagingJobs.add(curJob.id)
+        try {
+          preCommands = await this.stageIncomingArtifacts(curJob, wf, node, res)
+        } catch (err) {
+          curJob = this.recordSubmissionError(curJob, [node.nodeId], false, err)
+          continue
+        } finally {
+          this.stagingJobs.delete(curJob.id)
+        }
+        curJob = await this.dispatchSingleNode(
+          curJob,
+          node,
+          res,
+          node.command ?? wfNode.command,
+          envBinding?.envActivate,
+          wfNode.biasValidation,
+          preCommands,
+        )
+      }
+      return this.db.getJob(curJob.id) ?? curJob
+    } finally {
+      this.advancingJobs.delete(job.id)
     }
-    return curJob
   }
 
   private spawnDetachedLocal(workDir: string, command: string, attemptId: string): number {
@@ -733,7 +907,7 @@ export class JobService {
         '$code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }',
         `$fin = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")`,
         `$payload = @{ attemptId = "${attemptId}"; exitCode = $code; startedAt = "${startedAt}"; finishedAt = $fin } | ConvertTo-Json -Compress`,
-        `Set-Content -Path ${JSON.stringify(exitFile)} -Value $payload -Encoding UTF8`,
+        `[System.IO.File]::WriteAllText('${exitFile.replaceAll("'", "''")}', $payload, [System.Text.UTF8Encoding]::new($false))`,
         'exit $code',
       ].join('\n')
       writeFileSync(join(workDir, 'run.ps1'), psScript, 'utf8')
@@ -745,8 +919,7 @@ export class JobService {
       })
       closeSync(outFd)
       closeSync(errFd)
-      child.unref()
-      return child.pid ?? 0
+      return this.confirmLocalSpawn(child)
     }
 
     const child = spawn('bash', [join(workDir, 'run.sh')], {
@@ -756,43 +929,48 @@ export class JobService {
     })
     closeSync(outFd)
     closeSync(errFd)
-    child.unref()
-    return child.pid ?? 0
+    return this.confirmLocalSpawn(child)
   }
 
-  async pollOnce(): Promise<void> {
+  private confirmLocalSpawn(child: ReturnType<typeof spawn>): number {
+    child.on('error', () => {})
+    if (!child.pid) throw new Error('本机作业进程未启动')
+    child.unref()
+    return child.pid
+  }
+
+  async pollOnce(options: { readonly background?: boolean; readonly resourceId?: string } = {}): Promise<void> {
     if (this.pollingInFlight || this.disposed) return
     this.pollingInFlight = true
     try {
-      await this.processPendingStops().catch(() => {})
-      const activeJobs = this.db.listJobs().filter((j) => isActiveJobStatus(j.status))
+      await this.processPendingStops(options.resourceId, options.background).catch(() => {})
+      const activeJobs = this.db.listJobs().filter((job) => !job.cancelRequestedAt && job.nodes.some(observesNode))
       if (activeJobs.length === 0) return
 
       // Group active nodes by resourceId for single batched query per SSH resource
       const sshGroups = new Map<string, Array<{ job: JobRecord; node: JobNodeState }>>()
       for (const job of activeJobs) {
         let changed = false
-        let nextNodes = [...job.nodes]
+        const nextNodes = [...job.nodes]
         for (let i = 0; i < nextNodes.length; i += 1) {
           const node = nextNodes[i]
-          if (!isActiveJobStatus(node.status)) continue
+          if (!observesNode(node) || (options.resourceId && node.resourceId !== options.resourceId)) continue
           const res = this.db.getResource(node.resourceId)
           if (!res) continue
           if (res.kind === 'local') {
             const exitPath = join(node.localDir, '.aimlab-exit.json')
-            if (existsSync(exitPath)) {
-              try {
-                const parsed = JSON.parse(readFileSync(exitPath, 'utf8')) as { exitCode: number; startedAt?: string; finishedAt?: string }
-                nextNodes[i] = {
-                  ...node,
-                  status: parsed.exitCode === 0 ? 'completed' : 'failed',
-                  exitCode: parsed.exitCode,
-                  startedAt: parsed.startedAt ?? node.startedAt,
-                  finishedAt: parsed.finishedAt,
-                  errorSummary: parsed.exitCode === 0 ? undefined : `Exited with code ${parsed.exitCode}`,
-                }
-                changed = true
-              } catch {}
+            let receipt: ReturnType<typeof parseExitReceipt>
+            try { receipt = parseExitReceipt(readFileSync(exitPath, 'utf8'), node.attemptId) } catch {}
+            if (receipt) {
+              nextNodes[i] = {
+                ...node,
+                status: receipt.exitCode === 0 ? 'completed' : 'failed',
+                exitCode: receipt.exitCode,
+                startedAt: receipt.startedAt ?? node.startedAt,
+                finishedAt: receipt.finishedAt,
+                errorSummary: receipt.exitCode === 0 ? undefined : `Exited with code ${receipt.exitCode}`,
+              }
+              changed = true
             } else if (!isProcessAliveLocal(node.schedulerJobId) && node.status === 'running') {
               nextNodes[i] = {
                 ...node,
@@ -815,11 +993,7 @@ export class JobService {
       for (const [resourceId, entries] of sshGroups) {
         const res = this.db.getResource(resourceId)
         if (!res) continue
-        const status = await this.ssh.checkAlive(resourceId).catch(() => null)
-        if (!status || status.state !== 'connected') {
-          // 2FA disconnected -> pause polling quietly while preserving lastObservedAt
-          continue
-        }
+        if (options.background && (this.pollSchedule.get(resourceId)?.nextAt ?? 0) > Date.now()) continue
         const cmd = buildBatchedPollCommand(
           res.scheduler,
           entries.map((e) => ({
@@ -828,8 +1002,15 @@ export class JobService {
             workDir: e.node.remoteDir!,
           })),
         )
-        const out = await this.ssh.exec(resourceId, cmd, { timeoutMs: 25000 }).catch(() => null)
-        if (!out) continue
+        const out = await this.ssh.exec(resourceId, cmd, { timeoutMs: 25000, autoConnect: false }).catch(() => null)
+        const valid = !!out && out.exitCode === 0 && out.stdout.includes('===EXITS===')
+        this.setResourceSchedule(
+          this.pollSchedule,
+          resourceId,
+          entries.some((entry) => entry.node.status === 'running'),
+          valid && !out?.stdout.includes('===DEGRADED==='),
+        )
+        if (!valid || !out) continue
 
         // Map back per job
         const compositeNodes = entries.map((e) => ({ ...e.node, nodeId: `${e.job.id}:${e.node.nodeId}` }))
@@ -838,9 +1019,10 @@ export class JobService {
         for (const e of entries) {
           const upd = parsed.get(`${e.job.id}:${e.node.nodeId}`)
           if (!upd) continue
-          const cur = byJob.get(e.job.id) ?? this.db.getJob(e.job.id) ?? e.job
+          const cur = byJob.get(e.job.id) ?? this.db.getJob(e.job.id)
+          if (!cur || cur.cancelRequestedAt) continue
           const nextNodes = cur.nodes.map((n) =>
-            n.nodeId === e.node.nodeId
+            n.nodeId === e.node.nodeId && n.attemptId === e.node.attemptId && observesNode(n)
               ? {
                   ...n,
                   status: upd.status ?? n.status,
@@ -861,11 +1043,12 @@ export class JobService {
       }
     } finally {
       this.pollingInFlight = false
+      this.startMonitor()
     }
   }
 
   private async finalizeNodeUpdates(prevJob: JobRecord, nextNodes: JobNodeState[]): Promise<void> {
-    if (this.isDeleted(prevJob.id)) return
+    if (this.isDeleted(prevJob.id) || this.db.getJob(prevJob.id)?.cancelRequestedAt) return
     const now = new Date().toISOString()
     const agg = aggregateWorkflowJobStatus(nextNodes)
     const becameTerminal = prevJob.status !== agg.status &&
@@ -881,7 +1064,7 @@ export class JobService {
     }
     nextJob = this.saveAndEmit(nextJob, prevJob)
 
-    if (nextJob.workflowId && isActiveJobStatus(nextJob.status)) {
+    if (nextJob.workflowId && nextNodes.some((node) => node.status === 'pending')) {
       const wf = this.db.getWorkflow(nextJob.workflowId)
       if (wf) {
         await this.advanceReadyWorkflowNodes(nextJob, wf)
@@ -905,15 +1088,11 @@ export class JobService {
 
   async onResourceReconnected(resourceId: string): Promise<void> {
     if (this.disposed) return
-    await this.processPendingStops(resourceId).catch(() => {})
-    const unknownJobs = this.db.listJobs().filter(
-      (j) => j.status === 'unknown' && j.nodes.some((n) => n.resourceId === resourceId),
-    )
-    for (const j of unknownJobs) {
-      await this.controlJob(j.id, 'reconcile').catch(() => {})
-    }
-    await this.pollOnce().catch(() => {})
-    this.startMonitor()
+    this.stopSchedule.delete(resourceId)
+    this.pollSchedule.delete(resourceId)
+    // Resume only this resource; uncertain submission receipts are reconciled
+    // explicitly rather than triggering a burst of per-job scheduler queries.
+    await this.pollOnce({ resourceId }).catch(() => {})
   }
 
   async controlJob(
@@ -936,41 +1115,46 @@ export class JobService {
     }
 
     if (action === 'cancel') {
-      const sshTargets = new Map<string, { scheduler: SchedulerKind; ids: Set<string>; attempts: Set<string> }>()
-      for (const node of job.nodes) {
-        if (!isActiveJobStatus(node.status) && node.status !== 'unknown') continue
+      if (job.cancelRequestedAt) {
+        await this.processPendingStops()
+        return this.db.getJob(job.id) ?? job
+      }
+      if (!isJobInProgress(job)) return job
+      const nodes = job.nodes.map((node): JobNodeState => {
+        if (!isActiveJobStatus(node.status) && node.status !== 'unknown') return node
         const res = this.db.getResource(node.resourceId)
-        if (!res) continue
-        if (res.kind === 'local') {
-          killLocalProcessTree(node.schedulerJobId)
-        } else {
-          let entry = sshTargets.get(res.id)
-          if (!entry) {
-            entry = { scheduler: res.scheduler, ids: new Set(), attempts: new Set() }
-            sshTargets.set(res.id, entry)
-          }
-          if (node.schedulerJobId) entry.ids.add(node.schedulerJobId)
-          if (node.attemptId) entry.attempts.add(node.attemptId)
-          if (job.attemptId) entry.attempts.add(job.attemptId)
+        if (node.status === 'pending' || (node.status === 'submitting' && this.stagingJobs.has(job.id))) {
+          return { ...node, status: 'cancelled' }
         }
-      }
-      for (const [resId, entry] of sshTargets) {
-        const cmd = buildStopJobCommand(entry.scheduler, {
-          schedulerJobIds: [...entry.ids],
-          attemptIds: [...entry.attempts],
-        })
-        await this.ssh.exec(resId, cmd, { timeoutMs: 25000 }).catch(() => {})
-      }
-      return this.saveAndEmit({
+        if (res?.kind === 'local' && node.schedulerJobId) {
+          killLocalProcessTree(node.schedulerJobId)
+          if (!isProcessAliveLocal(node.schedulerJobId)) return { ...node, status: 'cancelled' }
+        }
+        return { ...node, status: 'unknown', errorSummary: ARRIVAL_UNCONFIRMED }
+      })
+      const awaiting = nodes.some((node) => node.status === 'unknown')
+      const requested: JobRecord = {
         ...job,
-        status: 'cancelled',
-        needsAttention: false,
-        nodes: job.nodes.map((n) => (isActiveJobStatus(n.status) || n.status === 'unknown' ? { ...n, status: 'cancelled' } : n)),
+        status: awaiting ? 'unknown' : 'cancelled',
+        cancelRequestedAt: awaiting ? now : undefined,
+        errorSummary: awaiting ? ARRIVAL_UNCONFIRMED : undefined,
+        needsAttention: awaiting,
+        errorHandled: false,
+        nodes,
         updatedAt: now,
-      }, job)
+      }
+      if (awaiting) this.enqueueStopsForJob(requested, undefined, true)
+      const saved = this.saveAndEmit(requested, job)
+      if (!awaiting) return saved
+      await this.processPendingStops()
+      return this.db.getJob(job.id) ?? saved
     }
 
     if (action === 'reconcile') {
+      if (job.cancelRequestedAt) {
+        await this.processPendingStops()
+        return this.db.getJob(job.id) ?? job
+      }
       // Never auto-resubmit unknown jobs: inspect scheduler & .aimlab-exit.json first
       let changed = false
       const nextNodes = [...job.nodes]
@@ -982,15 +1166,15 @@ export class JobService {
         if (res.kind === 'local') {
           const exitPath = join(node.localDir, '.aimlab-exit.json')
           if (existsSync(exitPath)) {
-            const match = parseReconcileOutput('direct', readFileSync(exitPath, 'utf8'), node.attemptId)
-            if (match.status) {
+            const match = parseExitReceipt(readFileSync(exitPath, 'utf8'), node.attemptId)
+            if (match) {
               nextNodes[i] = {
                 ...node,
-                status: match.status,
+                status: match.exitCode === 0 ? 'completed' : 'failed',
                 exitCode: match.exitCode ?? node.exitCode,
                 startedAt: match.startedAt ?? node.startedAt,
                 finishedAt: match.finishedAt ?? node.finishedAt,
-                errorSummary: match.status === 'completed' ? undefined : node.errorSummary,
+                errorSummary: match.exitCode === 0 ? undefined : `Exited with code ${match.exitCode}`,
               }
               changed = true
             }
@@ -998,11 +1182,14 @@ export class JobService {
           continue
         }
         if (!node.remoteDir) continue
+        const exitPath = remotePathQuote(`${node.remoteDir}/.aimlab-exit.json`)
         const cmd = res.scheduler === 'slurm'
-          ? `squeue -h -o "%i|%T|%k" 2>/dev/null | grep ${shellQuote(node.attemptId)} || true; sacct -n -P -X -o JobID,State,ExitCode,Comment 2>/dev/null | grep ${shellQuote(node.attemptId)} || true; cat ${shellQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
-          : `bjobs -noheader -J ${shellQuote('aimlab_' + node.attemptId)} -o "jobid stat" 2>/dev/null || true; cat ${shellQuote(node.remoteDir + '/.aimlab-exit.json')} 2>/dev/null || true`
-        const out = await this.ssh.exec(res.id, cmd, { timeoutMs: 20000 }).catch(() => null)
-        if (out) {
+          ? `squeue -h -u "$(id -un)" -o "%i|%T|%k" 2>/dev/null | grep -F -- ${shellQuote(node.attemptId)} || true; sacct -n -P -X -u "$(id -un)" -o JobID,State,ExitCode,Comment 2>/dev/null | grep -F -- ${shellQuote(node.attemptId)} || true; cat ${exitPath} 2>/dev/null || true`
+          : res.scheduler === 'lsf'
+            ? `bjobs -noheader -J ${shellQuote('aimlab_' + node.attemptId)} -o "jobid stat" 2>/dev/null || true; cat ${exitPath} 2>/dev/null || true`
+            : `cat ${exitPath} 2>/dev/null || true`
+        const out = await this.ssh.exec(res.id, cmd, { timeoutMs: 20000, autoConnect: false }).catch(() => null)
+        if (out?.exitCode === 0) {
           const match = parseReconcileOutput(res.scheduler, out.stdout, node.attemptId)
           if (match.schedulerJobId || match.status) {
             nextNodes[i] = {
@@ -1025,23 +1212,38 @@ export class JobService {
       return this.db.getJob(jobId)!
     }
 
-    // retry from failed/unknown node
-    const targetNode = nodeId ? job.nodes.find((n) => n.nodeId === nodeId) : job.nodes.find((n) => n.status === 'failed' || n.status === 'unknown')
-    if (!targetNode) throw new Error('No failed or target node found to retry')
+    // An unobserved scheduler result cannot authorize another submission.
+    const targetNode = nodeId ? job.nodes.find((n) => n.nodeId === nodeId) : job.nodes.find((n) => n.status === 'failed')
+    if (job.cancelRequestedAt || targetNode?.status === 'unknown' || (!targetNode && job.status === 'unknown')) {
+      throw new Error('提交或停止回执待核对，不能重试状态未知的节点。')
+    }
+    if (targetNode?.status !== 'failed') throw new Error('只有明确失败的节点可以重试。')
+    if (job.nodes.some((node) => node.status === 'submitting') || this.advancingJobs.has(job.id)) {
+      throw new Error('该作业已有节点正在准备或提交。')
+    }
     const res = this.db.getResource(targetNode.resourceId)
     if (!res) throw new Error(`Resource not found: ${targetNode.resourceId}`)
     const wf = job.workflowId ? this.db.getWorkflow(job.workflowId) : null
     const wfNode = wf?.nodes.find((n) => n.id === targetNode.nodeId)
-    const command = wfNode?.command || 'bash run.sh'
+    if (wf?.edges.some((edge) => edge.toNodeId === targetNode.nodeId
+      && !job.nodes.some((node) => node.nodeId === edge.fromNodeId && node.status === 'completed'))) {
+      throw new Error('请先完成此节点的上游作业，再重试该节点。')
+    }
+    const command = targetNode.command ?? wfNode?.command
+    if (!command) throw new Error('旧记录未保留原始命令；请核对原输入后发起新的作业。')
     const resetNode: JobNodeState = {
       ...targetNode,
       attemptId: `att-${randomUUID().slice(0, 12)}`,
       status: 'submitting',
+      schedulerJobId: undefined,
       errorSummary: undefined,
       exitCode: undefined,
+      startedAt: undefined,
+      finishedAt: undefined,
     }
     const updated = this.saveAndEmit({
       ...job,
+      schedulerJobId: targetNode.nodeId === job.nodes[0]?.nodeId ? undefined : job.schedulerJobId,
       status: 'submitting',
       needsAttention: false,
       errorHandled: false,
@@ -1049,7 +1251,16 @@ export class JobService {
       nodes: job.nodes.map((n) => (n.nodeId === targetNode.nodeId ? resetNode : n)),
       updatedAt: now,
     })
-    return this.dispatchSingleNode(updated, resetNode, res, command, res.toolEnvs[targetNode.toolId]?.envActivate, wfNode?.biasValidation)
+    let preCommands: string[] | undefined
+    this.stagingJobs.add(jobId)
+    try {
+      if (wf && wfNode) preCommands = await this.stageIncomingArtifacts(updated, wf, resetNode, res)
+    } catch (err) {
+      return this.recordSubmissionError(updated, [resetNode.nodeId], false, err)
+    } finally {
+      this.stagingJobs.delete(jobId)
+    }
+    return this.dispatchSingleNode(updated, resetNode, res, command, res.toolEnvs[targetNode.toolId]?.envActivate, wfNode?.biasValidation, preCommands)
   }
 
   async inspectLogs(jobId: string, nodeId?: string, tailLines = 200): Promise<{
@@ -1085,7 +1296,7 @@ export class JobService {
       }
     }
 
-    const dir = shellQuote(node.remoteDir)
+    const dir = remotePathQuote(node.remoteDir)
     const cmd = [
       'echo "===STDOUT==="',
       `tail -n ${Math.max(10, Math.min(2000, tailLines))} ${dir}/stdout.log 2>/dev/null || true`,
@@ -1120,7 +1331,7 @@ export class JobService {
       if (!existsSync(abs)) throw new Error(`Output file not found: ${cleanName}`)
       rawText = readFileSync(abs, 'utf8')
     } else {
-      const remoteFile = shellQuote(`${node.remoteDir}/${cleanName}`)
+      const remoteFile = remotePathQuote(`${node.remoteDir}/${cleanName}`)
       const awkCmd = `total=$(wc -l < ${remoteFile} 2>/dev/null || echo 0); step=$(( total / ${maxPoints} + 1 )); awk -v s="$step" 'NR==1 || NR%s==0' ${remoteFile}`
       const out = await this.ssh.exec(res.id, awkCmd, { timeoutMs: 20000 })
       if (out.exitCode !== 0) throw new Error(out.output || `Failed to read ${cleanName}`)

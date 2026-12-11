@@ -78,6 +78,7 @@ function isJobInProgress(job: JobRecord): boolean {
 }
 
 function statusLabel(job: JobRecord): string {
+  if (job.cancelRequestedAt) return '取消待确认'
   if (job.status === 'completed') return job.needsAttention && !job.lastViewedAt ? '已完成 · 未查看' : '已完成'
   if (job.status === 'failed') {
     if (job.errorHandled) return '异常 · 已处理'
@@ -116,6 +117,17 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
     if (!selectedJob) return null
     return selectedJob.nodes.find((n) => n.nodeId === selectedNodeId) ?? selectedJob.nodes[0] ?? null
   }, [selectedJob, selectedNodeId])
+
+  const controlSelectedJob = async (action: 'cancel' | 'reconcile' | 'retry' | 'ack_error', nodeId?: string) => {
+    if (!selectedJob) return
+    setNotice(null)
+    try {
+      const { job } = await clientApi.controlJob(selectedJob.id, action, nodeId)
+      if (job.cancelRequestedAt) setNotice('已记录取消请求，等待确认远端停止。')
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+    }
+  }
 
   const linkedWorkflow = React.useMemo(() => {
     if (!selectedJob?.workflowId) return null
@@ -409,20 +421,23 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
               'div',
               { className: 'aml-job-actions' },
               h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void loadLogs(selectedJob.id, selectedNode?.nodeId) }, loadingLogs ? '刷新中...' : '刷新日志'),
-              (selectedJob.status === 'running' || selectedJob.status === 'queued' || selectedJob.status === 'submitting')
-                ? h('button', { type: 'button', className: 'aml-btn aml-btn-danger', onClick: () => void clientApi.controlJob(selectedJob.id, 'cancel') }, '取消作业')
+              !selectedJob.cancelRequestedAt && isJobInProgress(selectedJob)
+                ? h('button', { type: 'button', className: 'aml-btn aml-btn-danger', onClick: () => void controlSelectedJob('cancel') }, '取消作业')
                 : null,
-              selectedJob.status === 'unknown'
-                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'reconcile') }, '查询队列与退出记录 (不重提)')
+              selectedJob.status === 'unknown' || selectedJob.nodes.some((node) => node.status === 'unknown')
+                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void controlSelectedJob('reconcile') },
+                    selectedJob.cancelRequestedAt ? '查询停止状态' : '查询队列与退出记录 (不重提)')
                 : null,
-              (selectedJob.status === 'failed' || selectedJob.status === 'unknown')
+              !selectedJob.cancelRequestedAt && (selectedJob.status === 'failed' || selectedJob.status === 'unknown')
                 ? h(
                     React.Fragment,
                     null,
-                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'ack_error') }, '标记已处理'),
-                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.controlJob(selectedJob.id, 'retry', selectedNode?.nodeId) }, '重试该节点'),
+                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void controlSelectedJob('ack_error') }, '标记已处理'),
                     h('button', { type: 'button', className: 'aml-btn aml-btn-primary', onClick: () => void handleAskAgentDiagnose(selectedJob, selectedNode) }, '交给 Agent 诊断修复'),
                   )
+                : null,
+              !selectedJob.cancelRequestedAt && selectedNode?.status === 'failed'
+                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void controlSelectedJob('retry', selectedNode.nodeId) }, '重试该节点')
                 : null,
               h(
                 'button',

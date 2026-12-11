@@ -22,17 +22,25 @@ export function apply(ctx: DshPluginContext): void {
   let jobs: JobService | null = null
 
   const listeners = new Set<(ev: AimlabEvent) => void>()
+  const connectedResources = new Set<string>()
+  const automaticProbes = new Set<string>()
   const emit = (ev: AimlabEvent): void => {
     for (const fn of listeners) {
       try { fn(ev) } catch {}
     }
-    if (ev.type === 'ssh.status' && ev.status.state === 'connected') {
-      void getJobs().onResourceReconnected(ev.status.resourceId)
-      const res = getDb().getResource(ev.status.resourceId)
-      if (res && res.kind === 'ssh' && !res.clusterProbe) {
-        void getSsh().probeResource(res.id).catch(() => {})
-      }
+    if (ev.type !== 'ssh.status') return
+    const { resourceId, state } = ev.status
+    if (state !== 'connected') {
+      connectedResources.delete(resourceId)
+      return
     }
+    if (connectedResources.has(resourceId)) return
+    connectedResources.add(resourceId)
+    void getJobs().onResourceReconnected(resourceId)
+    const resource = getDb().getResource(resourceId)
+    if (resource?.kind !== 'ssh' || resource.clusterProbe || automaticProbes.has(resourceId)) return
+    automaticProbes.add(resourceId)
+    void getSsh().probeResource(resourceId).catch(() => {}).finally(() => automaticProbes.delete(resourceId))
   }
   const subscribe = (fn: (ev: AimlabEvent) => void): (() => void) => {
     listeners.add(fn)
@@ -67,6 +75,8 @@ export function apply(ctx: DshPluginContext): void {
     workflows = null
     db = null
     listeners.clear()
+    connectedResources.clear()
+    automaticProbes.clear()
   }
 
   if (typeof ctx.effect === 'function') {
@@ -157,14 +167,14 @@ export function apply(ctx: DshPluginContext): void {
         const wfs = sessionId ? database.listWorkflows(sessionId) : []
         const latestWf = wfs[0]
         const openAnns = latestWf ? latestWf.annotations.filter((a) => a.status !== 'resolved').length : 0
-        const allJobs = database.listJobs()
-        const active = allJobs.filter((j) => isActiveJobStatus(j.status)).length
-        const unread = allJobs.filter((j) => j.needsAttention).length
+        const sessionJobs = sessionId ? database.listJobs({ sessionId }) : []
+        const active = sessionJobs.filter((j) => isActiveJobStatus(j.status)).length
+        const unread = sessionJobs.filter((j) => j.needsAttention).length
         const dynamicLines = [
           '## 当前运行态摘要',
           `- 计算资源: ${resources || 'local'}`,
           latestWf ? `- 当前会话计算流程: ${latestWf.title} (${latestWf.id}, 节点=${latestWf.nodes.length}, 待处理批注=${openAnns})` : '- 当前会话计算流程: 暂无',
-          `- 全局作业: 运行/排队=${active}, 未查看完成或待处理异常=${unread}`,
+          `- 当前会话作业: 运行/排队=${active}, 未查看完成或待处理异常=${unread}`,
         ].join('\n')
         return runtimeAgentsText ? `${runtimeAgentsText}\n\n${dynamicLines}` : dynamicLines
       },

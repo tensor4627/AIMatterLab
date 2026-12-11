@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type {
   ConcreteFileRef,
@@ -66,6 +66,91 @@ export class FileConflictError extends Error {
     this.relativePath = relativePath
     this.expectedSha256 = expectedSha256
     this.actualSha256 = actualSha256
+  }
+}
+
+interface ConcreteChange {
+  readonly file: ConcreteFileRef
+  readonly original: Buffer | null
+  content: string
+}
+
+function readConcreteBytes(path: string): Buffer | null {
+  try {
+    return readFileSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+function persistConcreteChanges(changes: Iterable<ConcreteChange>, save: () => WorkflowRecord): WorkflowRecord {
+  const staged: Array<{
+    change: ConcreteChange
+    replacement: string
+    backup?: string
+    originalMode?: number
+    installed: boolean
+    keepBackup?: boolean
+  }> = []
+
+  try {
+    for (const change of changes) {
+      if (change.content === (change.original?.toString('utf8') ?? '')) continue
+      const path = change.file.absolutePath
+      const parent = dirname(path)
+      mkdirSync(parent, { recursive: true })
+      const temporary = join(parent, `.aimlab-${randomUUID()}`)
+      const entry = {
+        change, replacement: `${temporary}.tmp`, installed: false,
+        backup: change.original === null ? undefined : `${temporary}.bak`,
+        originalMode: change.original === null ? undefined : statSync(path).mode & 0o777,
+      }
+      staged.push(entry)
+      writeFileSync(entry.replacement, change.content, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+      if (entry.backup && change.original) writeFileSync(entry.backup, change.original, { flag: 'wx', mode: 0o600 })
+      chmodSync(entry.replacement, entry.originalMode ?? (0o666 & ~process.umask()))
+    }
+
+    for (const entry of staged) {
+      const { file, original } = entry.change
+      const current = readConcreteBytes(file.absolutePath)
+      if (original === null ? current !== null : !current?.equals(original)) {
+        throw new FileConflictError(file.id, file.relativePath, sha256Text(original?.toString('utf8') ?? ''), sha256Text(current?.toString('utf8') ?? ''))
+      }
+      renameSync(entry.replacement, file.absolutePath)
+      entry.installed = true
+    }
+
+    return save()
+  } catch (error) {
+    const failures: unknown[] = []
+    for (const entry of staged.reverse()) {
+      if (!entry.installed) continue
+      const { file, content } = entry.change
+      try {
+        if (!readConcreteBytes(file.absolutePath)?.equals(Buffer.from(content))) {
+          throw new Error(`Concrete file ${file.relativePath} changed during save`)
+        }
+        if (entry.backup) {
+          if (entry.originalMode !== undefined) chmodSync(entry.backup, entry.originalMode)
+          renameSync(entry.backup, file.absolutePath)
+        } else rmSync(file.absolutePath)
+      } catch (rollbackError) {
+        entry.keepBackup = true
+        failures.push(new Error(`Could not restore ${file.relativePath}${entry.backup ? ` from ${entry.backup}` : ''}`, { cause: rollbackError }))
+      }
+    }
+    if (failures.length) throw new AggregateError([error, ...failures], 'Could not save or restore all concrete files')
+    throw error
+  } finally {
+    for (const entry of staged) {
+      for (const path of [entry.replacement, entry.keepBackup ? undefined : entry.backup]) {
+        if (path) {
+          try { rmSync(path, { force: true }) } catch { /* Keep the result of the save or rollback. */ }
+        }
+      }
+    }
   }
 }
 
@@ -204,6 +289,7 @@ export class WorkflowService {
     const wf = this.db.getWorkflow(workflowId)
     if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
     const now = new Date().toISOString()
+    const changes = new Map<string, ConcreteChange>()
 
     const nextNodes = wf.nodes.map((node) => {
       if (node.id !== nodeId) return node
@@ -211,28 +297,31 @@ export class WorkflowService {
         Object.hasOwn(updates, p.key) ? { ...p, value: updates[p.key], modifiedBy } : p,
       )
       const nextFiles = node.concreteFiles.map((file) => {
-        const current = existsSync(file.absolutePath) ? readFileSync(file.absolutePath, 'utf8') : ''
-        const diskSha = sha256Text(current)
-        if (!opts?.force && existsSync(file.absolutePath) && file.sha256 && diskSha !== file.sha256) {
+        let change = changes.get(file.absolutePath)
+        if (!change) {
+          const original = readConcreteBytes(file.absolutePath)
+          change = { file, original, content: original?.toString('utf8') ?? '' }
+          changes.set(file.absolutePath, change)
+        }
+        const diskSha = sha256Text(change.original?.toString('utf8') ?? '')
+        if (!opts?.force && change.original !== null && file.sha256 && diskSha !== file.sha256) {
           throw new FileConflictError(file.id, file.relativePath, file.sha256, diskSha)
         }
-        const nextContent = applyParamsToFile(current, nextParams, file.format, file.id)
-        if (nextContent !== current) {
-          mkdirSync(dirname(file.absolutePath), { recursive: true })
-          writeFileSync(file.absolutePath, nextContent, 'utf8')
-        }
-        const sha = sha256Text(nextContent)
+        change.content = applyParamsToFile(change.content, nextParams, file.format, file.id)
+        return file
+      }).map((file) => {
+        const sha = sha256Text(changes.get(file.absolutePath)!.content)
         return sha === file.sha256 ? file : { ...file, sha256: sha, updatedAt: now }
       })
       return { ...node, params: nextParams, concreteFiles: nextFiles }
     })
 
-    return this.db.upsertWorkflow({
+    return persistConcreteChanges(changes.values(), () => this.db.upsertWorkflow({
       ...wf,
       revision: wf.revision + 1,
       nodes: nextNodes,
       updatedAt: now,
-    })
+    }))
   }
 
   readConcreteFile(workflowId: string, nodeId: string, fileId: string): {

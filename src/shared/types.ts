@@ -168,6 +168,7 @@ export interface JobNodeState {
   readonly scheduler: SchedulerKind
   readonly schedulerJobId?: string
   readonly attemptId: string
+  readonly command?: string
   readonly localDir: string
   readonly remoteDir?: string
   readonly status: JobStatus
@@ -198,6 +199,7 @@ export interface JobRecord {
   readonly lastViewedAt: string | null
   readonly lastObservedAt: string | null
   readonly errorSummary?: string
+  readonly cancelRequestedAt?: string
   readonly nodes: readonly JobNodeState[]
   readonly submittedAt: string
   readonly updatedAt: string
@@ -232,6 +234,7 @@ export interface PendingJobStop {
   readonly scheduler: SchedulerKind
   readonly schedulerJobIds: readonly string[]
   readonly attemptIds: readonly string[]
+  readonly unconfirmedAttemptIds?: readonly string[]
   readonly createdAt: string
   readonly lastAttemptAt?: string
   readonly lastError?: string
@@ -255,7 +258,7 @@ export type AimlabEvent =
   | { readonly type: 'job.stops.updated'; readonly pendingStops: readonly PendingJobStop[] }
   | { readonly type: 'job.alert'; readonly jobId: string; readonly status: JobStatus; readonly title: string }
   | { readonly type: 'ssh.status'; readonly status: ResourceStatusSnapshot }
-  | { readonly type: 'terminal.data'; readonly termId: string; readonly data: string }
+  | { readonly type: 'terminal.data'; readonly termId: string; readonly data: string; readonly offset?: number }
   | { readonly type: 'terminal.exit'; readonly termId: string; readonly code: number | null }
   | { readonly type: 'settings.updated'; readonly settings: PluginSettings }
   | { readonly type: 'resource.updated' }

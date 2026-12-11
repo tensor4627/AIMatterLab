@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { Readable } from 'node:stream'
+import { basename, join } from 'node:path'
 import test from 'node:test'
 import {
   buildBatchedDagSubmitCommand,
@@ -21,11 +21,15 @@ import {
   buildSftpArgs,
   detectWslAvailable,
   parseClusterProbeOutput,
+  remotePathQuote,
   resolveTransportMode,
+  SshManager,
   toWslPath,
   truncateHeadTail,
 } from '../src/ssh/transport.ts'
-import { buildRelaySshArgs, buildWinSshArgs, openWinRelay } from '../src/ssh/win-relay.ts'
+import { buildRelaySshArgs, buildWinSshArgs, openWinRelay, type PtySpawner } from '../src/ssh/win-relay.ts'
+
+import type { StateDatabase } from '../src/storage/db.ts'
 
 const SAMPLE_SSH: SshConfig = {
   host: 'cluster.nju.edu.cn',
@@ -257,29 +261,37 @@ test('parseClusterProbeOutput detects Slurm/LSF/direct schedulers, queues, GPU a
   assert.deepEqual(directProbe.queues, [])
 })
 
-test('openWinRelay completes handoff, survives echoing PTY without false ssh_relay_exited, and runs exec', async (t) => {
-  const canWsl = process.platform === 'win32' && detectWslAvailable()
-  if (!canWsl && process.platform === 'win32') {
+const localRelayPty: PtySpawner = (file, args, { cols, rows }) => {
+  const pty = spawnWslPty(cols, rows, [file, ...args])
+  return {
+    ...pty,
+    // Model an upstream canonical terminal that the Python worker cannot set raw,
+    // including the bootstrap command whose size depends on the compressed worker.
+    write: (data) => pty.write(data.split(/([\r\n])/).map((line) => line.slice(0, 4095)).join('')),
+  }
+}
+
+const POSIX_TEST_SHELL = { file: '/bin/sh', args: ['-i'] }
+
+test('openWinRelay completes echoing handoff and transfers binary through a canonical upstream', { timeout: 15_000 }, async (t) => {
+  if (process.platform === 'win32' && !detectWslAvailable()) {
     t.skip('WSL PTY not available on this Windows host')
     return
   }
 
-  const spawner = (file: string, args: string[], opts: { cols: number; rows: number }) =>
-    spawnWslPty(opts.cols, opts.rows, [file, ...args])
-
   const lostReasons: string[] = []
   const relay = openWinRelay(
-    spawner,
+    localRelayPty,
     SAMPLE_SSH,
     () => {},
     (reason) => lostReasons.push(reason),
-    { useWsl: true, commandOverride: { file: '/bin/sh', args: ['-i'] } },
+    { useWsl: true, commandOverride: POSIX_TEST_SHELL },
   )
   try {
     await new Promise((r) => setTimeout(r, 300))
-    const ok = await relay.confirmAuthenticated()
-    assert.equal(ok, true, 'Expected shell confirmation over echoing PTY')
-    await relay.startRelay()
+    const handoff = await Promise.all([relay.confirmAuthenticated(), relay.confirmAuthenticated()])
+    assert.deepEqual(handoff, [true, true], 'Expected shell confirmation over echoing PTY')
+    await Promise.all([relay.startRelay(), relay.startRelay()])
     const [, , , concurrentOut] = await Promise.all([
       relay.check(),
       relay.check(),
@@ -292,10 +304,15 @@ test('openWinRelay completes handoff, survives echoing PTY without false ssh_rel
     assert.equal(out.exitCode, 0)
     assert.match(out.stdout, /RELAY_E2E_OK/)
 
-    // Heavy 100 KB stdout burst stress test (verifies non-blocking fd 1 queue in RELAY_PY)
-    const burst = await relay.exec("python3 -c \"print('A'*102400)\"")
+    // Saturate the PTY output queues while multiplexing data and a ping.
+    const [burst, fast] = await Promise.all([
+      relay.exec("python3 -c \"print('A'*2097152)\""),
+      relay.exec('printf FAST; exit 7'),
+      relay.check(),
+    ])
     assert.equal(burst.exitCode, 0)
-    assert.equal(burst.stdout.trim().length, 102400)
+    assert.equal(burst.stdout.trim().length, 2097152)
+    assert.deepEqual(fast, { stdout: 'FAST', stderr: '', exitCode: 7 })
 
     // Large 24 KB input payload stress test (verifies non-blocking write queue in POSIX_PTY_SHIM)
     const bigInput = await relay.exec(`python3 -c "s='${'B'.repeat(24000)}'; print(len(s))"`)
@@ -310,20 +327,43 @@ test('openWinRelay completes handoff, survives echoing PTY without false ssh_rel
     }
 
     // Native lossless 150 KB random binary file round-trip (putFile + getFile)
-    const tmp = mkdtempSync(join(tmpdir(), 'aml-relay-bin-'))
+    const tmp = mkdtempSync(join(process.cwd(), '.relay-fixture-'))
     const srcBin = join(tmp, 'src.bin')
     const dstBin = join(tmp, 'dst.bin')
-    const remoteBin = `/tmp/aml-test-bin-${process.pid}.dat`
+    const remoteBin = `./${basename(tmp)}/uploaded.bin`
     try {
       const payload = randomBytes(150 * 1024)
       const expectedSha = createHash('sha256').update(payload).digest('hex')
       writeFileSync(srcBin, payload)
-      const up = await relay.putFile(srcBin, remoteBin)
+      const remoteOther = `${remoteBin}.other`
+      const [up, other] = await Promise.all([
+        relay.putFile(srcBin, remoteBin),
+        relay.putStream(Readable.from([Buffer.from('parallel')]), remoteOther),
+        relay.check(),
+      ])
       assert.equal(up.bytes, payload.byteLength)
+      assert.equal(other.bytes, 8)
       const dl = await relay.getFile(remoteBin, dstBin)
       assert.equal(dl.bytes, payload.byteLength)
       const actualSha = createHash('sha256').update(readFileSync(dstBin)).digest('hex')
       assert.equal(actualSha, expectedSha)
+      assert.equal((await relay.exec(`cat ${remoteOther}`)).stdout, 'parallel')
+      await relay.exec(`rm -f ${remoteOther}`)
+
+      await assert.rejects(relay.putFile(join(tmp, 'missing.bin'), remoteBin), /ENOENT/)
+      const badSource = Readable.from((async function* () {
+        yield Buffer.from('not a complete archive')
+        throw new Error('producer failed after writing')
+      })())
+      await assert.rejects(relay.putStream(badSource, remoteBin), /producer failed/)
+      await assert.rejects(relay.putStream(new Readable({ read() {} }), remoteBin, 100), /upload timed out/)
+      await assert.rejects(relay.putStream(Readable.from([Buffer.from('not a complete archive')]), remoteBin, 1000,
+        Promise.reject(new Error('tar nonzero'))), /tar nonzero/)
+      await assert.rejects(relay.getFile(`${remoteBin}.missing`, dstBin), /No such file/)
+      assert.equal(createHash('sha256').update(readFileSync(dstBin)).digest('hex'), expectedSha)
+      await relay.getFile(remoteBin, dstBin)
+      assert.equal(createHash('sha256').update(readFileSync(dstBin)).digest('hex'), expectedSha)
+      await assert.rejects(relay.exec('sleep 1', 100), /timed out/)
     } finally {
       await relay.exec(`rm -f ${remoteBin}`).catch(() => {})
       rmSync(tmp, { recursive: true, force: true })
@@ -336,13 +376,156 @@ test('openWinRelay completes handoff, survives echoing PTY without false ssh_rel
   }
 })
 
+for (const fault of ['ACK offset mismatch', 'fend timeout', 'missing upload fragment', 'truncated input frame', 'missing download frame'] as const) {
+  test(`relay file protocol rejects ${fault}`, { timeout: 10_000 }, async (t) => {
+    if (process.platform === 'win32' && !detectWslAvailable()) {
+      t.skip('WSL PTY not available on this Windows host')
+      return
+    }
+    const tmp = mkdtempSync(join(process.cwd(), '.relay-fixture-'))
+    const remote = `./${basename(tmp)}/remote.bin`
+    const local = join(tmp, 'local.bin')
+    const pty = localRelayPty(POSIX_TEST_SHELL.file, POSIX_TEST_SHELL.args, { cols: 120, rows: 30 })
+    let dropped = false
+    let signalDropped: () => void = () => {}
+    const droppedUploadFrame = new Promise<void>((resolve) => { signalDropped = resolve })
+    const spawner: PtySpawner = () => ({
+      ...pty,
+      write(line) {
+        if (fault === 'truncated input frame' && !dropped && /^\d+:\+:\d+:/.test(line)) {
+          dropped = true
+          pty.write(line.slice(0, -5) + '\n')
+          return
+        }
+        if (fault === 'missing upload fragment' && !dropped) {
+          const frame = /^\d+:\.:\d+:([A-Za-z0-9+/=]+)\n$/.exec(line)
+          if (frame && JSON.parse(Buffer.from(frame[1], 'base64').toString())[0] === 'fdata') {
+            dropped = true
+            signalDropped()
+            return
+          }
+        }
+        pty.write(line)
+      },
+      onData(cb) {
+        let pending = ''
+        pty.onData((data) => {
+          pending += data
+          let end: number
+          while ((end = pending.indexOf('\n')) >= 0) {
+            const line = pending.slice(0, end + 1)
+            pending = pending.slice(end + 1)
+            if (fault === 'fend timeout' && line.includes('"fok"') && line.includes('"fend"')) continue
+            if (fault === 'missing download frame' && line.includes('"data"')) continue
+            cb(fault === 'ACK offset mismatch' ? line.replace(/"fdata",\d+/, '"fdata",999999') : line)
+          }
+        })
+      },
+    })
+    const relay = openWinRelay(spawner, SAMPLE_SSH, () => {}, () => {}, { commandOverride: POSIX_TEST_SHELL })
+    try {
+      // The auth proof is emitted on its own newline independently of the prompt.
+      assert.equal(await relay.confirmAuthenticated(), true)
+      await relay.startRelay()
+      writeFileSync(local, 'existing destination')
+      if (fault === 'truncated input frame') {
+        const command = `printf should-not-run > ${remotePathQuote(remote)}; # ${'A'.repeat(9000)}`
+        await assert.rejects(relay.exec(command, 3000), /ssh_relay_exited|ssh_connection_closed/)
+        assert.equal(existsSync(join(tmp, 'remote.bin')), false)
+      } else if (fault === 'missing download frame') {
+        writeFileSync(join(tmp, 'remote.bin'), randomBytes(96 * 1024))
+        await assert.rejects(relay.getFile(remote, local), /ssh_relay_missing_frame/)
+        assert.equal(readFileSync(local, 'utf8'), 'existing destination')
+      } else if (fault === 'missing upload fragment') {
+        const upload = assert.rejects(relay.putStream(Readable.from([randomBytes(88 * 1024)]), remote, 3000), /ssh_relay_exited|ssh_connection_closed/)
+        await Promise.race([droppedUploadFrame, upload])
+        await Promise.all([upload, assert.rejects(relay.check(), /ssh_relay_exited|ssh_connection_closed/)])
+        assert.equal(existsSync(join(tmp, 'remote.bin')), false)
+      } else {
+        await assert.rejects(relay.putStream(Readable.from([Buffer.from('upload')]), remote, 400),
+          fault === 'fend timeout' ? /upload timed out/ : /ACK offset mismatch/)
+        if (fault === 'ACK offset mismatch') {
+          // Subsequent exec checks that fabort was processed before observing the filesystem.
+          await relay.exec('true')
+          assert.equal(existsSync(join(tmp, 'remote.bin')), false)
+        }
+      }
+    } finally {
+      relay.close()
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+}
+
+test('relay directory upload validates both tar completion and archive integrity before extraction', { timeout: 15_000 }, async (t) => {
+  if (process.platform === 'win32' && !detectWslAvailable()) {
+    t.skip('WSL PTY not available on this Windows host')
+    return
+  }
+  assert.equal(remotePathQuote('~'), '"$HOME"')
+  assert.equal(remotePathQuote('~/a b'), '"$HOME"\'/a b\'')
+  assert.equal(remotePathQuote('/tmp/~'), "'/tmp/~'")
+  const tmp = mkdtempSync(join(process.cwd(), '.relay-fixture-'))
+  const local = join(tmp, 'source')
+  const target = join(tmp, "directory with ' quote")
+  const broken = join(tmp, 'broken-destination')
+  const failed = join(tmp, 'failed-producer-destination')
+  const remoteTmpDir = toWslPath(tmp)
+  const resource = { id: 'fixture', name: 'local PTY fixture', kind: 'ssh', ssh: { ...SAMPLE_SSH, bastionMenu: true } } as ResourceRecord
+  const manager = new SshManager({ getResource: () => resource } as unknown as StateDatabase, () => {})
+  const relay = manager.startRelaySession(resource.id, () => localRelayPty(POSIX_TEST_SHELL.file, POSIX_TEST_SHELL.args, { cols: 120, rows: 30 }), () => {})
+  try {
+    const payload = randomBytes(192 * 1024)
+    mkdirSync(local)
+    writeFileSync(join(local, 'binary.dat'), payload)
+    // Keep all data under the local fixture while testing ~/ on both ends.
+    relay.writeAuth(`export HOME=${remotePathQuote(remoteTmpDir)}\r`)
+    assert.equal(await relay.confirmAuthenticated(), true)
+    await relay.startRelay()
+    const result = await manager.transfer(resource.id, { direction: 'upload', localPath: local, remotePath: "~/directory with ' quote" })
+    assert.equal(result.method, 'relay-native-tar')
+    assert.ok((result.bytes ?? 0) > 84 * 1024)
+    assert.deepEqual(readFileSync(join(target, 'binary.dat')), payload)
+    const cwd = await manager.exec(resource.id, 'wc -c < binary.dat', { cwd: "~/directory with ' quote" })
+    assert.equal(Number(cwd.stdout), payload.length)
+    await relay.putFile(join(local, 'binary.dat'), '~/single.bin')
+    const single = await manager.exec(resource.id, 'wc -c < single.bin', { cwd: '~' })
+    assert.equal(Number(single.stdout), payload.length)
+
+    manager.getRelay = () => ({
+      ...relay,
+      async putStream(source, archive, timeout, beforeCommit) {
+        const up = await relay.putStream(source, archive, timeout, beforeCommit)
+        // Corrupt the exact staging file after an otherwise successful relay ACK.
+        const truncate = await relay.exec(`truncate -s ${Math.floor(up.bytes / 2)} -- ${remotePathQuote(archive)}`)
+        assert.equal(truncate.exitCode, 0)
+        return up
+      },
+    })
+    await assert.rejects(manager.transfer(resource.id, { direction: 'upload', localPath: local, remotePath: '~/broken-destination' }), /tar validation or extract failed/)
+    assert.equal(existsSync(broken), false)
+
+    manager.getRelay = () => ({
+      ...relay,
+      putStream(source, archive, timeout, beforeCommit) {
+        return relay.putStream(source, archive, timeout, beforeCommit!.then(() => { throw new Error('tar failed (2): fixture') }))
+      },
+    })
+    await assert.rejects(manager.transfer(resource.id, { direction: 'upload', localPath: local, remotePath: '~/failed-producer-destination' }), /tar failed \(2\)/)
+    assert.equal(existsSync(failed), false)
+  } finally {
+    relay.close()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('buildStopJobCommand cancels explicit IDs and sweeps downstream DAG nodes by attemptId', () => {
   const slurmStop = buildStopJobCommand('slurm', {
     schedulerJobIds: ['101', '102', '101', 'not-numeric'],
     attemptIds: ['att-main', 'att-main-n2'],
   })
   assert.match(slurmStop, /scancel 101 102/)
-  assert.match(slurmStop, /squeue -h -o "%i\|%k"/)
+  assert.match(slurmStop, /squeue -h -u "\$\(id -un\)" -o "%i\|%k"/)
   assert.match(slurmStop, /aimlab:att-main\|aimlab:att-main-\*\|aimlab:att-main-n2\|aimlab:att-main-n2-\*/)
   assert.match(slurmStop, /AIMLAB_STOP_OK/)
 

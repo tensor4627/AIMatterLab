@@ -48,9 +48,8 @@
 - **退出自证与产物交接**：每个包装脚本内置 5 行 `trap` 尾钩，退出时向作业目录写入 `.aimlab-exit.json`；若节点声明偏置校验或显式 AOTI，则在主命令前注入目标环境验证步骤并在不兼容时以非零退出码直接失败。DAG 边声明了 `artifactName` 时，同资源下游节点自动在运行前软链上游产物，跨资源由本地宿主自动复制或流式传输接力。
 - **防重提、离线恢复与断线补齐**（[src/jobs/service.ts](../src/jobs/service.ts)）：
   - 提交前先持久化唯一 `attemptId` 与 `submitting` 状态；回执丢失记为 `unknown`，通过 `parseReconcileOutput` 查询调度器中的 `aimlab:<attemptId>` 记录与 `.aimlab-exit.json` 退出文件以查明真实状态，严禁自动重提。
-  - 插件宿主启动时若本地数据库存在，非阻塞启动恢复巡检（`pollOnce` + `startMonitor`），自动接续客户端关闭期间仍在运行的本地或远程作业。
-  - 交互式 2FA SSH 断开时静默暂停该资源轮询并保留 `lastObservedAt`；当用户在终端完成重新认证并触发 `ssh.status = connected` 时，`onResourceReconnected` 自动查询并恢复 `unknown` 任务的真实状态，并立即执行全量状态同步。
-- **单连接合并轮询与远端抽样**：同一集群多个活跃作业合并为一条 `squeue` + `sacct` + `.aimlab-exit.json`（或 `bjobs`）查询；大日志只读 `tail -n`，数值曲线在远端通过 `awk` 均匀抽样至最多 500 点再回传渲染 SVG。
+  - 插件启动后恢复本地作业和已连通资源的巡检。后台监视和待停止作业重试仅使用现有 SSH 连接；重连后同步该资源并继续待停止作业。回执不明的提交仍可手动核对。
+- **单连接合并轮询与远端抽样**：每个资源每轮合并查询活跃作业，Slurm 仅对 `squeue` 中未出现的 ID 查询 `sacct`。自动轮询对运行中作业至少间隔 15 秒，对仅排队的作业至少间隔 30 秒，并错开各资源的请求。断开或查询失败后退避。大日志只读 `tail -n`，曲线在远端抽样至最多 500 点。
 
 ## 5. 跨平台 SSH 复用与内置终端
 
@@ -58,7 +57,9 @@
   - **Linux / macOS**：原生 OpenSSH `ControlMaster=yes` + `0700` 私有 socket 目录。
   - **Windows（已安装 WSL2）**：通过 `wsl.exe -- ssh` 调用 WSL 内原生 Linux `ControlMaster`（socket 置于 WSL `/tmp`）。
   - **Windows（无 WSL 纯 Windows 兼容）**：自动降级为 [src/ssh/win-relay.ts](../src/ssh/win-relay.ts)，在内置终端完成一次 2FA 登录后启动单连接复用 Relay，对外提供一致的 `exec`、`transfer` 与复用 shell 能力。
-- **流式传输与 PTY 合帧**：目录传输采用单通道 `tar czf - | ssh ... tar xzf -`；[src/ssh/terminal.ts](../src/ssh/terminal.ts) 优先加载 `@lydell/node-pty`（缺失时降级 Python PTY/pipe），终端输出按 16ms 合帧后通过单一 `/aimlab/events` SSE 长连接推送至前端。
+- **连接复用**：同一资源的命令和 SFTP 使用已建立的主连接或 Relay。密钥建连按资源合并，失败后退避。不同资源各自维护连接。
+- **文件传输**：文件先写入目标目录中的临时文件，成功后再替换目标。目录上传在远端暂存并校验归档，校验通过后解包。跨远端资源的作业产物先经本机暂存，再通过下游资源的连接上传。
+- **内置终端**：Windows 原生 SSH 登录使用 ConPTY。终端输出按 16 毫秒合帧，通过 `/aimlab/events` 推送至前端。
 
 ## 6. Agent 工具、运行时准则与常用命令
 

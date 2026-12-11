@@ -151,7 +151,7 @@ export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
                 h(
                   'label',
                   null,
-                  '状态轮询间隔 (秒)',
+                  '自动状态轮询基准 (秒)',
                   h('input', {
                     className: 'aml-input',
                     type: 'number',
@@ -159,6 +159,7 @@ export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
                     value: String(settings.pollIntervalSec),
                     onChange: (e: { target: HTMLInputElement }) => void updateSetting({ pollIntervalSec: Math.max(5, Number(e.target.value) || 15) }),
                   }),
+                  h('span', { className: 'aml-muted' }, '按资源合并查询。运行中至少间隔 15 秒，排队中至少 30 秒，连接失败时会延长间隔。'),
                 ),
                 h(
                   'label',
@@ -349,7 +350,7 @@ export function AimlabBundleConfig() {
     h(
       'div',
       { className: 'aml-muted' },
-      `计算资源 ${snap.resources.length} 个 · 作业 ${snap.jobs.length} 项 · 默认轮询 ${snap.settings?.pollIntervalSec ?? 15}s`,
+      `计算资源 ${snap.resources.length} 个 · 作业 ${snap.jobs.length} 项 · 自动轮询基准 ${snap.settings?.pollIntervalSec ?? 15}s`,
     ),
   )
 }

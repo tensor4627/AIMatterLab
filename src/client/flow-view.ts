@@ -25,6 +25,10 @@ interface ParamEditorState {
   readonly content: string
 }
 
+const nodeKey = (workflowId: string, nodeId: string): string => JSON.stringify([workflowId, nodeId])
+
+type ParamDraft = Record<string, string | number | boolean>
+
 function ParamControl(props: {
   readonly param: ParamSpec
   readonly value: string | number | boolean
@@ -219,17 +223,18 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
   const [selectedWfId, setSelectedWfId] = React.useState<string>('')
   const [selectedNodeId, setSelectedNodeId] = React.useState<string>('')
   const [collapsed, setCollapsed] = React.useState(() => getStoreSnapshot().settings?.defaultFlowLayout === 'overview')
-  const [draftsByNode, setDraftsByNode] = React.useState<Record<string, Record<string, string | number | boolean>>>({})
-  const [savingNodeId, setSavingNodeId] = React.useState<string | null>(null)
-  const [fileEditor, setFileEditor] = React.useState<ParamEditorState | null>(null)
-  const [annotationDraft, setAnnotationDraft] = React.useState<{
+  const [draftsByNode, setDraftsByNode] = React.useState<Record<string, ParamDraft>>({})
+  const [savingNodes, setSavingNodes] = React.useState<ReadonlySet<string>>(() => new Set())
+  const [openFileEditor, setFileEditor] = React.useState<ParamEditorState | null>(null)
+  const [openAnnotationDraft, setAnnotationDraft] = React.useState<{
+    workflowId: string
     scope: 'workflow' | 'node' | 'param'
     nodeId?: string
     paramKey?: string
     text: string
   } | null>(null)
   const [notice, setNotice] = React.useState<string | null>(null)
-  const [conflictNodeId, setConflictNodeId] = React.useState<string | null>(null)
+  const [conflict, setConflict] = React.useState<{ workflowId: string; nodeId: string } | null>(null)
 
   React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot()), sessionId), [sessionId])
 
@@ -241,6 +246,9 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
     () => sessionWorkflows.find((w) => w.id === selectedWfId) ?? sessionWorkflows[0] ?? null,
     [sessionWorkflows, selectedWfId],
   )
+  const fileEditor = openFileEditor?.workflowId === activeWf?.id ? openFileEditor : null
+  const annotationDraft = openAnnotationDraft?.workflowId === activeWf?.id ? openAnnotationDraft : null
+  const conflictNodeId = conflict?.workflowId === activeWf?.id ? conflict?.nodeId : undefined
 
   React.useEffect(() => {
     if (!activeWf) return
@@ -261,46 +269,59 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
 
   const selectedNode = activeWf?.nodes.find((n) => n.id === selectedNodeId) ?? activeWf?.nodes[0] ?? null
 
+  const clearDraft = (key: string, previous: ParamDraft | undefined): void => {
+    setDraftsByNode((drafts) => {
+      if (!previous || drafts[key] !== previous) return drafts
+      const next = { ...drafts }
+      delete next[key]
+      return next
+    })
+  }
+
+  const updateDraft = (key: string, param: string, value: string | number | boolean) => {
+    setDraftsByNode((drafts) => ({ ...drafts, [key]: { ...drafts[key], [param]: value } }))
+  }
+
   const handleSaveNodeParams = async (nodeId: string) => {
     if (!activeWf) return
-    const updates = draftsByNode[nodeId]
+    const workflowId = activeWf.id
+    const key = nodeKey(workflowId, nodeId)
+    const updates = draftsByNode[key]
     if (!updates || Object.keys(updates).length === 0) return
-    setSavingNodeId(nodeId)
+    setSavingNodes((saving) => new Set(saving).add(key))
     setNotice(null)
-    setConflictNodeId(null)
+    setConflict(null)
     try {
-      await clientApi.updateParams(activeWf.id, nodeId, updates)
-      setDraftsByNode((prev) => {
-        const next = { ...prev }
-        delete next[nodeId]
-        return next
-      })
+      await clientApi.updateParams(workflowId, nodeId, updates)
+      clearDraft(key, updates)
       setNotice('参数已保存并同步至确定形式文件')
     } catch (err) {
       if (err instanceof ApiError && (err.status === 409 || err.code === 'FILE_CONFLICT')) {
-        setConflictNodeId(nodeId)
+        setConflict({ workflowId, nodeId })
         setNotice(`磁盘上的确定形式文件已被外部修改：${err.message}`)
       } else {
         setNotice(err instanceof Error ? err.message : String(err))
       }
     } finally {
-      setSavingNodeId(null)
+      setSavingNodes((saving) => {
+        const next = new Set(saving)
+        next.delete(key)
+        return next
+      })
     }
   }
 
   const handleReloadFromDisk = async (nodeId: string) => {
     if (!activeWf) return
-    await clientApi.syncFromDisk(activeWf.id, nodeId)
-    setDraftsByNode((prev) => {
-      const next = { ...prev }
-      delete next[nodeId]
-      return next
-    })
+    const workflowId = activeWf.id
+    const key = nodeKey(workflowId, nodeId)
+    await clientApi.syncFromDisk(workflowId, nodeId)
+    clearDraft(key, draftsByNode[key])
     if (fileEditor && fileEditor.nodeId === nodeId) {
-      const out = await clientApi.readConcreteFile(activeWf.id, nodeId, fileEditor.fileId)
-      setFileEditor({ ...fileEditor, sha256: out.file.sha256, content: out.content })
+      const out = await clientApi.readConcreteFile(workflowId, nodeId, fileEditor.fileId)
+      setFileEditor((current) => current === fileEditor ? { ...fileEditor, sha256: out.file.sha256, content: out.content } : current)
     }
-    setConflictNodeId(null)
+    setConflict((current) => current?.workflowId === workflowId && current.nodeId === nodeId ? null : current)
     setNotice('已从磁盘重新加载最新确定形式文件与参数')
   }
 
@@ -332,16 +353,13 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
         fileEditor.content,
         fileEditor.sha256,
       )
-      setDraftsByNode((prev) => {
-        const next = { ...prev }
-        delete next[fileEditor.nodeId]
-        return next
-      })
-      setFileEditor(null)
+      const key = nodeKey(fileEditor.workflowId, fileEditor.nodeId)
+      clearDraft(key, draftsByNode[key])
+      setFileEditor((current) => current === fileEditor ? null : current)
       setNotice('确定形式源文件已保存并反向同步到参数面板')
     } catch (err) {
       if (err instanceof ApiError && (err.status === 409 || err.code === 'FILE_CONFLICT')) {
-        setConflictNodeId(fileEditor.nodeId)
+        setConflict({ workflowId: fileEditor.workflowId, nodeId: fileEditor.nodeId })
         setNotice(`保存冲突：${err.message}`)
       } else {
         setNotice(err instanceof Error ? err.message : String(err))
@@ -371,7 +389,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
       sessionId,
       `${prefix}\n${targetText}\n\n请先调用 aimlab_workflow(action="get", workflowId="${activeWf.id}") 查看当前配置与批注，再通过 upsert 更新流程与确定形式文件（设置 resolveAnnotations=true）。`,
     )
-    setAnnotationDraft(null)
+    setAnnotationDraft((current) => current === annotationDraft ? null : current)
     setNotice(sent ? '批注已保存并发送给当前会话 Agent 修订' : '批注已保存；请在下方对话栏告知 Agent 处理')
   }
 
@@ -394,6 +412,23 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
       h('p', { className: 'aml-muted' }, '在下方对话栏描述你的科学计算目标，Agent 会自动倒推工具链、配置参数并生成确定形式文件。'),
       h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void refreshBootstrap(sessionId) }, '刷新'),
     )
+  }
+
+  const renderNodeParams = (node: WorkflowNode, layout: 'horizontal' | 'vertical') => {
+    const key = nodeKey(activeWf.id, node.id)
+    return h(NodeParamPanel, {
+      key,
+      layout,
+      workflow: activeWf,
+      node,
+      drafts: draftsByNode[key] ?? {},
+      onDraftChange: (param: string, value: string | number | boolean) => updateDraft(key, param, value),
+      onSaveParams: () => void handleSaveNodeParams(node.id),
+      onOpenFile: (fileId: string) => void handleOpenFile(node.id, fileId),
+      onAnnotate: (scope: 'node' | 'param', paramKey?: string) =>
+        setAnnotationDraft({ workflowId: activeWf.id, scope, nodeId: node.id, paramKey, text: '' }),
+      saving: savingNodes.has(key),
+    })
   }
 
   return h(
@@ -464,7 +499,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
                     '重新加载磁盘最新内容',
                   )
                 : null,
-              h('button', { type: 'button', className: 'aml-btn-link', onClick: () => { setNotice(null); setConflictNodeId(null) } }, '×'),
+              h('button', { type: 'button', className: 'aml-btn-link', onClick: () => { setNotice(null); setConflict(null) } }, '×'),
             ),
           )
         : null,
@@ -496,7 +531,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
                     {
                       type: 'button',
                       className: 'aml-btn aml-btn-ghost',
-                      onClick: () => setAnnotationDraft({ scope: 'workflow', text: '' }),
+                      onClick: () => setAnnotationDraft({ workflowId: activeWf.id, scope: 'workflow', text: '' }),
                     },
                     '整体流程批注',
                   ),
@@ -507,21 +542,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
                   ),
                 ),
               ),
-              activeWf.nodes.map((node) =>
-                h(NodeParamPanel, {
-                  key: node.id,
-                  layout: 'horizontal',
-                  workflow: activeWf,
-                  node,
-                  drafts: draftsByNode[node.id] ?? {},
-                  onDraftChange: (k: string, v: string | number | boolean) =>
-                    setDraftsByNode((prev) => ({ ...prev, [node.id]: { ...(prev[node.id] ?? {}), [k]: v } })),
-                  onSaveParams: () => void handleSaveNodeParams(node.id),
-                  onOpenFile: (fid: string) => void handleOpenFile(node.id, fid),
-                  onAnnotate: (scope: 'node' | 'param', paramKey?: string) => setAnnotationDraft({ scope, nodeId: node.id, paramKey, text: '' }),
-                  saving: savingNodeId === node.id,
-                }),
-              ),
+              activeWf.nodes.map((node) => renderNodeParams(node, 'horizontal')),
             ),
           )
         : h(
@@ -546,7 +567,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
                     {
                       type: 'button',
                       className: 'aml-btn aml-btn-ghost',
-                      onClick: () => setAnnotationDraft({ scope: 'workflow', text: '' }),
+                      onClick: () => setAnnotationDraft({ workflowId: activeWf.id, scope: 'workflow', text: '' }),
                     },
                     '对整体流程提意见',
                   ),
@@ -561,25 +582,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
             h(
               'aside',
               { className: 'aml-flow-param-pane' },
-              selectedNode
-                ? h(NodeParamPanel, {
-                    key: selectedNode.id,
-                    layout: 'vertical',
-                    workflow: activeWf,
-                    node: selectedNode,
-                    drafts: draftsByNode[selectedNode.id] ?? {},
-                    onDraftChange: (k: string, v: string | number | boolean) =>
-                      setDraftsByNode((prev) => ({
-                        ...prev,
-                        [selectedNode.id]: { ...(prev[selectedNode.id] ?? {}), [k]: v },
-                      })),
-                    onSaveParams: () => void handleSaveNodeParams(selectedNode.id),
-                    onOpenFile: (fid: string) => void handleOpenFile(selectedNode.id, fid),
-                    onAnnotate: (scope: 'node' | 'param', paramKey?: string) =>
-                      setAnnotationDraft({ scope, nodeId: selectedNode.id, paramKey, text: '' }),
-                    saving: savingNodeId === selectedNode.id,
-                  })
-                : null,
+              selectedNode ? renderNodeParams(selectedNode, 'vertical') : null,
             ),
           ),
     ),

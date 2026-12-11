@@ -1,5 +1,5 @@
 import type { JobNodeState, JobStatus, PluginSettings, ResourceRecord, SchedulerKind } from '../shared/types.ts'
-import { shellQuote } from '../ssh/transport.ts'
+import { remotePathQuote, shellQuote } from '../ssh/transport.ts'
 
 export function resolveSchedulerDefaults(
   resource: ResourceRecord,
@@ -60,13 +60,15 @@ export function buildSlurmHeader(opts: {
   readonly defaults?: ResourceRecord['schedulerDefaults']
 }): string {
   const d = opts.defaults
+  // The submission command enters the run directory before invoking Slurm.
+  const workDir = opts.workDir.startsWith('/') ? opts.workDir : '.'
   const lines = [
     '#!/usr/bin/env bash',
     `#SBATCH --job-name=${opts.jobName}`,
     `#SBATCH --comment=aimlab:${opts.attemptId}`,
-    `#SBATCH --chdir=${opts.workDir}`,
-    `#SBATCH --output=${opts.workDir}/stdout.log`,
-    `#SBATCH --error=${opts.workDir}/stderr.log`,
+    `#SBATCH --chdir=${workDir}`,
+    `#SBATCH --output=${workDir}/stdout.log`,
+    `#SBATCH --error=${workDir}/stderr.log`,
   ]
   if (d?.partition) lines.push(`#SBATCH --partition=${d.partition}`)
   if (d?.account) lines.push(`#SBATCH --account=${d.account}`)
@@ -82,12 +84,13 @@ export function buildLsfHeader(opts: {
   readonly defaults?: ResourceRecord['schedulerDefaults']
 }): string {
   const d = opts.defaults
+  const workDir = opts.workDir.startsWith('/') ? opts.workDir : '.'
   const lines = [
     '#!/usr/bin/env bash',
     `#BSUB -J aimlab_${opts.attemptId}`,
-    `#BSUB -cwd ${opts.workDir}`,
-    `#BSUB -o ${opts.workDir}/stdout.log`,
-    `#BSUB -e ${opts.workDir}/stderr.log`,
+    `#BSUB -cwd ${workDir}`,
+    `#BSUB -o ${workDir}/stdout.log`,
+    `#BSUB -e ${workDir}/stderr.log`,
   ]
   if (d?.queue) lines.push(`#BSUB -q ${d.queue}`)
   if (d?.walltime) lines.push(`#BSUB -W ${d.walltime}`)
@@ -101,6 +104,16 @@ export interface DagSubmitEntry {
   readonly workDir: string
   readonly scriptName: string
   readonly parentNodeIds: readonly string[]
+}
+
+function printSubmissionReceipt(entries: readonly DagSubmitEntry[], getId: (index: number) => string): string[] {
+  return [
+    "printf '%s' '{'",
+    ...entries.map((entry, index) =>
+      `printf '%s"%s"' ${shellQuote(`${index > 0 ? ',' : ''}${JSON.stringify(entry.nodeId)}:`)} "${getId(index)}"`,
+    ),
+    "printf '%s\\n' '}'",
+  ]
 }
 
 export function buildBatchedDagSubmitCommand(
@@ -118,11 +131,12 @@ export function buildBatchedDagSubmitCommand(
         ? `--dependency=afterok:${parentIndices.map((idx) => `$JID_${idx}`).join(':')}`
         : ''
       lines.push(
-        `JID_${i}=$(cd ${shellQuote(entry.workDir)} && sbatch --parsable ${depFlag} ${shellQuote(entry.scriptName)} | cut -d';' -f1)`,
+        `OUT_${i}=$(cd ${remotePathQuote(entry.workDir)} && sbatch --parsable ${depFlag} ${shellQuote(entry.scriptName)})`,
+        `JID_${i}=\${OUT_${i}%%;*}`,
+        `case "$JID_${i}" in ''|*[!0-9]*) printf '%s\\n' 'Invalid Slurm job receipt' >&2; exit 1;; esac`,
       )
     })
-    const pairs = entries.map((e, i) => `"${e.nodeId}":"'"$JID_${i}"'"`).join(',')
-    lines.push(`printf '{${pairs}}\\n'`)
+    lines.push(...printSubmissionReceipt(entries, (index) => `$JID_${index}`))
     return lines.join('\n')
   }
 
@@ -136,13 +150,12 @@ export function buildBatchedDagSubmitCommand(
       const depExpr = parentIndices.map((idx) => `done($JID_${idx})`).join(' && ')
       const depFlag = depExpr ? `-w "${depExpr}"` : ''
       lines.push(
-        `OUT_${i}=$(cd ${shellQuote(entry.workDir)} && bsub ${depFlag} < ${shellQuote(entry.scriptName)})`,
+        `OUT_${i}=$(cd ${remotePathQuote(entry.workDir)} && bsub ${depFlag} < ${shellQuote(entry.scriptName)})`,
         `JID_${i}=$(printf '%s' "$OUT_${i}" | sed -n 's/.*Job <\\([0-9]*\\)>.*/\\1/p')`,
         `test -n "$JID_${i}"`,
       )
     })
-    const pairs = entries.map((e, i) => `"${e.nodeId}":"'"$JID_${i}"'"`).join(',')
-    lines.push(`printf '{${pairs}}\\n'`)
+    lines.push(...printSubmissionReceipt(entries, (index) => `$JID_${index}`))
     return lines.join('\n')
   }
 
@@ -150,12 +163,11 @@ export function buildBatchedDagSubmitCommand(
   const lines = [
     'set -e',
     'nohup bash -c ' + shellQuote(
-      entries.map((e) => `(cd ${shellQuote(e.workDir)} && bash ${shellQuote(e.scriptName)} > stdout.log 2> stderr.log)`).join(' && '),
+      entries.map((e) => `(cd ${remotePathQuote(e.workDir)} && bash ${shellQuote(e.scriptName)} > stdout.log 2> stderr.log)`).join(' && '),
     ) + ' >/dev/null 2>&1 &',
     'PID=$!',
   ]
-  const pairs = entries.map((e) => `"${e.nodeId}":"$PID"`).join(',')
-  lines.push(`printf '{${pairs}}\\n'`)
+  lines.push(...printSubmissionReceipt(entries, () => '$PID'))
   return lines.join('\n')
 }
 
@@ -163,21 +175,23 @@ export function buildBatchedPollCommand(
   scheduler: SchedulerKind,
   nodes: ReadonlyArray<{ readonly nodeId: string; readonly schedulerJobId?: string; readonly workDir: string }>,
 ): string {
-  const ids = nodes.map((n) => n.schedulerJobId).filter((v): v is string => Boolean(v && /^\d+$/.test(v)))
-  const parts: string[] = []
+  const ids = [...new Set(nodes.map((n) => n.schedulerJobId).filter((v): v is string => Boolean(v && /^[1-9]\d*$/.test(v))))]
+  const parts: string[] = ['POLL_ERROR=0']
 
   if (scheduler === 'slurm' && ids.length > 0) {
     const joined = ids.join(',')
     parts.push(
       'echo "===SQUEUE==="',
-      `squeue -h -j ${joined} -o "%i|%T" 2>/dev/null || true`,
+      `QUEUE_ROWS=$(squeue -h -j ${joined} -o "%i|%T" 2>/dev/null) || QUEUE_ROWS=''`,
+      'printf "%s\\n" "$QUEUE_ROWS"',
       'echo "===SACCT==="',
-      `sacct -n -P -X -j ${joined} -o JobID,State,ExitCode 2>/dev/null || true`,
+      `MISSING_IDS=$(printf '%s\\n' "$QUEUE_ROWS" | awk -F'|' -v ids=${shellQuote(joined)} '{seen[$1]=1} END {n=split(ids, jobs, ","); for (i=1; i<=n; i++) if (!seen[jobs[i]]) {printf "%s%s", sep, jobs[i]; sep=","}}')`,
+      'if [ -n "$MISSING_IDS" ]; then sacct -n -P -X -j "$MISSING_IDS" -o JobID,State,ExitCode 2>/dev/null || POLL_ERROR=1; fi',
     )
   } else if (scheduler === 'lsf' && ids.length > 0) {
     parts.push(
       'echo "===BJOBS==="',
-      `bjobs -noheader -o "jobid stat exit_code" ${ids.join(' ')} 2>/dev/null || true`,
+      `bjobs -noheader -o "jobid stat exit_code" ${ids.join(' ')} 2>/dev/null || POLL_ERROR=1`,
     )
   } else if (scheduler === 'direct' && ids.length > 0) {
     parts.push(
@@ -188,10 +202,12 @@ export function buildBatchedPollCommand(
 
   parts.push('echo "===EXITS==="')
   for (const n of nodes) {
+    const exitPath = remotePathQuote(n.workDir + '/.aimlab-exit.json')
     parts.push(
-      `if [ -f ${shellQuote(n.workDir + '/.aimlab-exit.json')} ]; then printf "%s|" ${shellQuote(n.nodeId)}; cat ${shellQuote(n.workDir + '/.aimlab-exit.json')}; fi`,
+      `if [ -f ${exitPath} ]; then printf "%s|" ${shellQuote(n.nodeId)}; tr -d '\\r\\n' < ${exitPath}; printf '\\n'; fi`,
     )
   }
+  parts.push('if [ "$POLL_ERROR" = 1 ]; then echo "===DEGRADED==="; fi')
   return parts.join('\n')
 }
 
@@ -231,6 +247,24 @@ export interface ParsedPollNodeUpdate {
   readonly errorSummary?: string
 }
 
+export function parseExitReceipt(output: string, attemptId: string): {
+  exitCode: number
+  startedAt?: string
+  finishedAt?: string
+} | undefined {
+  try {
+    const parsed = JSON.parse(output.replace(/^\uFEFF/, '')) as {
+      attemptId?: string
+      exitCode: number
+      startedAt?: string
+      finishedAt?: string
+    }
+    if (parsed.attemptId === attemptId && Number.isInteger(parsed.exitCode)) return parsed
+  } catch {
+    // A missing or partial exit receipt cannot establish a terminal state.
+  }
+}
+
 export function parseBatchedPollOutput(
   scheduler: SchedulerKind,
   output: string,
@@ -248,23 +282,12 @@ export function parseBatchedPollOutput(
     }
   }
 
-  const exitByNode = new Map<string, { exitCode: number; startedAt?: string; finishedAt?: string }>()
+  const exitByNode = new Map<string, string>()
   for (const line of sections.EXITS ?? []) {
     const sep = line.indexOf('|')
     if (sep <= 0) continue
     const nodeId = line.slice(0, sep)
-    try {
-      const parsed = JSON.parse(line.slice(sep + 1)) as { exitCode?: number; startedAt?: string; finishedAt?: string }
-      if (typeof parsed.exitCode === 'number') {
-        exitByNode.set(nodeId, {
-          exitCode: parsed.exitCode,
-          startedAt: parsed.startedAt,
-          finishedAt: parsed.finishedAt,
-        })
-      }
-    } catch {
-      // Ignore malformed partial exit file.
-    }
+    exitByNode.set(nodeId, line.slice(sep + 1))
   }
 
   const squeueById = new Map<string, JobStatus>()
@@ -305,7 +328,7 @@ export function parseBatchedPollOutput(
 
   const updates = new Map<string, ParsedPollNodeUpdate>()
   for (const node of nodes) {
-    const exitInfo = exitByNode.get(node.nodeId)
+    const exitInfo = parseExitReceipt(exitByNode.get(node.nodeId) ?? '', node.attemptId)
     if (exitInfo) {
       updates.set(node.nodeId, {
         status: exitInfo.exitCode === 0 ? 'completed' : 'failed',
@@ -385,20 +408,13 @@ export function parseReconcileOutput(
     if (!line) continue
 
     if (line.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(line) as {
-          attemptId?: string
-          exitCode?: number
-          startedAt?: string
-          finishedAt?: string
-        }
-        if (typeof parsed.exitCode === 'number' && (!parsed.attemptId || parsed.attemptId === attemptId)) {
-          result.status = parsed.exitCode === 0 ? 'completed' : 'failed'
-          result.exitCode = parsed.exitCode
-          result.startedAt = parsed.startedAt
-          result.finishedAt = parsed.finishedAt
-        }
-      } catch {}
+      const parsed = parseExitReceipt(line, attemptId)
+      if (parsed) {
+        result.status = parsed.exitCode === 0 ? 'completed' : 'failed'
+        result.exitCode = parsed.exitCode
+        result.startedAt = parsed.startedAt
+        result.finishedAt = parsed.finishedAt
+      }
       continue
     }
 
@@ -406,6 +422,8 @@ export function parseReconcileOutput(
       const parts = line.split('|')
       const jid = parts[0]?.trim()
       const st = parts[1]?.trim()
+      const tag = (parts[2]?.includes(':') && parts[2]?.match(/^\d+:/) ? parts[3] : parts[2])?.trim()
+      if (tag !== `aimlab:${attemptId}`) continue
       if (jid && /^\d+$/.test(jid)) result.schedulerJobId = jid
       if (st && !result.status) result.status = mapSlurmState(st)
       if (parts.length >= 4 && parts[2]?.includes(':')) {
@@ -429,38 +447,59 @@ export function parseReconcileOutput(
 
 export function buildStopJobCommand(
   scheduler: SchedulerKind,
-  target: { readonly schedulerJobIds: readonly string[]; readonly attemptIds: readonly string[] },
+  target: {
+    readonly schedulerJobIds: readonly string[]
+    readonly attemptIds: readonly string[]
+    readonly unconfirmedAttemptIds?: readonly string[]
+  },
 ): string {
-  const ids = [...new Set(target.schedulerJobIds.map((s) => s.trim()).filter((s) => /^\d+$/.test(s)))]
+  const ids = [...new Set(target.schedulerJobIds.map((s) => s.trim()).filter((s) => /^[1-9]\d*$/.test(s)))]
   const attempts = [...new Set(target.attemptIds.map((s) => s.trim()).filter((s) => /^[A-Za-z0-9_.-]+$/.test(s)))]
+  const unconfirmed = (target.unconfirmedAttemptIds ?? []).filter((s) => attempts.includes(s))
+  const lines = ['set -e']
 
-  const lines: string[] = []
-  if (scheduler === 'slurm') {
-    if (ids.length > 0) {
-      lines.push(`scancel ${ids.join(' ')} 2>/dev/null || true`)
-    }
-    if (attempts.length > 0) {
-      const patterns = attempts.flatMap((att) => [`aimlab:${att}`, `aimlab:${att}-*`]).join('|')
-      lines.push(
-        `EXTRA_IDS=$(squeue -h -o "%i|%k" 2>/dev/null | while IFS='|' read -r jid cmt; do case "$cmt" in ${patterns}) printf '%s ' "$jid" ;; esac; done)`,
-        'if [ -n "$EXTRA_IDS" ]; then scancel $EXTRA_IDS 2>/dev/null || true; fi',
-      )
-    }
-  } else if (scheduler === 'lsf') {
-    if (ids.length > 0) {
-      lines.push(`bkill ${ids.join(' ')} 2>/dev/null || true`)
-    }
-    if (attempts.length > 0) {
-      const patterns = attempts.flatMap((att) => [`aimlab_${att}`, `aimlab_${att}-*`]).join('|')
-      lines.push(
-        `EXTRA_IDS=$(bjobs -noheader -o "jobid job_name" 2>/dev/null | while read -r jid jname; do case "$jname" in ${patterns}) printf '%s ' "$jid" ;; esac; done)`,
-        'if [ -n "$EXTRA_IDS" ]; then bkill $EXTRA_IDS 2>/dev/null || true; fi',
-      )
-    }
-  } else {
+  if (scheduler === 'direct') {
     for (const pid of ids) {
-      lines.push(`kill -TERM -${pid} ${pid} 2>/dev/null || true; sleep 0.3; kill -KILL -${pid} ${pid} 2>/dev/null || true`)
+      lines.push(
+        `kill -TERM -${pid} ${pid} 2>/dev/null || true; sleep 0.3; kill -KILL -${pid} ${pid} 2>/dev/null || true`,
+        `if kill -0 -${pid} 2>/dev/null || kill -0 ${pid} 2>/dev/null; then printf '%s\\n' 'AIMLAB_STOP_PENDING'; exit 1; fi`,
+      )
     }
+    if (unconfirmed.length) lines.push("printf '%s\\n' 'AIMLAB_STOP_UNCONFIRMED'; exit 1")
+  } else {
+    const stopCommand = scheduler === 'slurm' ? 'scancel' : 'bkill'
+    const prefix = scheduler === 'slurm' ? 'aimlab:' : 'aimlab_'
+    const patterns = attempts.flatMap((attempt) => [prefix + attempt, prefix + attempt + '-*']).join('|')
+    lines.push(
+      scheduler === 'slurm'
+        ? 'scan_jobs() { squeue -h -u "$(id -un)" -o "%i|%k"; }'
+        : `scan_jobs() { if rows=$(LC_ALL=C bjobs -noheader -o "jobid job_name" 2>&1); then printf '%s\\n' "$rows" | awk 'NF>=2 {print $1 "|" $2}'; else case "$rows" in *"No unfinished job found"*) return 0;; *) printf '%s\\n' "$rows" >&2; return 1;; esac; fi; }`,
+      'ROWS=$(scan_jobs)',
+    )
+    if (ids.length) lines.push(`${stopCommand} ${ids.join(' ')} 2>/dev/null || true`)
+    if (patterns) {
+      lines.push(
+        `EXTRA_IDS=$(printf '%s\\n' "$ROWS" | while IFS='|' read -r jid tag; do case "$jid" in ''|*[!0-9]*) continue;; esac; case "$tag" in ${patterns}) printf '%s ' "$jid";; esac; done)`,
+        `if [ -n "$EXTRA_IDS" ]; then ${stopCommand} $EXTRA_IDS 2>/dev/null || true; fi`,
+      )
+    }
+    lines.push(
+      'AFTER=$(scan_jobs)',
+      'STOP_PENDING=0',
+    )
+    if (ids.length) lines.push(`if printf '%s\\n' "$AFTER" | cut -d'|' -f1 | grep -Eq '^${ids.length > 1 ? '(' + ids.join('|') + ')' : ids[0]}$'; then STOP_PENDING=1; fi`)
+    if (patterns) {
+      lines.push(
+        `EXTRA_AFTER=$(printf '%s\\n' "$AFTER" | while IFS='|' read -r jid tag; do case "$tag" in ${patterns}) printf '%s ' "$jid";; esac; done)`,
+        'if [ -n "$EXTRA_AFTER" ]; then STOP_PENDING=1; fi',
+      )
+    }
+    for (const attempt of unconfirmed) {
+      lines.push(
+        `if printf '%s\\n' "$ROWS" | while IFS='|' read -r jid tag; do case "$tag" in ${prefix}${attempt}|${prefix}${attempt}-*) printf '1';; esac; done | grep -q 1; then printf '%s\\n' ${shellQuote('AIMLAB_STOP_OBSERVED ' + attempt)}; else STOP_PENDING=1; fi`,
+      )
+    }
+    lines.push('if [ "$STOP_PENDING" -ne 0 ]; then printf "%s\\n" "AIMLAB_STOP_PENDING"; exit 1; fi')
   }
   lines.push('echo "AIMLAB_STOP_OK"')
   return lines.join('\n')

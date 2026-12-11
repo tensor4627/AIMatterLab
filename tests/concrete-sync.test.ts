@@ -184,3 +184,49 @@ test('WorkflowService materializes concrete files, detects cycles, and enforces 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('multi-file parameter saves leave files and revision intact on conflict or persistence failure', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aml-wf-multi-'))
+  const db = new StateDatabase(join(dir, 'data'))
+  t.after(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const service = new WorkflowService(db)
+  const fileIds = ['alpha', 'beta']
+  const initial = service.upsertWorkflow({
+    id: 'fixture', sessionId: 'fixture-session', workspaceRoot: join(dir, 'workspace'), title: 'Fixture',
+    nodes: [{
+      id: 'node', label: 'Fixture', toolId: 'mock', toolName: 'Mock', command: 'true',
+      params: fileIds.map((key): ParamSpec => ({
+        key, label: key, tier: 1, type: 'number', value: 1, fileRef: key,
+        binding: { kind: 'json_path', path: 'steps' },
+      })),
+      concreteFiles: fileIds.map((id) => ({ id, label: id, relativePath: `${id}.json`, format: 'json', content: '{}' })),
+    }],
+  })
+  const [first, second] = initial.nodes[0].concreteFiles.map((file) => file.absolutePath)
+  const firstOriginal = readFileSync(first, 'utf8')
+  const externalEdit = '{"steps":7,"comment":"external edit"}\n'
+  writeFileSync(second, externalEdit, 'utf8')
+
+  assert.throws(() => service.updateNodeParams('fixture', 'node', { alpha: 2, beta: 2 }), {
+    name: 'FileConflictError', fileId: 'beta',
+  })
+  assert.equal(readFileSync(first, 'utf8'), firstOriginal)
+  assert.equal(readFileSync(second, 'utf8'), externalEdit)
+  assert.equal(db.getWorkflow('fixture')?.revision, initial.revision)
+
+  const synced = service.syncNodeFilesFromDisk('fixture', 'node')
+  const fail = t.mock.method(db, 'upsertWorkflow', () => { throw new Error('fixture database write failure') })
+  assert.throws(() => service.updateNodeParams('fixture', 'node', { alpha: 2, beta: 2 }), /fixture database write failure/)
+  assert.equal(readFileSync(first, 'utf8'), firstOriginal)
+  assert.equal(readFileSync(second, 'utf8'), externalEdit)
+  assert.equal(db.getWorkflow('fixture')?.revision, synced.revision)
+  fail.mock.restore()
+
+  const saved = service.updateNodeParams('fixture', 'node', { alpha: 2, beta: 2 })
+  assert.equal(saved.revision, synced.revision + 1)
+  assert.equal(JSON.parse(readFileSync(first, 'utf8')).steps, 2)
+  assert.deepEqual(JSON.parse(readFileSync(second, 'utf8')), { steps: 2, comment: 'external edit' })
+})

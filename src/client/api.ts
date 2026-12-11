@@ -20,6 +20,7 @@ export interface TerminalSnapshot {
   readonly title: string
   readonly buffer: string
   readonly alive: boolean
+  readonly outputOffset?: number
 }
 
 export interface ClientSkillSummary {
@@ -30,6 +31,7 @@ export interface ClientSkillSummary {
 }
 
 export interface BootstrapPayload {
+  readonly eventSequence?: number
   readonly settings: PluginSettings
   readonly skills: readonly ClientSkillSummary[]
   readonly customTools: readonly ToolTemplate[]
@@ -81,9 +83,26 @@ let store: ClientStoreState = {
 }
 
 const listeners = new Set<() => void>()
-const terminalDataListeners = new Set<(termId: string, data: string) => void>()
+const terminalDataListeners = new Set<(terminal: TerminalSnapshot) => void>()
+const terminalInputQueues = new Map<string, Promise<void>>()
+const earlyTerminalOutput = new Map<string, TerminalOutput>()
+let openingTerminals = 0
 let eventSource: EventSource | null = null
 let activeSessionId: string | undefined
+let pendingBootstrap: {
+  readonly controller: AbortController
+  readonly changes: SequencedSnapshotChange[]
+  readonly openedTerminals: Set<string>
+  readonly closedTerminals: Set<string>
+} | undefined
+
+type TerminalOutput = Pick<TerminalSnapshot, 'buffer' | 'alive' | 'outputOffset'>
+type SnapshotChange = Extract<AimlabEvent, {
+  type: 'workflow.updated' | 'job.updated' | 'job.deleted' | 'job.stops.updated' | 'ssh.status' | 'settings.updated'
+}>
+type SequencedSnapshotChange = SnapshotChange & { readonly eventSequence?: number }
+
+const emptyTerminalOutput: TerminalOutput = { buffer: '', alive: true, outputOffset: 0 }
 
 function emitStore(): void {
   for (const fn of listeners) fn()
@@ -123,6 +142,42 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T
 }
 
+function sendTerminalInput(termId: string, data: string): Promise<void> {
+  const previous = terminalInputQueues.get(termId) ?? Promise.resolve()
+  const pending = previous.then(async () => {
+    await apiFetch('/aimlab/terminals/input', { method: 'POST', body: JSON.stringify({ termId, data }) })
+  })
+  terminalInputQueues.set(termId, pending)
+  // The host may have received failed input. Discard already queued keys and Enter without retrying.
+  const release = () => {
+    if (terminalInputQueues.get(termId) === pending) terminalInputQueues.delete(termId)
+  }
+  void pending.then(release, release)
+  return pending
+}
+
+const terminalOffset = (terminal: TerminalOutput): number => terminal.outputOffset ?? terminal.buffer.length
+
+function appendTerminalData(terminal: TerminalOutput, data: string, offset = terminalOffset(terminal)): TerminalOutput {
+  const previousOffset = terminalOffset(terminal)
+  const nextOffset = offset + data.length
+  if (nextOffset <= previousOffset) return terminal
+  const buffer = offset > previousOffset ? data : terminal.buffer + data.slice(previousOffset - offset)
+  return { ...terminal, buffer: buffer.slice(-65536), outputOffset: nextOffset }
+}
+
+function mergeTerminalSnapshot(snapshot: TerminalSnapshot, current?: TerminalOutput): TerminalSnapshot {
+  if (!current) return snapshot
+  const output = terminalOffset(current) > terminalOffset(snapshot)
+    ? appendTerminalData(snapshot, current.buffer, terminalOffset(current) - current.buffer.length)
+    : snapshot
+  return { ...snapshot, ...output, alive: snapshot.alive && current.alive }
+}
+
+function emitTerminalData(terminal: TerminalSnapshot): void {
+  for (const fn of terminalDataListeners) fn(terminal)
+}
+
 function applySettingsToDom(settings: PluginSettings | null): void {
   if (!settings || typeof document === 'undefined') return
   const root = document.documentElement
@@ -130,25 +185,47 @@ function applySettingsToDom(settings: PluginSettings | null): void {
   root.style.setProperty('--aml-mono-font-size', `${settings.terminalFontSize ?? 13}px`)
 }
 
-function applyEvent(ev: AimlabEvent): void {
+function applySnapshotChange(ev: SnapshotChange): void {
   if (ev.type === 'workflow.updated') {
     const rest = store.workflows.filter((w) => w.id !== ev.workflow.id)
     store = { ...store, workflows: [ev.workflow, ...rest].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) }
-    emitStore()
   } else if (ev.type === 'job.updated') {
     const rest = store.jobs.filter((j) => j.id !== ev.job.id)
     store = { ...store, jobs: sortJobsForPanel([ev.job, ...rest]) }
-    emitStore()
   } else if (ev.type === 'job.deleted') {
     store = {
       ...store,
       jobs: store.jobs.filter((j) => j.id !== ev.jobId),
       alerts: store.alerts.filter((a) => a.jobId !== ev.jobId),
     }
-    emitStore()
   } else if (ev.type === 'job.stops.updated') {
     store = { ...store, pendingStops: ev.pendingStops }
-    emitStore()
+  } else if (ev.type === 'ssh.status') {
+    store = { ...store, sshStatuses: { ...store.sshStatuses, [ev.status.resourceId]: ev.status } }
+  } else if (ev.type === 'settings.updated') {
+    store = { ...store, settings: ev.settings }
+    applySettingsToDom(ev.settings)
+  }
+}
+
+function applyEvent(ev: AimlabEvent & { readonly eventSequence?: number }): void {
+  if (ev.type === 'ready' || ev.type === 'resource.updated') {
+    void refreshBootstrap()
+  } else if (ev.type === 'terminal.data' || ev.type === 'terminal.exit') {
+    const current = store.terminals.find((terminal) => terminal.termId === ev.termId)
+    const output = current ?? earlyTerminalOutput.get(ev.termId) ?? emptyTerminalOutput
+    const next = ev.type === 'terminal.data'
+      ? appendTerminalData(output, ev.data, ev.offset)
+      : { ...output, alive: false }
+    if (!current) {
+      if (openingTerminals > 0) earlyTerminalOutput.set(ev.termId, next)
+      return
+    }
+    if (next === current) return
+    const terminal = { ...current, ...next }
+    store = { ...store, terminals: store.terminals.map((t) => t === current ? terminal : t) }
+    if (ev.type === 'terminal.data') emitTerminalData(terminal)
+    else emitStore()
   } else if (ev.type === 'job.alert') {
     if (store.settings?.notifyOnJobDone !== false) {
       const id = `${ev.jobId}-${Date.now()}`
@@ -158,28 +235,9 @@ function applyEvent(ev: AimlabEvent): void {
       }
       emitStore()
     }
-  } else if (ev.type === 'ssh.status') {
-    store = { ...store, sshStatuses: { ...store.sshStatuses, [ev.status.resourceId]: ev.status } }
-    emitStore()
-  } else if (ev.type === 'settings.updated') {
-    store = { ...store, settings: ev.settings }
-    applySettingsToDom(ev.settings)
-    emitStore()
-  } else if (ev.type === 'resource.updated') {
-    void refreshBootstrap(activeSessionId)
-  } else if (ev.type === 'terminal.data') {
-    store = {
-      ...store,
-      terminals: store.terminals.map((t) =>
-        t.termId === ev.termId ? { ...t, buffer: (t.buffer + ev.data).slice(-65536) } : t,
-      ),
-    }
-    for (const fn of terminalDataListeners) fn(ev.termId, ev.data)
-  } else if (ev.type === 'terminal.exit') {
-    store = {
-      ...store,
-      terminals: store.terminals.map((t) => (t.termId === ev.termId ? { ...t, alive: false } : t)),
-    }
+  } else {
+    pendingBootstrap?.changes.push(ev)
+    applySnapshotChange(ev)
     emitStore()
   }
 }
@@ -189,24 +247,38 @@ function ensureSse(): void {
   eventSource = new EventSource('/aimlab/events')
   eventSource.onmessage = (msg) => {
     try {
-      applyEvent(JSON.parse(msg.data) as AimlabEvent)
+      applyEvent(JSON.parse(msg.data) as AimlabEvent & { readonly eventSequence?: number })
     } catch {}
-  }
-  eventSource.onerror = () => {
-    // EventSource auto-reconnects; keep quiet.
   }
 }
 
 export async function refreshBootstrap(sessionId?: string): Promise<void> {
   if (sessionId) activeSessionId = sessionId
   ensureSse()
+  pendingBootstrap?.controller.abort()
+  const request = {
+    controller: new AbortController(),
+    changes: [] as SequencedSnapshotChange[],
+    openedTerminals: new Set<string>(),
+    closedTerminals: new Set<string>(),
+  }
+  pendingBootstrap = request
   store = { ...store, loading: true, error: null }
   emitStore()
   try {
     const qs = activeSessionId ? `?sessionId=${encodeURIComponent(activeSessionId)}` : ''
-    const data = await apiFetch<BootstrapPayload>(`/aimlab/bootstrap${qs}`)
+    const data = await apiFetch<BootstrapPayload>(`/aimlab/bootstrap${qs}`, { signal: request.controller.signal })
+    if (pendingBootstrap !== request) return
     const statusMap: Record<string, ResourceStatusSnapshot> = {}
     for (const st of data.sshStatuses) statusMap[st.resourceId] = st
+    const terminals = new Map(data.terminals
+      .filter((terminal) => !request.closedTerminals.has(terminal.termId))
+      .map((terminal) => [terminal.termId, mergeTerminalSnapshot(terminal, earlyTerminalOutput.get(terminal.termId))]))
+    for (const current of store.terminals) {
+      const snapshot = terminals.get(current.termId)
+      if (snapshot) terminals.set(current.termId, mergeTerminalSnapshot(snapshot, current))
+      else if (request.openedTerminals.has(current.termId)) terminals.set(current.termId, current)
+    }
     store = {
       loaded: true,
       loading: false,
@@ -219,17 +291,26 @@ export async function refreshBootstrap(sessionId?: string): Promise<void> {
       workflows: data.workflows,
       jobs: sortJobsForPanel(data.jobs),
       pendingStops: data.pendingStops ?? [],
-      terminals: data.terminals,
+      terminals: [...terminals.values()],
       alerts: store.alerts,
     }
     applySettingsToDom(data.settings)
+    for (const event of request.changes) {
+      if (event.eventSequence === undefined || data.eventSequence === undefined || event.eventSequence > data.eventSequence) {
+        applySnapshotChange(event)
+      }
+    }
+    for (const terminal of store.terminals) emitTerminalData(terminal)
   } catch (err) {
+    if (pendingBootstrap !== request) return
     store = {
       ...store,
       loading: false,
       error: err instanceof Error ? err.message : String(err),
     }
   }
+  if (pendingBootstrap !== request) return
+  pendingBootstrap = undefined
   emitStore()
 }
 
@@ -243,7 +324,7 @@ export function subscribeStore(listener: () => void, sessionId?: string): () => 
   return () => { listeners.delete(listener) }
 }
 
-export function subscribeTerminalData(fn: (termId: string, data: string) => void): () => void {
+export function subscribeTerminalData(fn: (terminal: TerminalSnapshot) => void): () => void {
   terminalDataListeners.add(fn)
   return () => { terminalDataListeners.delete(fn) }
 }
@@ -360,6 +441,14 @@ export const clientApi = {
     apiFetch<{ status: ResourceStatusSnapshot }>('/aimlab/ssh/check', { method: 'POST', body: JSON.stringify({ resourceId }) }),
 
   activateRelay: async (resourceId: string) => {
+    const input = store.terminals
+      .filter((terminal) => terminal.resourceId === resourceId && terminal.kind === 'ssh-login' && terminal.alive)
+      .map((terminal) => terminalInputQueues.get(terminal.termId))
+    try {
+      await Promise.all(input)
+    } catch {
+      throw new Error('终端输入发送失败，请确认登录状态后再转交连接。')
+    }
     const out = await apiFetch<{ activated: true; status: ResourceStatusSnapshot }>('/aimlab/ssh/activate', {
       method: 'POST',
       body: JSON.stringify({ resourceId }),
@@ -378,23 +467,43 @@ export const clientApi = {
     }),
 
   openTerminal: async (kind: 'local' | 'ssh-login' | 'ssh-shell', resourceId: string) => {
-    const out = await apiFetch<{ terminal: TerminalSnapshot }>('/aimlab/terminals/open', {
-      method: 'POST',
-      body: JSON.stringify({ kind, resourceId }),
-    })
-    store = { ...store, terminals: [...store.terminals.filter((t) => t.termId !== out.terminal.termId), out.terminal] }
-    emitStore()
-    return out.terminal
+    ensureSse()
+    openingTerminals++
+    try {
+      const previousStatus = store.sshStatuses[resourceId]
+      const out = await apiFetch<{ terminal: TerminalSnapshot; status?: ResourceStatusSnapshot }>('/aimlab/terminals/open', {
+        method: 'POST',
+        body: JSON.stringify({ kind, resourceId }),
+      })
+      const { termId } = out.terminal
+      const current = store.terminals.find((terminal) => terminal.termId === termId)
+      const buffered = mergeTerminalSnapshot(out.terminal, earlyTerminalOutput.get(termId))
+      const terminal = mergeTerminalSnapshot(buffered, current)
+      const status = store.sshStatuses[resourceId] === previousStatus ? out.status : undefined
+      pendingBootstrap?.openedTerminals.add(termId)
+      earlyTerminalOutput.delete(termId)
+      store = {
+        ...store,
+        terminals: [...store.terminals.filter((t) => t.termId !== termId), terminal],
+        sshStatuses: status ? { ...store.sshStatuses, [status.resourceId]: status } : store.sshStatuses,
+      }
+      emitTerminalData(terminal)
+      emitStore()
+      return terminal
+    } finally {
+      if (--openingTerminals === 0) earlyTerminalOutput.clear()
+    }
   },
 
-  sendTerminalInput: (termId: string, data: string) =>
-    apiFetch('/aimlab/terminals/input', { method: 'POST', body: JSON.stringify({ termId, data }) }),
+  sendTerminalInput,
 
   resizeTerminal: (termId: string, cols: number, rows: number) =>
     apiFetch('/aimlab/terminals/resize', { method: 'POST', body: JSON.stringify({ termId, cols, rows }) }),
 
   closeTerminal: async (termId: string) => {
     await apiFetch('/aimlab/terminals/close', { method: 'POST', body: JSON.stringify({ termId }) })
+    pendingBootstrap?.openedTerminals.delete(termId)
+    pendingBootstrap?.closedTerminals.add(termId)
     store = { ...store, terminals: store.terminals.filter((t) => t.termId !== termId) }
     emitStore()
   },
