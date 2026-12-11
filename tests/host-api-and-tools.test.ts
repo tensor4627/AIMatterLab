@@ -127,7 +127,7 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     const gpumdSkill = await skillProvider.get(candidates.find((c) => c.name === 'gpumd')!)
     assert.match(gpumdSkill.content, /run\.in/)
     const onboardingSkill = await skillProvider.get(candidates.find((c) => c.name === 'aimlab-onboarding')!)
-    for (const term of ['工具', '工具组', '计算流程', '作业', '计算资源', '作业面板', '计算流程图', '参数面板', 'SSH 连接']) {
+    for (const term of ['工具', '工具组', '计算流程', '作业', '计算资源', '作业面板', '计算流程图', '参数面板', 'SSH 连接', '堡垒机菜单模式', '确认登录（转交连接）']) {
       assert.ok(onboardingSkill.content.includes(term), `Missing spec term in onboarding skill: ${term}`)
     }
 
