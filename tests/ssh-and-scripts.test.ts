@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { Readable } from 'node:stream'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
+import { gunzipSync } from 'node:zlib'
 import {
   buildBatchedDagSubmitCommand,
   buildBatchedPollCommand,
@@ -27,7 +30,7 @@ import {
   toWslPath,
   truncateHeadTail,
 } from '../src/ssh/transport.ts'
-import { buildRelaySshArgs, buildWinSshArgs, openWinRelay, type PtySpawner } from '../src/ssh/win-relay.ts'
+import { buildRelaySshArgs, buildWinSshArgs, openWinRelay, type PtySpawner, type WinRelaySession } from '../src/ssh/win-relay.ts'
 
 import type { StateDatabase } from '../src/storage/db.ts'
 
@@ -517,6 +520,87 @@ test('relay directory upload validates both tar completion and archive integrity
     relay.close()
     rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('Windows native relay upload stages and finalizes a 58-file workflow archive once', {
+  skip: process.platform !== 'win32' && 'Requires native Windows tar',
+}, async (t) => {
+  const nativeTar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+  assert.ok(existsSync(nativeTar), 'Expected Windows System32 tar.exe')
+  const tempRoot = realpathSync(tmpdir())
+  const tmp = mkdtempSync(join(tempRoot, 'aimlab-windows-relay-'))
+  t.after(() => {
+    assert.equal(dirname(realpathSync(tmp)), tempRoot)
+    rmSync(tmp, { recursive: true, force: true })
+  })
+  const stage = join(tmp, 'workflow input')
+  const unpacked = join(tmp, 'workflow output')
+  const directories = Array.from({ length: 17 }, (_, index) => `node-${index + 1}`)
+  for (const directory of directories) mkdirSync(join(stage, directory), { recursive: true })
+  const size = 84 * 1024
+  const each = Math.floor(size / 58)
+  const files = Array.from({ length: 58 }, (_, index) => {
+    const relativePath = join(directories[index % directories.length], `input-${index + 1}.bin`)
+    const bytes = randomBytes(each + (index === 57 ? size - each * 58 : 0))
+    writeFileSync(join(stage, relativePath), bytes)
+    return { relativePath, bytes }
+  })
+
+  const resource: ResourceRecord = {
+    id: 'native-archive-fixture', name: 'Native archive fixture', kind: 'ssh', scheduler: 'direct',
+    ssh: {
+      host: 'fixture.invalid', port: 22, username: 'fixture', authMode: 'key',
+      remoteWorkspaceRoot: '~/fixture', preferWslControlMaster: false,
+    },
+    toolEnvs: {}, createdAt: '', updatedAt: '',
+  }
+  const manager = new SshManager({ getResource: () => resource } as unknown as StateDatabase, () => {})
+  manager.markAuthenticated(resource.id, resolveTransportMode(resource.ssh!, 'win32', false))
+  // Model an already-authenticated peer. The fixture involves no ssh.exe, WSL, or remote shell.
+  let uploaded: { readonly path: string; readonly archive: Buffer } | undefined
+  const calls: string[] = []
+  const relay = {
+    isReady: () => true,
+    isClosed: () => false,
+    putStream: async (source, remotePath, _timeout, beforeCommit) => {
+      calls.push('upload')
+      const chunks: Buffer[] = []
+      for await (const chunk of source) chunks.push(Buffer.from(chunk))
+      assert.ok(beforeCommit, 'The relay must wait for tar completion before committing the archive')
+      await beforeCommit
+      const archive = Buffer.concat(chunks)
+      uploaded = { path: remotePath, archive }
+      return { bytes: archive.length }
+    },
+    exec: async (command) => {
+      calls.push('finalize')
+      assert.ok(uploaded)
+      const archive = remotePathQuote(uploaded.path)
+      assert.ok(command.includes(`gzip -t ${archive} && tar -tzf ${archive} >/dev/null && mkdir -p -- "$HOME"'/workflow-target' && tar -xzf ${archive}`), command)
+      // Model the remote command with independent native gzip/tar decoding and extraction.
+      gunzipSync(uploaded.archive)
+      const listing = spawnSync(nativeTar, ['-tzf', '-'], { input: uploaded.archive, encoding: 'utf8', windowsHide: true })
+      assert.equal(listing.status, 0, listing.stderr)
+      mkdirSync(unpacked)
+      const extraction = spawnSync(nativeTar, ['-xzf', '-', '-C', unpacked], { input: uploaded.archive, encoding: 'utf8', windowsHide: true })
+      assert.equal(extraction.status, 0, extraction.stderr)
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+  } satisfies Pick<WinRelaySession, 'isReady' | 'isClosed' | 'putStream' | 'exec'>
+  manager.getRelay = () => relay as WinRelaySession
+
+  const report = await manager.transfer(resource.id, { direction: 'upload', localPath: stage, remotePath: '~/workflow-target' })
+  assert.equal(report.method, 'relay-native-tar')
+  assert.equal(report.bytes, uploaded?.archive.length)
+  assert.deepEqual(calls, ['upload', 'finalize'])
+  assert.deepEqual(readdirSync(unpacked, { recursive: true }).sort(), [...directories, ...files.map((file) => file.relativePath)].sort())
+  let extractedBytes = 0
+  for (const { relativePath, bytes } of files) {
+    const actual = readFileSync(join(unpacked, relativePath))
+    assert.deepEqual(actual, bytes, relativePath)
+    extractedBytes += actual.length
+  }
+  assert.equal(extractedBytes, size)
 })
 
 test('buildStopJobCommand cancels explicit IDs and sweeps downstream DAG nodes by attemptId', () => {

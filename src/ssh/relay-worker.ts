@@ -83,6 +83,10 @@ def serve(nonce):
     elif op=='fput':
       if ch in uploads: raise ValueError('file_already_open')
       p=path(args[0])
+      if len(args)>1 and os.path.isdir(p):
+        name=args[1]
+        if not name or name in ('.','..') or name!=os.path.basename(name): raise ValueError('invalid_upload_filename')
+        p=os.path.join(p,name)
       parent=os.path.dirname(p) or '.'
       os.makedirs(parent,exist_ok=True)
       f=tempfile.NamedTemporaryFile(mode='wb',dir=parent,prefix='.aimlab-upload-',delete=False)

@@ -6,7 +6,7 @@ import { isActiveJobStatus, resolveDefaultDataDir, StateDatabase } from '../stor
 import { TerminalPool } from '../ssh/terminal.ts'
 import { SshManager } from '../ssh/transport.ts'
 import { WorkflowService } from '../workflows/service.ts'
-import { resolveHostService, type DshPluginContext } from './dsh-types.ts'
+import { resolveHostService, type DshPluginContext, type DshSystemPromptAssembleContext } from './dsh-types.ts'
 import { registerAimlabHttpApi } from './http-api.ts'
 import { createAimlabSkillProvider } from './skill-provider.ts'
 import { registerAimlabTools } from './tools.ts'
@@ -145,7 +145,7 @@ export function apply(ctx: DshPluginContext): void {
     disposers.push(registerAimlabTools(ctx, toolDeps))
   }
 
-  // 4. Runtime AGENTS.md static rules + compact dynamic state (~80 tokens, preserves KV cache)
+  // 4. Session opt-in controls the AIMatterLab guidance added to each turn.
   const runtimeAgentsText = (() => {
     try {
       return readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8').trim()
@@ -157,17 +157,19 @@ export function apply(ctx: DshPluginContext): void {
   const mountPrompt = (pCtx: DshPluginContext): (() => void) => {
     const sp = resolveHostService(pCtx, 'systemPrompt')
     if (!sp) return () => {}
-    return sp.section({
+    const guidance = {
       name: 'aimatterlab-context',
       order: 65,
-      text: ({ agent }) => {
+      interpolate: false,
+      text: ({ session, agent }: DshSystemPromptAssembleContext) => {
+        const sessionId = session?.id ?? agent?.session?.id
+        if (!sessionId) return ''
         const database = getDb()
-        const sessionId = agent?.session?.id
+        if (!database.getSessionMode(sessionId)) return ''
         const resources = database.listResources().map((r) => `${r.id}(${r.scheduler}:${getSsh().getStatus(r.id).state})`).join(', ')
-        const wfs = sessionId ? database.listWorkflows(sessionId) : []
-        const latestWf = wfs[0]
+        const latestWf = database.listWorkflows(sessionId)[0]
         const openAnns = latestWf ? latestWf.annotations.filter((a) => a.status !== 'resolved').length : 0
-        const sessionJobs = sessionId ? database.listJobs({ sessionId }) : []
+        const sessionJobs = database.listJobs({ sessionId })
         const active = sessionJobs.filter((j) => isActiveJobStatus(j.status)).length
         const unread = sessionJobs.filter((j) => j.needsAttention).length
         const dynamicLines = [
@@ -178,7 +180,9 @@ export function apply(ctx: DshPluginContext): void {
         ].join('\n')
         return runtimeAgentsText ? `${runtimeAgentsText}\n\n${dynamicLines}` : dynamicLines
       },
-    })
+    }
+    // Runtime context is refreshed at admission on DSH hosts that expose it.
+    return sp.context ? sp.context({ ...guidance, required: true }) : sp.section?.(guidance) ?? (() => {})
   }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['systemPrompt'], (pCtx) => mountPrompt(pCtx))

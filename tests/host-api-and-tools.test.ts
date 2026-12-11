@@ -66,6 +66,7 @@ function createMockContext() {
     },
     connection: {
       requestRejection: () => authRejection,
+      admit: () => authRejection ? { rejection: authRejection } : { peer: { principal: { kind: 'owner' } } },
     },
     on(_event, fn) {
       disposeCallbacks.push(fn)
@@ -287,6 +288,10 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
 
     // Verify runtime AGENTS.md prompt injection (strict spec/docs grounding, zero legacy terms)
     const promptFn = mock.promptSections[0].text as (ctx: { agent: unknown }) => string
+    assert.equal(promptFn({ agent }), '')
+    const modeRes = await invokeHttp(mock.routes, 'POST', '/aimlab/mode', { sessionId: 'sess-demo', enabled: true })
+    assert.equal(modeRes.statusCode, 200)
+    assert.deepEqual(modeRes.json(), { enabled: true })
     const promptText = promptFn({ agent })
     assert.match(promptText, /SPEC\.md/)
     assert.match(promptText, /docs\/DEVELOPMENT\.md/)
@@ -459,6 +464,10 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.equal(submitted.job.status, 'running')
     assert.match(promptFn({ agent }), /当前会话作业: 运行\/排队=1/)
     const otherSession = { ...agent, session: { ...agent.session, id: 'unrelated-session' } }
+    assert.equal(promptFn({ agent: otherSession }), '')
+    assert.equal((await invokeHttp(mock.routes, 'POST', '/aimlab/mode', {
+      sessionId: otherSession.session.id, enabled: true,
+    })).statusCode, 200)
     assert.match(promptFn({ agent: otherSession }), /当前会话作业: 运行\/排队=0/)
     const globalJobs = (await invokeHttp(mock.routes, 'GET', '/aimlab/jobs')).json().jobs as { id: string }[]
     assert.ok(globalJobs.some((job) => job.id === submitted.job.id))
@@ -502,15 +511,18 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
   }
 })
 
-test('Built client bundle registers DSH UI slots and scopes parameter drafts to their workflow', async () => {
+function loadClientFixture(mockReact: unknown) {
   const clientPath = resolve('dist/client/client.js')
   const code = readFileSync(clientPath, 'utf8')
 
-  let loadedPlugin: { id: string; factory: (hostRequire: (id: string) => unknown) => { apply: (ctx: any) => void } } | null = null
+  const plugins: Array<{
+    id: string
+    factory: (hostRequire: (id: string) => unknown) => { apply: (ctx: unknown) => void }
+  }> = []
   const sandbox: Record<string, unknown> = {
     window: {
       __ModuleLoader__: {
-        load(entry: any) { loadedPlugin = entry },
+        load(entry: typeof plugins[number]) { plugins.push(entry) },
       },
     },
     globalThis: {},
@@ -521,8 +533,37 @@ test('Built client bundle registers DSH UI slots and scopes parameter drafts to 
   sandbox.self = sandbox.window
 
   vm.runInNewContext(code, sandbox)
+  const [loadedPlugin] = plugins
   assert.ok(loadedPlugin, 'Client bundle did not register with __ModuleLoader__.load')
-  assert.equal((loadedPlugin as any).id, 'aimatterlab')
+  assert.equal(loadedPlugin.id, 'aimatterlab')
+
+  const mod = loadedPlugin.factory((id: string) => {
+    if (id === 'react') return mockReact
+    throw new Error(`Unexpected hostRequire(${id})`)
+  })
+
+  const registeredSlots: Array<{ name: string; id?: string; key?: string; label?: string; component: (props: any) => any }> = []
+  mod.apply({
+    slots: {
+      inject(_name: string, fn: () => () => void) {
+        return fn() ?? (() => {})
+      },
+      register(opts: { name: string; id?: string; key?: string; label?: string | (() => string) }, component: (props: any) => any) {
+        registeredSlots.push({
+          name: opts.name,
+          id: opts.id,
+          key: opts.key,
+          label: typeof opts.label === 'function' ? opts.label() : opts.label,
+          component,
+        })
+        return () => {}
+      },
+    },
+  })
+  return { code, sandbox, registeredSlots }
+}
+
+test('Built client bundle registers DSH UI slots and scopes parameter drafts to their workflow', async () => {
 
   const hookStates: unknown[] = []
   let hookIndex = 0
@@ -542,32 +583,7 @@ test('Built client bundle registers DSH UI slots and scopes parameter drafts to 
     useRef: (v: unknown) => ({ current: v }),
     useCallback: (f: unknown) => f,
   }
-  const mod = (loadedPlugin as any).factory((id: string) => {
-    if (id === 'react') return mockReact
-    throw new Error(`Unexpected hostRequire(${id})`)
-  })
-
-  const registeredSlots: Array<{ name: string; id?: string; key?: string; label?: string; component?: any }> = []
-  const disposers: Array<() => void> = []
-  mod.apply({
-    slots: {
-      inject(_name: string, fn: () => () => void) {
-        const d = fn()
-        if (d) disposers.push(d)
-        return () => {}
-      },
-      register(opts: any, component: any) {
-        registeredSlots.push({
-          name: opts.name,
-          id: opts.id,
-          key: opts.key,
-          label: typeof opts.label === 'function' ? opts.label() : opts.label,
-          component,
-        })
-        return () => {}
-      },
-    },
-  })
+  const { code, sandbox, registeredSlots } = loadClientFixture(mockReact)
 
   const sidebarSlot = registeredSlots.find((s) => s.name === 'sidebar.panellist' && s.id === 'aimatterlab' && s.label === 'AIMatterLab')
   assert.ok(sidebarSlot)
@@ -647,4 +663,201 @@ test('Built client bundle registers DSH UI slots and scopes parameter drafts to 
   assert.deepEqual(saved, [{ workflowId: 'two', nodeId: 'shared', updates: { steps: 2 } }])
   selector.onChange({ target: { value: 'one' } })
   assert.equal(nodePanel(renderFlow()).drafts.steps, 99)
+})
+
+test('Built composer has one mode switch and reacts only to the current session', async () => {
+  type FixtureEffect = { deps?: readonly unknown[]; dispose?: () => void }
+  const values: unknown[] = []
+  const effects = new Map<number, FixtureEffect>()
+  const pendingEffects: Array<() => void> = []
+  let hookIndex = 0
+  let componentKey: unknown
+
+  const useFixtureValue = (initial: () => unknown) => {
+    const index = hookIndex++
+    if (!(index in values)) values[index] = initial()
+    return index
+  }
+  const unmount = () => {
+    for (const { dispose } of effects.values()) dispose?.()
+    values.length = 0
+    effects.clear()
+    pendingEffects.length = 0
+  }
+  const mockReact = {
+    Fragment: Symbol('Fragment'),
+    createElement: (...args: unknown[]) => args,
+    useState: (initial: unknown) => {
+      const index = useFixtureValue(() => typeof initial === 'function' ? initial() : initial)
+      return [values[index], (next: unknown) => {
+        values[index] = typeof next === 'function' ? next(values[index]) : next
+      }]
+    },
+    useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
+      const index = hookIndex++
+      const previous = effects.get(index)
+      if (deps && previous?.deps?.length === deps.length && deps.every((dep, i) => Object.is(dep, previous.deps![i]))) return
+      pendingEffects.push(() => {
+        previous?.dispose?.()
+        effects.set(index, { deps, dispose: effect() || undefined })
+      })
+    },
+    useMemo: (read: () => unknown) => read(),
+    useRef: (initial: unknown) => values[useFixtureValue(() => ({ current: initial }))],
+    useCallback: (callback: unknown) => callback,
+    useId: () => `fixture-control-${useFixtureValue(() => undefined)}`,
+  }
+  const { sandbox, registeredSlots } = loadClientFixture(mockReact)
+  const leftSlots = registeredSlots.filter(({ name }) => name === 'conversation.input.left')
+  assert.deepEqual(leftSlots.map(({ id }) => id), ['aimlab-quick-pill'])
+  assert.ok(registeredSlots.some(({ name, id }) => name === 'conversation.view' && id === 'aimlab-jobs'))
+  assert.ok(registeredSlots.some(({ name, id }) => name === 'conversation.view' && id === 'aimlab-connections'))
+  const [pillSlot] = leftSlots
+
+  let stream: FixtureEventSource | undefined
+  class FixtureEventSource {
+    static readonly OPEN = 1
+    readonly readyState = FixtureEventSource.OPEN
+    onmessage?: (message: { data: string }) => void
+    onerror?: () => void
+    constructor(url: string) {
+      assert.equal(url, '/aimlab/events')
+      stream = this
+    }
+    close() {}
+  }
+  const modes = new Map<string, boolean>()
+  const writes: Array<{ sessionId: string; enabled: boolean }> = []
+  const reads: string[] = []
+  const workflows = new Map<string, { id: string; sessionId: string; createdAt: string; updatedAt: string }>()
+  const jobs = new Map<string, ReturnType<typeof makeJob>>()
+  let releaseFirstSnapshot: (() => void) | undefined
+  let eventSequence = 0
+  const stamp = '2026-12-11T10:00:00.000Z'
+  function makeJob(id: string, status: 'queued' | 'running' | 'failed' | 'completed', sessionId = 'round-one') {
+    return {
+      id, status, sessionId, workflowId: `workflow-${sessionId}`, kind: 'workflow', submittedAt: stamp,
+      nodes: [{ status, resourceId: 'local' }],
+    }
+  }
+  const broadcast = (event: Record<string, unknown>) => {
+    assert.ok(stream?.onmessage, 'The composer must listen to the normal event stream')
+    stream.onmessage({ data: JSON.stringify({ ...event, eventSequence: ++eventSequence }) })
+  }
+  Object.assign(sandbox, {
+    AbortController, AbortSignal, EventSource: FixtureEventSource, setTimeout, clearTimeout,
+    fetch: async (url: string, init: RequestInit = {}) => {
+      const endpoint = new URL(url, 'https://fixture.invalid')
+      if (endpoint.pathname === '/aimlab/mode' && init.method === 'POST') {
+        const write = JSON.parse(String(init.body)) as { sessionId: string; enabled: boolean }
+        writes.push(write)
+        modes.set(write.sessionId, write.enabled)
+        if (!write.enabled) throw new Error('Fixture write committed but response was lost')
+        if (stream?.onmessage) broadcast({ type: 'mode.updated', ...write })
+        return Response.json({ enabled: write.enabled })
+      }
+      const sessionId = endpoint.searchParams.get('sessionId')
+      assert.ok(sessionId, 'Composer GET requests need the host-provided session ID')
+      if (endpoint.pathname === '/aimlab/mode') {
+        reads.push(sessionId)
+        return Response.json({ enabled: modes.get(sessionId) ?? false })
+      }
+      assert.equal(endpoint.pathname, '/aimlab/activity')
+      const snapshot = {
+        workflows: [...workflows.values()].filter((workflow) => workflow.sessionId === sessionId),
+        jobs: [...jobs.values()].filter((job) => job.sessionId === sessionId),
+        eventSequence,
+      }
+      if (!releaseFirstSnapshot && sessionId === 'round-one') {
+        await new Promise<void>((release) => { releaseFirstSnapshot = release })
+      }
+      return Response.json(snapshot)
+    },
+  })
+
+  function renderPill(sessionId: string) {
+    hookIndex = 0
+    let tree = pillSlot.component({ sessionId })
+    while (Array.isArray(tree) && typeof tree[0] === 'function') {
+      const [Component, props] = tree
+      if (props?.key !== componentKey) {
+        unmount()
+        componentKey = props?.key
+        hookIndex = 0
+      }
+      tree = Component(props)
+    }
+    for (const run of pendingEffects.splice(0)) run()
+    const buttons: Array<[Record<string, any>, ...unknown[]]> = []
+    function collect(node: unknown) {
+      if (!Array.isArray(node)) return
+      if (node[0] === 'button') buttons.push(node.slice(1) as [Record<string, unknown>, ...unknown[]])
+      const children = ['string', 'symbol', 'function'].includes(typeof node[0]) ? node.slice(2) : node
+      for (const child of children) collect(child)
+    }
+    collect(tree)
+    assert.equal(buttons.length, 1, 'The bottom slot must not add Connections or Jobs shortcuts')
+    const [[props, ...label]] = buttons
+    const includesLabel = (node: unknown): boolean => node === 'AIMatterLab' || (Array.isArray(node) && node.some(includesLabel))
+    assert.ok(includesLabel(label))
+    assert.match(String(props.className), /\baml-mode-pill\b/)
+    return props
+  }
+  async function assertState(state: string, pressed: boolean, sessionId = 'round-one') {
+    renderPill(sessionId)
+    await setImmediate()
+    renderPill(sessionId)
+    await setImmediate()
+    const button = renderPill(sessionId)
+    assert.equal(button['data-state'], state)
+    assert.equal(button['aria-pressed'], pressed)
+    return button
+  }
+
+  try {
+    const disabled = await assertState('off', false)
+    disabled.onClick()
+    await assertState('enabled', true)
+
+    const workflow = { id: 'workflow-round-one', sessionId: 'round-one', createdAt: stamp, updatedAt: stamp }
+    workflows.set(workflow.id, workflow)
+    broadcast({ type: 'workflow.updated', workflow })
+    await assertState('ready', true)
+    assert.ok(releaseFirstSnapshot)
+    releaseFirstSnapshot()
+    await assertState('ready', true)
+
+    for (const [status, state] of [['queued', 'ready'], ['running', 'running'], ['completed', 'completed']] as const) {
+      const job = makeJob('execution', status)
+      jobs.set(job.id, job)
+      broadcast({ type: 'job.updated', job })
+      await assertState(state, true)
+    }
+    broadcast({ type: 'job.updated', job: makeJob('foreign-execution', 'failed', 'round-two') })
+    await assertState('completed', true)
+
+    const failed = makeJob('failed-execution', 'failed')
+    jobs.set(failed.id, failed)
+    broadcast({ type: 'job.updated', job: failed })
+    await assertState('exception', true)
+
+    assert.equal(renderPill('round-two')['data-state'], 'off', 'Switching sessions must not flash the old session color')
+    await assertState('off', false, 'round-two')
+    assert.ok(reads.includes('round-two'))
+    await assertState('exception', true)
+    jobs.delete(failed.id)
+    broadcast({ type: 'job.deleted', jobId: failed.id })
+    const active = await assertState('completed', true)
+    const readCountBeforeOff = reads.length
+    active.onClick()
+    await assertState('off', false)
+    assert.deepEqual(reads.slice(readCountBeforeOff), ['round-one'])
+    assert.deepEqual(writes, [
+      { sessionId: 'round-one', enabled: true },
+      { sessionId: 'round-one', enabled: false },
+    ])
+  } finally {
+    releaseFirstSnapshot?.()
+    unmount()
+  }
 })

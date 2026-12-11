@@ -11,7 +11,7 @@ import { setImmediate } from 'node:timers/promises'
 import type { AimlabEvent, ResourceRecord } from '../src/shared/types.ts'
 import { TerminalPool } from '../src/ssh/terminal.ts'
 import { buildControlMasterArgs, SshManager } from '../src/ssh/transport.ts'
-import { openWinRelay, type PtySpawner } from '../src/ssh/win-relay.ts'
+import { openWinRelay, type PtySpawner, type WinRelaySession } from '../src/ssh/win-relay.ts'
 import type { StateDatabase } from '../src/storage/db.ts'
 
 const keyResource: ResourceRecord = {
@@ -254,4 +254,212 @@ test('Windows SSH without native ConPTY fails before altering the connection sta
   await assert.rejects(terminals.open({ kind: 'ssh-login', resourceId: resource.id }), /Windows OpenSSH.*ConPTY/)
   assert.equal(ssh.getStatus(resource.id).state, 'disconnected')
   assert.deepEqual(terminals.list(), [])
+})
+
+function relayResource(id: string, config: Partial<NonNullable<ResourceRecord['ssh']>> = {}): ResourceRecord {
+  return { ...keyResource, id, ssh: { ...keyResource.ssh!, bastionMenu: true, ...config } }
+}
+
+function relayManager(dataDir: string, resources: ResourceRecord[]): SshManager {
+  const db = { dataDir, getResource: (id: string) => resources.find((resource) => resource.id === id) } as unknown as StateDatabase
+  return new SshManager(db, () => {})
+}
+
+function pauseRelayOperation() {
+  let resume!: () => void
+  const paused = new Promise<void>((resolve) => { resume = resolve })
+  return { paused, resume }
+}
+
+function readyRelay(ops: Partial<Pick<WinRelaySession, 'putFile' | 'getFile'>>): WinRelaySession {
+  return {
+    writeAuth() {},
+    resizeAuth() {},
+    confirmAuthenticated: async () => true,
+    startRelay: async () => {},
+    isReady: () => true,
+    isClosed: () => false,
+    check: async () => {},
+    exec: async () => { throw new Error('Unexpected remote shell probe') },
+    putStream: async () => { throw new Error('Unexpected stream upload') },
+    putFile: async () => { throw new Error('Unexpected upload') },
+    getFile: async () => { throw new Error('Unexpected download') },
+    openShell: async () => { throw new Error('Unexpected shell channel') },
+    close() {},
+    onExit() {},
+    ...ops,
+  }
+}
+
+test('Windows relay limits overlapping logins and backs off failed logins per SSH endpoint', async (t) => {
+  for (const jump of [false, true]) {
+    await t.test(jump ? 'first jump host' : 'direct host', async (t) => {
+      let now = Date.now()
+      t.mock.method(Date, 'now', () => now)
+      const identityFile = 'C:\\Users\\fixture\\private key'
+      const first = relayResource('first', jump
+        ? { host: 'target-a.invalid', proxyJump: 'one@BASTION.invalid.:2222,next.invalid', identityFile }
+        : { host: 'BASTION.invalid.', port: 2222, identityFile })
+      const second = relayResource('second', jump
+        ? { host: 'target-b.invalid', proxyJump: 'two@bastion.invalid:2222' }
+        : { host: 'bastion.invalid', port: 2222, username: 'other-user' })
+      const independent = relayResource('independent', jump
+        ? { host: 'target-c.invalid', proxyJump: 'two@bastion.invalid:2223' }
+        : { host: 'bastion.invalid', port: 2223 })
+      const launches: Array<{ program: string; args: string[]; exit: (code: number) => void }> = []
+      const nativePty: PtySpawner = (program, args) => {
+        const launch = { program, args, exit: (_code: number) => {} }
+        launches.push(launch)
+        return {
+          onData() {},
+          onExit(callback) { launch.exit = (exitCode) => callback({ exitCode }) },
+          resize() {},
+          write() {},
+          kill() {},
+        }
+      }
+      mockOpenSsh(t, (args, process) => {
+        process.finish(255)
+        assert.fail(`Unexpected child process: ${args.join(' ')}`)
+      })
+      const ssh = relayManager(tempDir(t), [first, second, independent])
+      const terminals = new TerminalPool(ssh, () => {}, { platform: 'win32', hasWsl: true, nativePty })
+      t.after(() => { for (const terminal of terminals.list()) terminals.close(terminal.termId) })
+      const open = (resource: ResourceRecord) => terminals.open({ kind: 'ssh-login', resourceId: resource.id })
+
+      await open(first)
+      assert.equal(launches.length, 1)
+      assert.match(launches[0].program, /(?:^|[\\/])ssh(?:\.exe)?$/i)
+      assert.equal(launches[0].args[launches[0].args.indexOf('-i') + 1], identityFile)
+      await assert.rejects(open(second), /正在进行或处于退避/)
+      assert.equal(launches.length, 1)
+      await open(independent)
+      assert.equal(launches.length, 2)
+
+      launches[0].exit(255)
+      now += 14_999
+      await assert.rejects(open(second), /正在进行或处于退避/)
+      assert.equal(launches.length, 2)
+      now += 1
+      const secondTerminal = await open(second)
+      assert.equal(launches.length, 3)
+      terminals.close(secondTerminal.termId)
+      now += 2_999
+      await assert.rejects(open(first), /正在进行或处于退避/)
+      assert.equal(launches.length, 3)
+      now += 1
+      await open(first)
+      assert.equal(launches.length, 4)
+    })
+  }
+})
+
+test('Windows relay status, background commands, and transfers never start a disconnected key login', async (t) => {
+  const launches: string[][] = []
+  mockOpenSsh(t, (args, process) => { launches.push(args); process.finish(255) })
+  const dir = tempDir(t)
+  const resource = relayResource('disconnected')
+  const ssh = relayManager(dir, [resource])
+  const localPath = join(dir, 'sample.bin')
+  writeFileSync(localPath, 'fixture')
+
+  const statuses = await Promise.all(Array.from({ length: 5 }, () => ssh.checkAlive(resource.id, { autoConnect: false })))
+  assert.ok(statuses.every((status) => status.state === 'disconnected' && status.transportMode === 'win_relay'))
+  await assert.rejects(ssh.exec(resource.id, 'synthetic-poll', { autoConnect: false }), /not connected|尚未登录/)
+  await assert.rejects(ssh.transfer(resource.id, { direction: 'upload', localPath, remotePath: '~/sample.bin' }), /not connected/)
+  assert.deepEqual(launches, [])
+})
+
+test('Windows relay serializes transfers on one authenticated session and forwards the original destination', async (t) => {
+  const dir = tempDir(t)
+  const localPath = join(dir, 'sample.bin')
+  writeFileSync(localPath, 'fixture')
+  const first = relayResource('first')
+  const second = relayResource('second')
+  const ssh = relayManager(dir, [first, second])
+  const hold = pauseRelayOperation()
+  const calls: string[] = []
+  const putFile: WinRelaySession['putFile'] = async (_local, remote, _timeout, beforeCommit) => {
+    calls.push(remote)
+    if (remote === '~/input files') await hold.paused
+    beforeCommit?.()
+    return { bytes: 7 }
+  }
+  const relays = new Map([
+    [first.id, readyRelay({ putFile })],
+    [second.id, readyRelay({ putFile })],
+  ])
+  t.mock.method(ssh, 'getRelay', (id: string) => relays.get(id))
+  const upload = (id: string, remotePath: string) => ssh.transfer(id, { direction: 'upload', localPath, remotePath })
+  const started = upload(first.id, '~/input files')
+  const queued = upload(first.id, '~/second.bin')
+  const independent = upload(second.id, '~/independent.bin')
+  const all = Promise.allSettled([started, queued, independent])
+  try {
+    assert.deepEqual(await independent, { ok: true, bytes: 7, method: 'relay-native-stream' })
+    assert.deepEqual(calls, ['~/input files', '~/independent.bin'])
+  } finally {
+    hold.resume()
+  }
+  assert.deepEqual((await all).map(({ status }) => status), ['fulfilled', 'fulfilled', 'fulfilled'])
+  assert.deepEqual(calls, ['~/input files', '~/independent.bin', '~/second.bin'])
+})
+
+test('Windows relay rejects active and queued transfers after disconnect or profile replacement', async (t) => {
+  for (const direction of ['upload', 'download'] as const) {
+    for (const change of ['disconnect', 'profile edit'] as const) {
+      await t.test(`${direction} after ${change}`, async (t) => {
+        const dir = tempDir(t)
+        const resource = relayResource('transferring')
+        const resources = [resource]
+        const ssh = relayManager(dir, resources)
+        const localPath = join(dir, 'sample.bin')
+        writeFileSync(localPath, 'original')
+        const started = pauseRelayOperation()
+        const hold = pauseRelayOperation()
+        const calls: string[] = []
+        const published: string[] = []
+        const receive = async (remote: string, beforeCommit?: () => void) => {
+          calls.push(remote)
+          if (remote === '~/first.bin') {
+            started.resume()
+            await hold.paused
+          }
+          beforeCommit?.()
+          published.push(remote)
+          if (direction === 'download') writeFileSync(localPath, 'replacement')
+          return { bytes: 11 }
+        }
+        let relay = readyRelay({
+          putFile: (_local, remote, _timeout, beforeCommit) => receive(remote, beforeCommit),
+          getFile: (remote, _local, _timeout, beforeCommit) => receive(remote, beforeCommit),
+        })
+        t.mock.method(ssh, 'getRelay', () => relay)
+
+        const transfer = (remotePath: string) => ssh.transfer(resource.id, { direction, localPath, remotePath })
+        const active = transfer('~/first.bin')
+        const queued = transfer('~/queued.bin')
+        const rejected = Promise.allSettled([active, queued])
+        // Race against a failure in setup so the fixture cannot hang on a regression.
+        await Promise.race([started.paused, active])
+        try {
+          if (change === 'disconnect') {
+            await ssh.disconnect(resource.id)
+            relay = readyRelay({})
+          } else {
+            resources[0] = relayResource(resource.id, { host: 'new-host.invalid' })
+          }
+        } finally {
+          hold.resume()
+        }
+        for (const outcome of await rejected) {
+          assert.equal(outcome.status, 'rejected')
+          assert.match(String(outcome.reason), /连接已断开或配置已更改/)
+        }
+        assert.deepEqual(calls, ['~/first.bin'])
+        assert.deepEqual(published, [])
+        assert.equal(readFileSync(localPath, 'utf8'), 'original')
+      })
+    }
+  }
 })

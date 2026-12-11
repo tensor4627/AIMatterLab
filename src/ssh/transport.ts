@@ -44,11 +44,11 @@ export function detectWslAvailable(): boolean {
 export function resolveTransportMode(
   ssh: SshConfig,
   platform: NodeJS.Platform = process.platform,
-  hasWsl: boolean = detectWslAvailable(),
+  hasWsl?: boolean,
 ): SshTransportMode {
   if (ssh.bastionMenu) return 'win_relay'
   if (platform !== 'win32') return 'controlmaster'
-  if (ssh.preferWslControlMaster !== false && hasWsl) return 'wsl_controlmaster'
+  if (ssh.preferWslControlMaster !== false && (hasWsl ?? detectWslAvailable())) return 'wsl_controlmaster'
   return 'win_relay'
 }
 
@@ -376,6 +376,67 @@ export function parseClusterProbeOutput(stdout: string): ClusterProbeResult {
 const CONNECTION_CHECK_TTL_MS = 5_000
 const RECONNECT_DELAY_MS = 15_000
 const MAX_RECONNECT_DELAY_MS = 120_000
+const RELAY_CANCEL_COOLDOWN_MS = 3_000
+
+function relayPeer(ssh: SshConfig): string {
+  const address = (host: string, port: number): string =>
+    JSON.stringify([host.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase(), port])
+  const firstJump = ssh.proxyJump?.split(',', 1)[0]?.trim()
+  if (firstJump && firstJump.toLowerCase() !== 'none') {
+    try {
+      const jump = new URL(firstJump.startsWith('ssh://') ? firstJump : `ssh://${firstJump}`)
+      if (jump.hostname) return address(jump.hostname, Number(jump.port || 22))
+    } catch {
+      // Let OpenSSH report malformed jump settings.
+    }
+  }
+  return address(ssh.host.trim(), ssh.port)
+}
+
+function relayProfile(ssh: SshConfig): string {
+  return JSON.stringify([
+    ssh.host, ssh.port, ssh.username, ssh.authMode, ssh.identityFile?.trim() || '', ssh.proxyJump?.trim() || '',
+    ssh.bastionMenu === true, ssh.preferWslControlMaster !== false,
+  ])
+}
+
+function directoryUploadCommands(remotePath: string) {
+  const remoteTmp = `/tmp/.aml-up-${randomUUID()}.tar.gz`
+  const archive = shellQuote(remoteTmp)
+  const dest = remotePathQuote(remotePath)
+  const cleanup = `rm -f -- ${archive}`
+  const finalize = `trap ${shellQuote(cleanup)} EXIT; gzip -t ${archive} && tar -tzf ${archive} >/dev/null && mkdir -p -- ${dest} && tar -xzf ${archive} -C ${dest}`
+  return { remoteTmp, archive, cleanup, finalize }
+}
+
+function downloadDestination(localPath: string, remotePath: string): string {
+  let localDestination = localPath
+  if (existsSync(localDestination) && statSync(localDestination).isDirectory()) {
+    const fileName = posix.basename(remotePath)
+    if (!fileName || fileName === '.' || fileName === '..' || basename(fileName) !== fileName) {
+      throw new Error('Remote download path does not contain a usable local file name')
+    }
+    localDestination = join(localDestination, fileName)
+  }
+  return localDestination
+}
+
+interface RelayLogin {
+  readonly peer: string
+  readonly failures: number
+}
+
+interface SshTransferOptions {
+  readonly direction: 'upload' | 'download'
+  readonly localPath: string
+  readonly remotePath: string
+}
+
+interface SshTransferResult {
+  readonly ok: true
+  readonly bytes?: number
+  readonly method: string
+}
 
 interface SshCommandOptions {
   readonly cwd?: string
@@ -402,6 +463,9 @@ export class SshManager {
   }>()
   private readonly connectionEpochs = new Map<string, number>()
   private readonly reconnectBackoff = new Map<string, { failures: number; retryAt: number }>()
+  private readonly relayLogins = new Map<string, RelayLogin>()
+  private readonly relayBackoff = new Map<string, { failures: number; retryAt: number }>()
+  private readonly relayTransfers = new Map<string, Promise<SshTransferResult>>()
   private readonly disconnecting = new Set<string>()
   private readonly backgroundCommands = new Map<string, Promise<SshCommandResult>>()
 
@@ -424,6 +488,30 @@ export class SshManager {
     const epoch = this.connectionEpoch(resourceId) + 1
     this.connectionEpochs.set(resourceId, epoch)
     return epoch
+  }
+
+  private beginRelayLogin(resourceId: string, config: SshConfig): void {
+    const peer = relayPeer(config)
+    const backoff = this.relayBackoff.get(peer)
+    if ([...this.relayLogins.values()].some((login) => login.peer === peer) || (backoff && Date.now() < backoff.retryAt)) {
+      throw new Error('同一 SSH 服务已有登录请求正在进行或处于退避，请稍后再试。')
+    }
+    this.relayLogins.set(resourceId, { peer, failures: backoff?.failures ?? 0 })
+  }
+
+  private finishRelayLogin(resourceId: string, result: 'connected' | 'failed' | 'cancelled' | 'unstarted'): void {
+    const login = this.relayLogins.get(resourceId)
+    if (!login) return
+    this.relayLogins.delete(resourceId)
+    if (result === 'unstarted') return
+    if (result === 'connected') {
+      this.relayBackoff.delete(login.peer)
+      return
+    }
+    const failures = login.failures + (result === 'failed' ? 1 : 0)
+    const delay = result === 'cancelled' ? RELAY_CANCEL_COOLDOWN_MS :
+      Math.min(MAX_RECONNECT_DELAY_MS, RECONNECT_DELAY_MS * 2 ** Math.min(3, failures - 1))
+    this.relayBackoff.set(login.peer, { failures, retryAt: Date.now() + delay })
   }
 
   getResourceOrThrow(resourceId: string): ResourceRecord {
@@ -464,21 +552,29 @@ export class SshManager {
     const previous = this.getRelay(resourceId)
     if (previous) throw new Error('已有 SSH 登录或复用连接，请使用当前终端或先断开连接。')
     if (this.disconnecting.has(resourceId)) throw new Error('SSH 连接正在断开，请稍后再试。')
+    this.beginRelayLogin(resourceId, res.ssh)
     let session: WinRelaySession | undefined
-    session = openWinRelay(spawnPty, res.ssh, onAuthOutput, (reason) => {
-      if (session && this.relays.get(resourceId) === session) {
-        this.relays.delete(resourceId)
-        this.advanceConnectionEpoch(resourceId)
-        this.setStatus({
-          resourceId,
-          state: 'disconnected',
-          transportMode: 'win_relay',
-          lastCheckedAt: new Date().toISOString(),
-          error: reason === 'ssh_disconnected_by_user' ? undefined : reason,
-        })
-      }
-    }, relayOpts)
+    try {
+      session = openWinRelay(spawnPty, res.ssh, onAuthOutput, (reason) => {
+        if (session && this.relays.get(resourceId) === session) {
+          this.relays.delete(resourceId)
+          this.finishRelayLogin(resourceId, reason === 'ssh_disconnected_by_user' ? 'cancelled' : 'failed')
+          this.advanceConnectionEpoch(resourceId)
+          this.setStatus({
+            resourceId,
+            state: 'disconnected',
+            transportMode: 'win_relay',
+            lastCheckedAt: new Date().toISOString(),
+            error: reason === 'ssh_disconnected_by_user' ? undefined : reason,
+          })
+        }
+      }, relayOpts)
+    } catch (error) {
+      this.finishRelayLogin(resourceId, 'unstarted')
+      throw error
+    }
     if (session.isClosed()) {
+      this.finishRelayLogin(resourceId, 'failed')
       this.setStatus({ resourceId, state: 'disconnected', transportMode: 'win_relay' })
     } else {
       this.relays.set(resourceId, session)
@@ -488,7 +584,8 @@ export class SshManager {
   }
 
   markAuthenticated(resourceId: string, mode: SshTransportMode): void {
-    this.reconnectBackoff.delete(resourceId)
+    if (mode === 'win_relay') this.finishRelayLogin(resourceId, 'connected')
+    else this.reconnectBackoff.delete(resourceId)
     this.setStatus({
       resourceId,
       state: 'connected',
@@ -669,10 +766,11 @@ export class SshManager {
 
   async transfer(
     resourceId: string,
-    opts: { readonly direction: 'upload' | 'download'; readonly localPath: string; readonly remotePath: string },
-  ): Promise<{ readonly ok: true; readonly bytes?: number; readonly method: string }> {
+    opts: SshTransferOptions,
+  ): Promise<SshTransferResult> {
     const res = this.getResourceOrThrow(resourceId)
     if (res.kind !== 'ssh' || !res.ssh) throw new Error(`Transfer requires an SSH resource (${resourceId})`)
+    if (resolveTransportMode(res.ssh) === 'win_relay') return this.queueRelayTransfer(res, res.ssh, opts)
     const status = await this.checkAlive(resourceId)
     if (status.state !== 'connected') {
       throw new Error(`SSH connection "${res.name}" is not connected. Authenticate once in the 连接 tab.`)
@@ -682,37 +780,7 @@ export class SshManager {
     if (opts.direction === 'upload') {
       const st = statSync(opts.localPath)
       if (st.isDirectory()) {
-        const remoteTmp = `/tmp/.aml-up-${randomUUID()}.tar.gz`
-        const archive = shellQuote(remoteTmp)
-        const dest = remotePathQuote(opts.remotePath)
-        const cleanup = `rm -f -- ${archive}`
-        const finalize = `trap ${shellQuote(cleanup)} EXIT; gzip -t ${archive} && tar -tzf ${archive} >/dev/null && mkdir -p -- ${dest} && tar -xzf ${archive} -C ${dest}`
-        if (mode === 'win_relay') {
-          const relay = this.getRelay(resourceId)
-          if (!relay) throw new Error(`Win SSH relay unavailable for ${resourceId}`)
-          const tarProc = spawn('tar', ['-czf', '-', '-C', opts.localPath, '.'], {
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-          })
-          const tarExit = new Promise<void>((resolve, reject) => {
-            let tarErr = ''
-            tarProc.stderr.on('data', (c: Buffer) => { tarErr += c.toString('utf8') })
-            tarProc.on('error', reject)
-            tarProc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`tar failed (${code}): ${tarErr}`))))
-          })
-          let finalized = false
-          try {
-            const streamed = await relay.putStream(tarProc.stdout, remoteTmp, 600_000, tarExit)
-            const extracted = await relay.exec(finalize, 120_000)
-            if (extracted.exitCode !== 0) throw new Error(`Remote tar validation or extract failed: ${extracted.stderr || extracted.stdout}`)
-            finalized = true
-            return { ok: true, bytes: streamed.bytes, method: 'relay-native-tar' }
-          } finally {
-            if (tarProc.exitCode === null && tarProc.signalCode === null) tarProc.kill()
-            await tarExit.catch(() => {})
-            if (!finalized && !relay.isClosed()) await relay.exec(cleanup, 10_000).catch(() => {})
-          }
-        }
+        const { archive, cleanup, finalize } = directoryUploadCommands(opts.remotePath)
         const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
         const args = (command: string): string[] => buildMuxExecArgs(res.ssh!, sshSocket, { command })
         let finalized = false
@@ -738,15 +806,6 @@ export class SshManager {
       const uploadPath = (directory: boolean): string => directory
         ? posix.join(opts.remotePath, basename(opts.localPath)) : opts.remotePath
 
-      if (mode === 'win_relay') {
-        const relay = this.getRelay(resourceId)
-        if (!relay) throw new Error(`Win SSH relay unavailable for ${resourceId}`)
-        const probe = await relay.exec(probeDirectory, 10_000)
-        const directory = isDirectory(probe.stdout)
-        if (probe.exitCode !== 0 || directory === undefined) throw new Error('Could not determine the remote upload destination')
-        const up = await relay.putFile(opts.localPath, uploadPath(directory), 600_000)
-        return { ok: true, bytes: up.bytes, method: 'relay-native-stream' }
-      }
       const ssh = res.ssh
       const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
       const args = (command: string): string[] => buildMuxExecArgs(ssh, sshSocket, { command })
@@ -799,21 +858,8 @@ export class SshManager {
     }
 
     // Download
-    let localDestination = opts.localPath
-    if (existsSync(localDestination) && statSync(localDestination).isDirectory()) {
-      const fileName = posix.basename(opts.remotePath)
-      if (!fileName || fileName === '.' || fileName === '..' || basename(fileName) !== fileName) {
-        throw new Error('Remote download path does not contain a usable local file name')
-      }
-      localDestination = join(localDestination, fileName)
-    }
+    const localDestination = downloadDestination(opts.localPath, opts.remotePath)
     mkdirSync(dirname(localDestination), { recursive: true })
-    if (mode === 'win_relay') {
-      const relay = this.getRelay(resourceId)
-      if (!relay) throw new Error(`Win SSH relay unavailable for ${resourceId}`)
-      const dl = await relay.getFile(opts.remotePath, localDestination, 600_000)
-      return { ok: true, bytes: dl.bytes, method: 'relay-native-stream' }
-    }
     const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
     const makeTempPath = (): string => join(dirname(localDestination), `.aimlab-download-${randomUUID()}`)
     const tmp = makeTempPath()
@@ -835,6 +881,66 @@ export class SshManager {
     } finally {
       if (existsSync(tmp)) unlinkSync(tmp)
       if (streamTemp && existsSync(streamTemp)) unlinkSync(streamTemp)
+    }
+  }
+
+  private async queueRelayTransfer(res: ResourceRecord, config: SshConfig, opts: SshTransferOptions): Promise<SshTransferResult> {
+    const relay = this.getRelay(res.id)
+    if (!relay?.isReady()) throw new Error(`SSH connection "${res.name}" is not connected. Authenticate once in the 连接 tab.`)
+    const profile = relayProfile(config)
+    const isCurrent = (): boolean => {
+      const current = this.db.getResource(res.id)
+      return this.getRelay(res.id) === relay && relay.isReady() && current?.kind === 'ssh' &&
+        !!current.ssh && relayProfile(current.ssh) === profile
+    }
+    const checkConnection = (): void => {
+      if (!isCurrent()) throw new Error('SSH 连接已断开或配置已更改，请重新发起文件传输。')
+    }
+    const run = async (): Promise<SshTransferResult> => {
+      checkConnection()
+      if (opts.direction === 'download') {
+        const localDestination = downloadDestination(opts.localPath, opts.remotePath)
+        const result = await relay.getFile(opts.remotePath, localDestination, 600_000, checkConnection)
+        return { ok: true, bytes: result.bytes, method: 'relay-native-stream' }
+      }
+      if (!statSync(opts.localPath).isDirectory()) {
+        const result = await relay.putFile(opts.localPath, opts.remotePath, 600_000, checkConnection)
+        return { ok: true, bytes: result.bytes, method: 'relay-native-stream' }
+      }
+
+      const { remoteTmp, cleanup, finalize } = directoryUploadCommands(opts.remotePath)
+      const tarProc = spawn('tar', ['-czf', '-', '-C', opts.localPath, '.'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+      const tarExit = new Promise<void>((resolve, reject) => {
+        let tarErr = ''
+        tarProc.stderr.on('data', (chunk: Buffer) => { tarErr += chunk.toString('utf8') })
+        tarProc.on('error', reject)
+        tarProc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`tar failed (${code}): ${tarErr}`))))
+      })
+      let finalized = false
+      try {
+        const streamed = await relay.putStream(tarProc.stdout, remoteTmp, 600_000, tarExit)
+        checkConnection()
+        const extracted = await relay.exec(finalize, 120_000)
+        if (extracted.exitCode !== 0) throw new Error(`Remote tar validation or extract failed: ${extracted.stderr || extracted.stdout}`)
+        checkConnection()
+        finalized = true
+        return { ok: true, bytes: streamed.bytes, method: 'relay-native-tar' }
+      } finally {
+        if (tarProc.exitCode === null && tarProc.signalCode === null) tarProc.kill()
+        await tarExit.catch(() => {})
+        if (!finalized && isCurrent()) await relay.exec(cleanup, 10_000).catch(() => {})
+      }
+    }
+    const previous = this.relayTransfers.get(res.id)
+    const pending = previous ? previous.then(run, run) : run()
+    this.relayTransfers.set(res.id, pending)
+    try {
+      return await pending
+    } finally {
+      if (this.relayTransfers.get(res.id) === pending) this.relayTransfers.delete(res.id)
     }
   }
 
@@ -877,6 +983,7 @@ export class SshManager {
     if (relay) {
       this.relays.delete(resourceId)
       relay.close()
+      this.finishRelayLogin(resourceId, 'cancelled')
     }
     const mode = resolveTransportMode(res.ssh)
     this.setStatus({

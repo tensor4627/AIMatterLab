@@ -2,6 +2,12 @@
 
 All notable user-visible changes for the AIMatterLab DeepSeek Harness (DSH) plugin (`dsh-plugin` branch) are documented here.
 
+## [0.1.14] - 2026-12-11 (AIMatterLab-dsh)
+
+- 底栏 AIMatterLab 按钮可按会话启用或关闭模式，并显示计算流程的待运行、运行、异常和完成状态。连接与作业入口仍可从会话页签打开。
+- 新增使用 Windows 原生 OpenSSH 的连接选项。命令、轮询和传输复用已认证连接，同一入口的登录请求限并发，失败后退避。
+- 同一原生 Relay 连接上的传输依次执行。单文件省去单独的目标探测，目录上传在解包前校验归档。断开或更改连接时取消相关排队传输。
+
 ## [0.1.13] - 2026-12-11 (AIMatterLab-dsh)
 
 - 基于 `0.1.11` 重修 SSH 登录、连接复用和传输。合并同资源密钥建连，失败后退避；Windows SSH 使用 ConPTY，WSL 转换 Windows 私钥路径。

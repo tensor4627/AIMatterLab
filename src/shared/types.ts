@@ -252,6 +252,7 @@ export interface PluginSettings {
 
 export type AimlabEvent =
   | { readonly type: 'ready'; readonly ts: string }
+  | { readonly type: 'mode.updated'; readonly sessionId: string; readonly enabled: boolean }
   | { readonly type: 'workflow.updated'; readonly workflow: WorkflowRecord }
   | { readonly type: 'job.updated'; readonly job: JobRecord }
   | { readonly type: 'job.deleted'; readonly jobId: string }

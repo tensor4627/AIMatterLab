@@ -890,22 +890,77 @@ body[data-ds-dark-theme] {
   overflow: hidden;
   display: flex;
 }
-.aml-composer-pill {
+.aml-mode-pill {
+  --aml-mode-bg: #fff;
+  --aml-mode-fg: #202631;
+  --aml-mode-border: #a8b2c1;
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 26px;
   padding: 0 9px;
   border-radius: 999px;
-  border: 1px solid var(--aml-border);
-  background: var(--aml-card);
-  color: var(--aml-text);
+  border: 1px solid var(--aml-mode-border);
+  background: var(--aml-mode-bg);
+  color: var(--aml-mode-fg);
+  font: inherit;
   font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
-.aml-composer-pill:hover {
-  background: var(--aml-surface-hover);
-  border-color: var(--aml-border-strong);
+.aml-mode-pill:is([data-state="enabled"], [data-state="completed"]) {
+  --aml-mode-bg: #2457d5;
+  --aml-mode-fg: #fff;
+  --aml-mode-border: #2457d5;
+}
+.aml-mode-pill:is([data-state="ready"], [data-state="running"]) {
+  --aml-mode-bg: #147a39;
+  --aml-mode-fg: #fff;
+  --aml-mode-border: #147a39;
+  --aml-mode-glow: #43d776;
+}
+.aml-mode-pill[data-state="exception"] {
+  --aml-mode-bg: #f4cb48;
+  --aml-mode-fg: #362900;
+  --aml-mode-border: #a77608;
+  --aml-mode-glow: #f4c247;
+}
+.aml-mode-pill[data-state="completed"] {
+  --aml-mode-border: #45df7d;
+  box-shadow: 0 0 0 1px var(--aml-mode-border);
+}
+.aml-mode-pill:is([data-state="running"], [data-state="exception"])::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 0 3px var(--aml-mode-glow), inset 0 0 4px var(--aml-mode-glow);
+  animation: aml-mode-breathe 2.2s ease-in-out infinite;
+}
+@keyframes aml-mode-breathe {
+  0%, 100% { opacity: 0.12; }
+  50% { opacity: 0.64; }
+}
+.aml-mode-pill:not(:disabled):not([aria-disabled="true"]):hover {
+  background: color-mix(in srgb, var(--aml-mode-bg) 94%, var(--aml-mode-fg));
+}
+.aml-mode-pill:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--aml-accent));
+  outline-offset: 3px;
+}
+.aml-mode-pill:is(:disabled, [aria-disabled="true"]) { cursor: not-allowed; }
+.aml-mode-pill[aria-busy="true"] { cursor: progress; }
+@media (prefers-reduced-motion: reduce) {
+  .aml-mode-pill { transition: none; }
+  .aml-mode-pill:is([data-state="running"], [data-state="exception"])::after { animation: none; opacity: 0.38; }
+}
+@media (forced-colors: active) {
+  .aml-mode-pill { border-color: ButtonText; }
+  .aml-mode-pill[aria-pressed="true"] { border-color: Highlight; }
+  .aml-mode-pill:focus-visible { outline-color: Highlight; }
 }
 `

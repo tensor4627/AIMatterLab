@@ -320,25 +320,6 @@ export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
   )
 }
 
-export function AimlabComposerPill({ ctx }: { readonly ctx?: ClientContext }) {
-  const [snap, setSnap] = React.useState(getStoreSnapshot)
-  React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot())), [])
-  const unreadCount = snap.jobs.filter((j) => j.needsAttention).length
-
-  return h(
-    'button',
-    {
-      type: 'button',
-      className: 'aml-composer-pill',
-      title: '打开 AIMatterLab 控制中心（配置 SSH 连接、查看全局作业与科学手册）',
-      onClick: () => openAimlabCenter(ctx, unreadCount > 0 ? 'jobs' : 'connections'),
-    },
-    h(AimlabLogoIcon, { size: 14 }),
-    h('span', null, 'AIMatterLab'),
-    unreadCount > 0 ? h('span', { className: 'aml-badge' }, String(unreadCount)) : h('span', { className: 'aml-muted' }, '连接/作业'),
-  )
-}
-
 export function AimlabBundleConfig() {
   const [snap, setSnap] = React.useState(getStoreSnapshot)
   React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot())), [])

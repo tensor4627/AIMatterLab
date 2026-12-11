@@ -83,6 +83,7 @@ let store: ClientStoreState = {
 }
 
 const listeners = new Set<() => void>()
+const composerListeners = new Set<(event: ComposerEvent) => void>()
 const terminalDataListeners = new Set<(terminal: TerminalSnapshot) => void>()
 const terminalInputQueues = new Map<string, Promise<void>>()
 const earlyTerminalOutput = new Map<string, TerminalOutput>()
@@ -101,6 +102,16 @@ type SnapshotChange = Extract<AimlabEvent, {
   type: 'workflow.updated' | 'job.updated' | 'job.deleted' | 'job.stops.updated' | 'ssh.status' | 'settings.updated'
 }>
 type SequencedSnapshotChange = SnapshotChange & { readonly eventSequence?: number }
+
+export type ComposerEvent = Extract<AimlabEvent, {
+  type: 'ready' | 'mode.updated' | 'workflow.updated' | 'job.updated' | 'job.deleted'
+}> & { readonly eventSequence?: number }
+
+export interface ComposerActivity {
+  readonly workflows: readonly WorkflowRecord[]
+  readonly jobs: readonly JobRecord[]
+  readonly eventSequence: number
+}
 
 const emptyTerminalOutput: TerminalOutput = { buffer: '', alive: true, outputOffset: 0 }
 
@@ -210,7 +221,9 @@ function applySnapshotChange(ev: SnapshotChange): void {
 
 function applyEvent(ev: AimlabEvent & { readonly eventSequence?: number }): void {
   if (ev.type === 'ready' || ev.type === 'resource.updated') {
-    void refreshBootstrap()
+    if (listeners.size || pendingBootstrap || store.loaded) void refreshBootstrap()
+  } else if (ev.type === 'mode.updated') {
+    return
   } else if (ev.type === 'terminal.data' || ev.type === 'terminal.exit') {
     const current = store.terminals.find((terminal) => terminal.termId === ev.termId)
     const output = current ?? earlyTerminalOutput.get(ev.termId) ?? emptyTerminalOutput
@@ -247,9 +260,38 @@ function ensureSse(): void {
   eventSource = new EventSource('/aimlab/events')
   eventSource.onmessage = (msg) => {
     try {
-      applyEvent(JSON.parse(msg.data) as AimlabEvent & { readonly eventSequence?: number })
+      const event = JSON.parse(msg.data) as AimlabEvent & { readonly eventSequence?: number }
+      applyEvent(event)
+      if (event.type === 'ready' || event.type === 'mode.updated' || event.type === 'workflow.updated'
+        || event.type === 'job.updated' || event.type === 'job.deleted') {
+        for (const listener of composerListeners) listener(event)
+      }
     } catch {}
   }
+}
+
+export function subscribeComposerEvents(listener: (event: ComposerEvent) => void): () => void {
+  composerListeners.add(listener)
+  ensureSse()
+  return () => { composerListeners.delete(listener) }
+}
+
+export async function requestComposerMode(sessionId: string, signal: AbortSignal, enabled?: boolean): Promise<boolean> {
+  const result = enabled === undefined
+    ? await apiFetch<{ enabled?: unknown }>(`/aimlab/mode?sessionId=${encodeURIComponent(sessionId)}`, { signal })
+    : await apiFetch<{ enabled?: unknown }>('/aimlab/mode', {
+        method: 'POST', signal, body: JSON.stringify({ sessionId, enabled }),
+      })
+  if (typeof result?.enabled !== 'boolean') throw new Error('Invalid AIMatterLab mode response')
+  return result.enabled
+}
+
+export async function requestComposerActivity(sessionId: string, signal: AbortSignal): Promise<ComposerActivity> {
+  const activity = await apiFetch<ComposerActivity>(`/aimlab/activity?sessionId=${encodeURIComponent(sessionId)}`, { signal })
+  if (!Array.isArray(activity?.workflows) || !Array.isArray(activity?.jobs) || !Number.isInteger(activity?.eventSequence)) {
+    throw new Error('Invalid AIMatterLab activity response')
+  }
+  return activity
 }
 
 export async function refreshBootstrap(sessionId?: string): Promise<void> {

@@ -123,6 +123,8 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
     localPath: string
     remotePath: string
   } | null>(null)
+  const [transferring, setTransferring] = React.useState(false)
+  const transferLock = React.useRef(false)
   const [notice, setNotice] = React.useState<string | null>(null)
   const [activatingId, setActivatingId] = React.useState<string | null>(null)
 
@@ -223,7 +225,10 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
   }
 
   const runTransfer = async () => {
-    if (!transferForm) return
+    if (!transferForm?.localPath.trim() || !transferForm.remotePath.trim() || transferLock.current) return
+    transferLock.current = true
+    setTransferring(true)
+    setNotice(null)
     try {
       const res = await clientApi.transferFile(
         transferForm.resourceId,
@@ -235,6 +240,9 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
       setNotice(`传输完成 (${res.method}${res.bytes ? `, ${res.bytes} bytes` : ''})`)
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err))
+    } finally {
+      transferLock.current = false
+      setTransferring(false)
     }
   }
 
@@ -417,6 +425,17 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
                 { className: 'aml-span-2 aml-check-row' },
                 h('input', {
                   type: 'checkbox',
+                  checked: editing.bastionMenu || editing.preferWslControlMaster === false,
+                  disabled: editing.bastionMenu,
+                  onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, preferWslControlMaster: !e.target.checked }),
+                }),
+                h('span', null, '在 Windows 上使用原生 OpenSSH'),
+              ),
+              h(
+                'label',
+                { className: 'aml-span-2 aml-check-row' },
+                h('input', {
+                  type: 'checkbox',
                   checked: editing.bastionMenu,
                   onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, bastionMenu: e.target.checked }),
                 }),
@@ -442,7 +461,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
     transferForm
       ? h(
           'div',
-          { className: 'aml-modal-backdrop', onClick: () => setTransferForm(null) },
+          { className: 'aml-modal-backdrop', onClick: () => { if (!transferLock.current) setTransferForm(null) } },
           h(
             'div',
             { className: 'aml-modal aml-modal-sm', onClick: (e: Event) => e.stopPropagation() },
@@ -456,13 +475,13 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
                 '方向',
                 h(
                   'select',
-                  { className: 'aml-input', value: transferForm.direction, onChange: (e: { target: HTMLSelectElement }) => setTransferForm({ ...transferForm, direction: e.target.value as 'upload' | 'download' }) },
+                  { className: 'aml-input', disabled: transferring, value: transferForm.direction, onChange: (e: { target: HTMLSelectElement }) => setTransferForm({ ...transferForm, direction: e.target.value as 'upload' | 'download' }) },
                   h('option', { value: 'upload' }, '本机 → 远程计算资源'),
                   h('option', { value: 'download' }, '远程计算资源 → 本机'),
                 ),
               ),
-              h('label', { className: 'aml-span-2' }, '本机路径', h('input', { className: 'aml-input', value: transferForm.localPath, onChange: (e: { target: HTMLInputElement }) => setTransferForm({ ...transferForm, localPath: e.target.value }) })),
-              h('label', { className: 'aml-span-2' }, '远程路径', h('input', { className: 'aml-input', value: transferForm.remotePath, onChange: (e: { target: HTMLInputElement }) => setTransferForm({ ...transferForm, remotePath: e.target.value }) })),
+              h('label', { className: 'aml-span-2' }, '本机路径', h('input', { className: 'aml-input', disabled: transferring, value: transferForm.localPath, onChange: (e: { target: HTMLInputElement }) => setTransferForm({ ...transferForm, localPath: e.target.value }) })),
+              h('label', { className: 'aml-span-2' }, '远程路径', h('input', { className: 'aml-input', disabled: transferring, value: transferForm.remotePath, onChange: (e: { target: HTMLInputElement }) => setTransferForm({ ...transferForm, remotePath: e.target.value }) })),
             ),
             h(
               'div',
@@ -471,8 +490,12 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
               h(
                 'div',
                 { className: 'aml-modal-btns' },
-                h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => setTransferForm(null) }, '取消'),
-                h('button', { type: 'button', className: 'aml-btn aml-btn-primary', onClick: () => void runTransfer() }, '开始传输'),
+                h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', disabled: transferring, onClick: () => setTransferForm(null) }, '取消'),
+                h('button', {
+                  type: 'button', className: 'aml-btn aml-btn-primary', 'aria-busy': transferring,
+                  disabled: transferring || !transferForm.localPath.trim() || !transferForm.remotePath.trim(),
+                  onClick: () => void runTransfer(),
+                }, transferring ? '传输中…' : '开始传输'),
               ),
             ),
           ),

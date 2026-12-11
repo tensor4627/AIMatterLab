@@ -1,10 +1,11 @@
 import xtermCss from '@xterm/xterm/css'
 import { dismissAlert, getStoreSnapshot, subscribeStore } from './api.ts'
+import { AimlabComposerPill } from './composer-pill.ts'
 import { ConnectionsView } from './connections-view.ts'
 import { FlowView } from './flow-view.ts'
 import { JobsView } from './jobs-view.ts'
 import { h, React, type ClientContext } from './runtime.ts'
-import { AimlabBundleConfig, AimlabComposerPill, AimlabMainPage, AimlabSidebarIcon } from './settings-view.ts'
+import { AimlabBundleConfig, AimlabMainPage, AimlabSidebarIcon } from './settings-view.ts'
 import { AIMLAB_CSS } from './styles.ts'
 
 export const name = 'aimatterlab-client'
@@ -163,7 +164,6 @@ export function apply(ctx: ClientContext): void {
           name: 'conversation.input.left',
           id: 'aimlab-quick-pill',
           order: 110,
-          inject: () => ({ ctx }),
         },
         AimlabComposerPill,
       ),

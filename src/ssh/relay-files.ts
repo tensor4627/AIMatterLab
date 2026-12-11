@@ -39,7 +39,8 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
       for (const upload of uploads) upload.abort(err)
       for (const download of downloads.values()) download.fail(err)
     },
-    async putStream(source: Readable, remotePath: string, timeoutMs = 600_000, beforeCommit?: Promise<void>) {
+    async putStream(source: Readable, remotePath: string, timeoutMs = 600_000, beforeCommit?: Promise<void>,
+      target?: { readonly sourceName: string; readonly check?: () => void }) {
       const id = nextId()
       const abort = new AbortController()
       const { signal } = abort
@@ -78,7 +79,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
         await wait(ensureRelay())
         signal.throwIfAborted()
         started = true
-        await sendOp('fput', 0, remotePath)
+        await sendOp('fput', 0, remotePath, ...(target ? [target.sourceName] : []))
         let bytes = 0
         const hash = createHash('sha256')
         for await (const chunk of source) {
@@ -92,6 +93,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
           }
         }
         if (beforeCommit) await wait(beforeCommit)
+        target?.check?.()
         signal.throwIfAborted()
         await sendOp('fend', bytes, bytes, hash.digest('hex'))
         return { bytes }
@@ -108,7 +110,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
         }
       }
     },
-    async getFile(remotePath: string, localPath: string, timeoutMs = 600_000) {
+    async getFile(remotePath: string, localPath: string, timeoutMs = 600_000, beforeCommit?: () => void) {
       await ensureRelay()
       const parent = dirname(localPath)
       await mkdir(parent, { recursive: true })
@@ -168,6 +170,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
           try { send(['fget', id, remotePath]) } catch (err) { finish(asError(err)) }
         })
         await file.close()
+        beforeCommit?.()
         await rename(tmp, localPath)
         commit = true
         return result

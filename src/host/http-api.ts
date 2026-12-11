@@ -51,26 +51,34 @@ async function readJsonBody(
   return parsed as Record<string, unknown>
 }
 
+function requireSessionId(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0')) {
+    throw new Error('sessionId is required')
+  }
+  return value
+}
+
 export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDeps): () => void {
   const mount = (webCtx: DshPluginContext): (() => void) => {
     const webServer = resolveHostService(webCtx, 'webServer')
     const connection = resolveHostService(webCtx, 'connection')
     if (!webServer || !connection) return () => {}
 
-    const rejectIfUnauthorized = (req: DshHttpIncomingRequest, res: DshHttpServerResponse): boolean => {
-      const code = connection.requestRejection(req)
-      if (code === 401 || code === 403) {
-        sendJson(res, code, { error: 'Unauthorized' })
-        return true
-      }
-      return false
+    const rejectionFor = (req: DshHttpIncomingRequest, ownerOnly: boolean): 401 | 403 | 503 | undefined => {
+      if (!ownerOnly && connection.requestRejection) return connection.requestRejection(req)
+      const admission = connection.admit?.(req)
+      if (!admission) return 503
+      if ('rejection' in admission) return admission.rejection
+      // On hosts without requestRejection, apply Connection's owner-only browser policy.
+      if (admission.peer.principal.kind !== 'owner') return 403
     }
 
-    const sseClients = new Set<DshHttpServerResponse>()
+    const sseClients = new Map<DshHttpServerResponse, boolean>()
     let eventSequence = 0
     const unsubscribeEvents = deps.subscribe((ev) => {
       const frame = `data: ${JSON.stringify({ ...ev, eventSequence: ++eventSequence })}\n\n`
-      for (const client of sseClients) {
+      for (const [client, isOwner] of sseClients) {
+        if (ev.type === 'mode.updated' && !isOwner) continue
         try {
           client.write?.(frame)
         } catch {
@@ -79,7 +87,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
       }
     })
     const heartbeat = setInterval(() => {
-      for (const client of sseClients) {
+      for (const client of sseClients.keys()) {
         try { client.write?.(': ping\n\n') } catch { sseClients.delete(client) }
       }
     }, 20000)
@@ -88,12 +96,48 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
       kind: 'prefix',
       path: '/aimlab',
       handler: async (req, res) => {
-        if (rejectIfUnauthorized(req, res)) return
         const url = new URL(req.url || '/aimlab', 'http://127.0.0.1')
         const pathname = url.pathname
         const method = (req.method || 'GET').toUpperCase()
+        const rejection = rejectionFor(req, pathname === '/aimlab/mode' || pathname === '/aimlab/activity')
+        if (rejection !== undefined) {
+          sendJson(res, rejection, { error: rejection === 503 ? 'Connection admission unavailable' : 'Unauthorized' })
+          return
+        }
 
         try {
+          if (pathname === '/aimlab/mode' && method === 'GET') {
+            const sessionId = requireSessionId(url.searchParams.get('sessionId'))
+            sendJson(res, 200, { enabled: deps.db().getSessionMode(sessionId) })
+            return
+          }
+
+          if (pathname === '/aimlab/mode' && method === 'POST') {
+            const body = await readJsonBody(req)
+            const sessionId = requireSessionId(body.sessionId)
+            if (typeof body.enabled !== 'boolean') {
+              sendJson(res, 400, { error: 'enabled must be a boolean' })
+              return
+            }
+            const db = deps.db()
+            const changed = db.setSessionMode(sessionId, body.enabled)
+            const enabled = db.getSessionMode(sessionId)
+            if (changed) deps.emit({ type: 'mode.updated', sessionId, enabled })
+            sendJson(res, 200, { enabled })
+            return
+          }
+
+          if (pathname === '/aimlab/activity' && method === 'GET') {
+            const sessionId = requireSessionId(url.searchParams.get('sessionId'))
+            const db = deps.db()
+            sendJson(res, 200, {
+              workflows: db.listWorkflows(sessionId),
+              jobs: db.listJobs({ sessionId }).filter((job) => job.kind === 'workflow'),
+              eventSequence,
+            })
+            return
+          }
+
           // ── SSE Stream ───────────────────────────────────────────────────────
           if (pathname === '/aimlab/events' && method === 'GET') {
             res.statusCode = 200
@@ -101,7 +145,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
             res.setHeader('cache-control', 'no-cache, no-transform')
             res.setHeader('connection', 'keep-alive')
             res.flushHeaders?.()
-            sseClients.add(res)
+            sseClients.set(res, rejectionFor(req, true) === undefined)
             res.write?.(`data: ${JSON.stringify({ type: 'ready', ts: new Date().toISOString() })}\n\n`)
             req.on?.('close', () => { sseClients.delete(res) })
             return
@@ -449,7 +493,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
     return () => {
       clearInterval(heartbeat)
       unsubscribeEvents()
-      for (const client of sseClients) {
+      for (const client of sseClients.keys()) {
         try { client.end() } catch {}
       }
       sseClients.clear()

@@ -56,9 +56,9 @@
 - **自动传输路由**（[src/ssh/transport.ts](../src/ssh/transport.ts)）：
   - **Linux / macOS**：原生 OpenSSH `ControlMaster=yes` + `0700` 私有 socket 目录。
   - **Windows（已安装 WSL2）**：通过 `wsl.exe -- ssh` 调用 WSL 内原生 Linux `ControlMaster`（socket 置于 WSL `/tmp`）。
-  - **Windows（无 WSL 纯 Windows 兼容）**：自动降级为 [src/ssh/win-relay.ts](../src/ssh/win-relay.ts)，在内置终端完成一次 2FA 登录后启动单连接复用 Relay，对外提供一致的 `exec`、`transfer` 与复用 shell 能力。
-- **连接复用**：同一资源的命令和 SFTP 使用已建立的主连接或 Relay。密钥建连按资源合并，失败后退避。不同资源各自维护连接。
-- **文件传输**：文件先写入目标目录中的临时文件，成功后再替换目标。目录上传在远端暂存并校验归档，校验通过后解包。跨远端资源的作业产物先经本机暂存，再通过下游资源的连接上传。
+  - **原生 Windows Relay**。在「连接 → 编辑」可以选择「在 Windows 上使用原生 OpenSSH」，通过 ConPTY 启动 Windows OpenSSH。在内置终端登录并确认后，命令、作业轮询、终端标签和文件传输共享这条 SSH 连接。
+- **原生 Windows 登录限流**。同一已配置直连地址或首跳跳板机同时只接受一个待登录请求。连接失败后按 15、30、60、120 秒退避。取消登录后等待 3 秒，后台轮询只检查已建立的连接。
+- **文件传输**。同一 Relay 资源的传输串行发送。远端在接收单文件时确定目标路径，校验完成后原子替换目标。目录上传暂存一份归档，校验通过后解包。跨远端资源的作业产物先经本机暂存，再通过下游资源的连接上传。
 - **内置终端**：Windows 原生 SSH 登录使用 ConPTY。终端输出按 16 毫秒合帧，通过 `/aimlab/events` 推送至前端。
 
 ## 6. Agent 工具、运行时准则与常用命令

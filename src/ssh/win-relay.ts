@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, statSync } from 'node:fs'
+import { basename } from 'node:path'
 import type { Readable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import { deflateSync } from 'node:zlib'
@@ -10,6 +11,7 @@ import { relayFiles } from './relay-files.ts'
 
 const INPUT_CHUNK = 3000 // ASCII bytes, plus the frame header, below the Linux 4096-byte canonical limit.
 const SHELL_CHUNK = 1536
+const NATIVE_RELAY_ACTIVITY_TTL_MS = 30_000
 const asError = (e: unknown): Error => e instanceof Error ? e : new Error(String(e))
 
 export interface PtyHandle {
@@ -61,6 +63,7 @@ export function buildRelaySshArgs(ssh: SshConfig, platform: NodeJS.Platform = pr
     args.push('-J', ssh.proxyJump.trim())
   }
   if (ssh.identityFile?.trim()) {
+    if (isKey && platform === 'win32') args.push('-o', 'IdentitiesOnly=yes')
     args.push('-i', ssh.identityFile.trim())
   }
   args.push('-l', ssh.username, '-p', String(ssh.port), ssh.host)
@@ -89,8 +92,8 @@ export interface WinRelaySession {
   check(): Promise<void>
   exec(command: string, timeoutMs?: number): Promise<{ stdout: string; stderr: string; exitCode: number }>
   putStream(source: Readable, remotePath: string, timeoutMs?: number, beforeCommit?: Promise<void>): Promise<{ readonly bytes: number }>
-  putFile(localPath: string, remotePath: string, timeoutMs?: number): Promise<{ readonly bytes: number }>
-  getFile(remotePath: string, localPath: string, timeoutMs?: number): Promise<{ readonly bytes: number }>
+  putFile(localPath: string, remotePath: string, timeoutMs?: number, beforeCommit?: () => void): Promise<{ readonly bytes: number }>
+  getFile(remotePath: string, localPath: string, timeoutMs?: number, beforeCommit?: () => void): Promise<{ readonly bytes: number }>
   openShell(command?: string): Promise<WinRelayChannel>
   close(): void
   onExit(fn: (ev: { exitCode: number | null }) => void): void
@@ -461,6 +464,7 @@ export function openWinRelay(
       if (phase === 'closed' || phase === 'prompt') throw new Error('Not authenticated')
       if (phase !== 'ready') return
       if (inFlightPing) return inFlightPing
+      if (!usePosixSsh && performance.now() - lastReply < NATIVE_RELAY_ACTIVITY_TTL_MS) return
       const id = randomUUID()
       inFlightPing = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -498,7 +502,9 @@ export function openWinRelay(
       })
     },
     putStream: files.putStream,
-    putFile: (localPath, remotePath, timeoutMs) => files.putStream(createReadStream(localPath), remotePath, timeoutMs),
+    putFile: (localPath, remotePath, timeoutMs, beforeCommit) => files.putStream(
+      createReadStream(localPath), remotePath, timeoutMs, undefined, { sourceName: basename(localPath), check: beforeCommit },
+    ),
     getFile: files.getFile,
     openShell: (command) => openChannel(true, command),
     close: () => failAll('ssh_disconnected_by_user'),

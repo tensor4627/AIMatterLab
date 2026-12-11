@@ -8,7 +8,6 @@ import type { AimlabEvent, ResourceStatusSnapshot } from '../shared/types.ts'
 import {
   buildControlMasterArgs,
   buildMuxExecArgs,
-  detectWslAvailable,
   getControlSocketPath,
   resolveTransportMode,
   type SshManager,
@@ -286,8 +285,7 @@ export class TerminalPool {
     }
 
     if (!res.ssh) throw new Error(`SSH config missing on resource ${res.id}`)
-    const hasWsl = this.platform === 'win32' && (this.hasWsl ?? detectWslAvailable())
-    const mode = resolveTransportMode(res.ssh, this.platform, hasWsl)
+    const mode = resolveTransportMode(res.ssh, this.platform, this.hasWsl)
 
     if (opts.kind === 'ssh-login') {
       const existing = this.loginTerminal(res.id)
@@ -297,10 +295,7 @@ export class TerminalPool {
         let entryRef: ActiveTerminal | null = null
         let earlyOutput = ''
         let earlyOutputLength = 0
-        const useWslRelay = hasWsl
-        const relaySpawner: PtySpawner | null = useWslRelay
-          ? (file, args, o) => spawnWslPty(o.cols, o.rows, [file, ...args])
-          : this.platform === 'win32' ? this.nativePty : this.spawnPty
+        const relaySpawner = this.platform === 'win32' ? this.nativePty : this.spawnPty
         if (!relaySpawner) throw new Error('Windows OpenSSH 登录需要 ConPTY。当前无法加载原生终端组件。')
         const relay: WinRelaySession = this.ssh.startRelaySession(
           res.id,
@@ -312,7 +307,6 @@ export class TerminalPool {
               earlyOutputLength += d.length
             }
           },
-          { useWsl: useWslRelay },
         )
         const entry: ActiveTerminal = {
           info: { termId, kind: 'ssh-login', resourceId: res.id, title: `登录 · ${res.name}` },
