@@ -4,7 +4,7 @@ import { ConnectionsView } from './connections-view.ts'
 import { FlowView } from './flow-view.ts'
 import { JobsView } from './jobs-view.ts'
 import { h, React, type ClientContext } from './runtime.ts'
-import { AimlabBundleConfig, AimlabMainPage, AimlabSidebarIcon } from './settings-view.ts'
+import { AimlabBundleConfig, AimlabComposerPill, AimlabMainPage, AimlabSidebarIcon } from './settings-view.ts'
 import { AIMLAB_CSS } from './styles.ts'
 
 export const name = 'aimatterlab-client'
@@ -140,7 +140,6 @@ export function apply(ctx: ClientContext): void {
           id: 'aimatterlab',
           order: 25,
           label: () => 'AIMatterLab',
-          inject: () => ({ ctx }),
         },
         AimlabSidebarIcon,
       ),
@@ -156,8 +155,19 @@ export function apply(ctx: ClientContext): void {
     ),
   )
 
-  // 2. Bottom hover-expand composer bar disclosure
+  // 2. Composer quick pill (left) + bottom hover-expand composer bar disclosure (dock)
   disposers.push(
+    ctx.slots.inject('conversation.input.left', () =>
+      ctx.slots.register(
+        {
+          name: 'conversation.input.left',
+          id: 'aimlab-quick-pill',
+          order: 110,
+          inject: () => ({ ctx }),
+        },
+        AimlabComposerPill,
+      ),
+    ),
     ctx.slots.inject('conversation.input.dock', () =>
       ctx.slots.register({ name: 'conversation.input.dock', id: 'aimlab-composer-disclosure', order: 110 }, AimlabComposerDisclosure),
     ),
@@ -170,7 +180,7 @@ export function apply(ctx: ClientContext): void {
         {
           name: 'conversation.view',
           id: 'aimlab-flow',
-          order: 30,
+          order: 35,
           label: () => '流程',
           inject: (sessionId: string) => ({ viewKey: 'flow', ctx, sessionId }),
         },
@@ -194,7 +204,7 @@ export function apply(ctx: ClientContext): void {
         {
           name: 'conversation.view',
           id: 'aimlab-connections',
-          order: 50,
+          order: 45,
           label: () => '连接',
           inject: (sessionId: string) => ({ viewKey: 'connections', ctx, sessionId }),
         },

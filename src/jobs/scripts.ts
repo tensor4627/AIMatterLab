@@ -3,11 +3,11 @@ import { shellQuote } from '../ssh/transport.ts'
 
 export function resolveSchedulerDefaults(
   resource: ResourceRecord,
-  settings: PluginSettings,
+  _settings?: PluginSettings,
 ): ResourceRecord['schedulerDefaults'] {
   return {
-    partition: resource.schedulerDefaults?.partition || settings.defaultSlurmPartition || undefined,
-    queue: resource.schedulerDefaults?.queue || settings.defaultLsfQueue || undefined,
+    partition: resource.schedulerDefaults?.partition,
+    queue: resource.schedulerDefaults?.queue,
     account: resource.schedulerDefaults?.account,
     walltime: resource.schedulerDefaults?.walltime,
     gpus: resource.schedulerDefaults?.gpus,

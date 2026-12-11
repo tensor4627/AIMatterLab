@@ -224,6 +224,7 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     assert.match(promptText, /SPEC\.md/)
     assert.match(promptText, /docs\/DEVELOPMENT\.md/)
     assert.match(promptText, /严禁生造/)
+    assert.match(promptText, /不输出防御性声明/)
     assert.doesNotMatch(promptText, /preset_overlay|workflow-plan|studio-worker|scientific_skill_catalog/)
 
     // Verify aimlab_ssh bind_env & aimlab_workflow save_tool/list_tools
@@ -238,6 +239,41 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     }, { callId: 'call_env', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal })) as { resource: any }
     assert.equal(bound.resource.toolEnvs['gpumd.md'].executable, '/opt/gpumd/gpumd')
     assert.equal(bound.resource.toolEnvs['gpumd.md'].verifiedStatus, 'passed')
+
+    // Verify aimlab_ssh save_skill for cluster & tool persists reusable skills dynamically
+    const savedClusterSkill = (await sshTool.execute({
+      action: 'save_skill',
+      kind: 'cluster',
+      resourceId: 'local',
+      skillName: 'cluster-nju-gpu',
+      defaultPartition: 'a100',
+      account: 'chem-proj',
+      gpus: 2,
+      description: 'NJU GPU Slurm cluster defaults and queues',
+      content: '# NJU GPU Cluster\nUse partition `a100` for GPU jobs.',
+    }, { callId: 'call_cluster_skill', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal })) as { skill: any; resource: any }
+    assert.equal(savedClusterSkill.skill.name, 'cluster-nju-gpu')
+    assert.equal(savedClusterSkill.resource.schedulerDefaults.partition, 'a100')
+    assert.equal(savedClusterSkill.resource.clusterProbe.skillName, 'cluster-nju-gpu')
+
+    const savedToolSkill = (await sshTool.execute({
+      action: 'save_skill',
+      kind: 'tool',
+      resourceId: 'local',
+      toolId: 'custom.rdf',
+      skillName: 'tool-custom-rdf-local',
+      executable: '/opt/tools/rdf.py',
+      envActivate: 'conda activate analysis',
+      description: 'RDF analyzer env and usage on local machine',
+      content: '# RDF Analyzer\nActivate `analysis` conda env before running `/opt/tools/rdf.py`.',
+    }, { callId: 'call_tool_skill', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal })) as { skill: any; resource: any }
+    assert.equal(savedToolSkill.skill.name, 'tool-custom-rdf-local')
+    assert.equal(savedToolSkill.resource.toolEnvs['custom.rdf'].executable, '/opt/tools/rdf.py')
+
+    const refreshedCandidates = await skillProvider.list()
+    assert.equal(refreshedCandidates.length, 8)
+    const loadedClusterSkill = await skillProvider.get(refreshedCandidates.find((c) => c.name === 'cluster-nju-gpu')!)
+    assert.match(loadedClusterSkill.content, /partition `a100`/)
 
     await wfTool.execute({
       action: 'save_tool',
@@ -256,7 +292,7 @@ test('Host plugin registers /aimlab, 6 scientific skills, 3 tools, and authentic
     const toolList = (await wfTool.execute({ action: 'list_tools' }, {
       callId: 'call_list_tools', name: 'aimlab_workflow', arguments: {}, agent, signal: new AbortController().signal,
     })) as { skills: any[]; customTools: any[] }
-    assert.equal(toolList.skills.length, 6)
+    assert.equal(toolList.skills.length, 8)
     assert.ok(toolList.customTools.some((t) => t.id === 'custom.rdf'))
 
     // Submit custom local job via aimlab_job tool
@@ -318,7 +354,7 @@ test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH
     throw new Error(`Unexpected hostRequire(${id})`)
   })
 
-  const registeredSlots: Array<{ name: string; id?: string; key?: string; label?: string }> = []
+  const registeredSlots: Array<{ name: string; id?: string; key?: string; label?: string; component?: any }> = []
   const disposers: Array<() => void> = []
   mod.apply({
     slots: {
@@ -327,21 +363,36 @@ test('Built client bundle loads in window.__ModuleLoader__ and registers all DSH
         if (d) disposers.push(d)
         return () => {}
       },
-      register(opts: any) {
+      register(opts: any, component: any) {
         registeredSlots.push({
           name: opts.name,
           id: opts.id,
           key: opts.key,
           label: typeof opts.label === 'function' ? opts.label() : opts.label,
+          component,
         })
         return () => {}
       },
     },
   })
 
-  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.panellist' && s.id === 'aimatterlab' && s.label === 'AIMatterLab'))
+  const sidebarSlot = registeredSlots.find((s) => s.name === 'sidebar.panellist' && s.id === 'aimatterlab' && s.label === 'AIMatterLab')
+  assert.ok(sidebarSlot)
+  const iconTree = sidebarSlot.component({ size: 16 })
+  // AimlabSidebarIcon renders AimlabLogoIcon -> ['svg', { width: 16, ... }, ...]
+  const renderedSvg = typeof iconTree[0] === 'function' ? iconTree[0](iconTree[1]) : iconTree
+  assert.equal(renderedSvg[0], 'svg')
+  assert.match(JSON.stringify(renderedSvg), /#8468BE/)
+  assert.doesNotMatch(JSON.stringify(renderedSvg), /AIMatterLab/)
+
+  assert.match(code, /:root/)
+  assert.match(code, /--dsw-alias-border-l2/)
+  assert.match(code, /\.aml-center-page/)
+  assert.match(code, /\.aml-composer-disclosure\s*\{\s*display:\s*none;/)
+
   assert.ok(registeredSlots.some((s) => s.name === 'main' && s.key === 'aimatterlab'))
   assert.ok(registeredSlots.some((s) => s.name === 'plugins.bundle.config' && s.key === 'aimatterlab'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.left' && s.id === 'aimlab-quick-pill'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.dock' && s.id === 'aimlab-composer-disclosure'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-flow' && s.label === '流程'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-jobs' && s.label === '作业'))

@@ -11,7 +11,7 @@ import {
   type DshHttpServerResponse,
   type DshPluginContext,
 } from './dsh-types.ts'
-import { getBundledSkillList } from './skill-provider.ts'
+import { getAllSkillList } from './skill-provider.ts'
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024
 
@@ -115,7 +115,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
             const sshStatuses = resources.map((r) => sshMgr.getStatus(r.id))
             sendJson(res, 200, {
               settings: db.getSettings(),
-              skills: getBundledSkillList(),
+              skills: getAllSkillList(),
               customTools: db.listCustomTools(),
               resources,
               sshStatuses,
@@ -308,6 +308,14 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
             const deleted = deps.db().deleteResource(id)
             deps.emit({ type: 'resource.updated' })
             sendJson(res, 200, { deleted })
+            return
+          }
+
+          if (pathname === '/aimlab/resources/probe' && method === 'POST') {
+            const body = await readJsonBody(req)
+            const resourceId = String(body.resourceId || 'local')
+            const out = await deps.ssh().probeResource(resourceId)
+            sendJson(res, 200, out)
             return
           }
 

@@ -9,9 +9,11 @@ import {
   resolveSchedulerDefaults,
 } from '../src/jobs/scripts.ts'
 import type { JobNodeState, PluginSettings, ResourceRecord, SshConfig } from '../src/shared/types.ts'
+import { buildWslPtyArgs } from '../src/ssh/terminal.ts'
 import {
   buildControlMasterArgs,
   buildMuxExecArgs,
+  parseClusterProbeOutput,
   resolveTransportMode,
   truncateHeadTail,
 } from '../src/ssh/transport.ts'
@@ -46,6 +48,14 @@ test('SSH transport resolves ControlMaster on POSIX/WSL and win_relay on pure Wi
   const winArgs = buildWinSshArgs({ ...SAMPLE_SSH, authMode: 'key', identityFile: 'C:\\keys\\id_ed25519' })
   assert.ok(winArgs.includes('BatchMode=yes'))
   assert.ok(winArgs.includes('-i'))
+
+  const wslPtyArgs = buildWslPtyArgs(110, 32, ['ssh', '-M', '-l', 'bastion-demo', 'bastion.example.edu'])
+  assert.equal(wslPtyArgs[0], '--')
+  assert.equal(wslPtyArgs[1], 'python3')
+  assert.ok(wslPtyArgs[4].includes('pty.fork()'))
+  assert.equal(wslPtyArgs[5], '110')
+  assert.equal(wslPtyArgs[6], '32')
+  assert.equal(wslPtyArgs[7], 'ssh')
 })
 
 test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit trap + AOTI gate', () => {
@@ -64,22 +74,31 @@ test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit
   const settings: PluginSettings = {
     defaultResourceId: 'local',
     pollIntervalSec: 15,
-    defaultSlurmPartition: 'a100-gpu',
-    defaultLsfQueue: 'gpu_normal',
     notifyOnJobDone: true,
   }
-  const resWithFallback: ResourceRecord = {
+  const resWithDefaults: ResourceRecord = {
     id: 'c1',
     name: 'Cluster',
     kind: 'ssh',
     scheduler: 'slurm',
+    schedulerDefaults: {
+      partition: 'a100-gpu',
+      queue: 'gpu_normal',
+    },
     toolEnvs: {},
     createdAt: '2026-12-11T00:00:00Z',
     updatedAt: '2026-12-11T00:00:00Z',
   }
-  const resolved = resolveSchedulerDefaults(resWithFallback, settings)
+  const resolved = resolveSchedulerDefaults(resWithDefaults, settings)
   assert.equal(resolved?.partition, 'a100-gpu')
   assert.equal(resolved?.queue, 'gpu_normal')
+
+  const resWithoutDefaults: ResourceRecord = {
+    ...resWithDefaults,
+    schedulerDefaults: undefined,
+  }
+  assert.equal(resolveSchedulerDefaults(resWithoutDefaults, settings)?.partition, undefined)
+  assert.equal(resolveSchedulerDefaults(resWithoutDefaults, settings)?.queue, undefined)
 
   const slurmCmd = buildBatchedDagSubmitCommand('slurm', [
     { nodeId: 'n1', workDir: '/work/n1', scriptName: 'job.slurm', parentNodeIds: [] },
@@ -170,4 +189,45 @@ test('parseReconcileOutput recovers unknown Slurm/LSF job state without resubmit
   const lsfMatch = parseReconcileOutput('lsf', '88123 PEND', 'att-lsf')
   assert.equal(lsfMatch.schedulerJobId, '88123')
   assert.equal(lsfMatch.status, 'queued')
+})
+
+test('parseClusterProbeOutput detects Slurm/LSF/direct schedulers, queues, GPU and env summary', () => {
+  const slurmProbe = parseClusterProbeOutput([
+    '===HOST===',
+    'login01.hpc.edu',
+    '===SCHED===',
+    'slurm',
+    '===QUEUES===',
+    'gpu*|up|8|gpu:a100:4|2-00:00:00',
+    'cpu|up|32|(null)|7-00:00:00',
+    '===GPU===',
+    'GPU 0: NVIDIA A100-SXM4-80GB',
+    '===ENV===',
+    '/opt/gpumd/bin/gpumd',
+    'base * /opt/conda',
+  ].join('\n'))
+  assert.equal(slurmProbe.hostname, 'login01.hpc.edu')
+  assert.equal(slurmProbe.scheduler, 'slurm')
+  assert.deepEqual(slurmProbe.queues, ['gpu', 'cpu'])
+  assert.match(slurmProbe.gpuSummary!, /A100/)
+  assert.match(slurmProbe.envSummary!, /gpumd/)
+
+  const lsfProbe = parseClusterProbeOutput([
+    '===HOST===',
+    'lsf01',
+    '===SCHED===',
+    'lsf',
+    '===QUEUES===',
+    'QUEUE_NAME      PRIO STATUS',
+    'gpu_v100         30  Open:Active',
+    'normal           20  Open:Active',
+    '===GPU===',
+    '===ENV===',
+  ].join('\n'))
+  assert.equal(lsfProbe.scheduler, 'lsf')
+  assert.deepEqual(lsfProbe.queues, ['gpu_v100', 'normal'])
+
+  const directProbe = parseClusterProbeOutput('===HOST===\nlocalbox\n===SCHED===\ndirect\n===QUEUES===\n')
+  assert.equal(directProbe.scheduler, 'direct')
+  assert.deepEqual(directProbe.queues, [])
 })

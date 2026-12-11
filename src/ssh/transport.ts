@@ -4,8 +4,10 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { dirname, join } from 'node:path'
 import type {
   AimlabEvent,
+  ClusterProbeResult,
   ResourceRecord,
   ResourceStatusSnapshot,
+  SchedulerKind,
   SshConfig,
   SshTransportMode,
 } from '../shared/types.ts'
@@ -155,6 +157,75 @@ function runCommandBinary(
       child.stdin.end()
     }
   })
+}
+
+export const CLUSTER_PROBE_COMMAND = [
+  'echo "===HOST==="; hostname 2>/dev/null || uname -n',
+  'echo "===SCHED==="',
+  'if command -v sbatch >/dev/null 2>&1; then echo "slurm"',
+  'elif command -v bsub >/dev/null 2>&1; then echo "lsf"',
+  'else echo "direct"; fi',
+  'echo "===QUEUES==="',
+  'if command -v sbatch >/dev/null 2>&1; then sinfo -h -o "%P|%a|%D|%G|%l" 2>/dev/null | head -n 40 || true',
+  'elif command -v bsub >/dev/null 2>&1; then bqueues -w 2>/dev/null | head -n 40 || true',
+  'fi',
+  'echo "===GPU==="; (command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L | head -n 8) || true',
+  'echo "===ENV==="',
+  'which gpumd nep lmp lmp_mpi vasp_std python3 mpirun conda mamba 2>/dev/null || true',
+  'conda env list 2>/dev/null | head -n 15 || true',
+  'module -t avail 2>&1 | head -n 25 || true',
+].join('\n')
+
+export function parseClusterProbeOutput(stdout: string): ClusterProbeResult {
+  let section = ''
+  const hostLines: string[] = []
+  const schedLines: string[] = []
+  const queueLines: string[] = []
+  const gpuLines: string[] = []
+  const envLines: string[] = []
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trimEnd()
+    if (line === '===HOST===') { section = 'host'; continue }
+    if (line === '===SCHED===') { section = 'sched'; continue }
+    if (line === '===QUEUES===') { section = 'queues'; continue }
+    if (line === '===GPU===') { section = 'gpu'; continue }
+    if (line === '===ENV===') { section = 'env'; continue }
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (section === 'host') hostLines.push(trimmed)
+    else if (section === 'sched') schedLines.push(trimmed)
+    else if (section === 'queues') queueLines.push(trimmed)
+    else if (section === 'gpu') gpuLines.push(trimmed)
+    else if (section === 'env') envLines.push(trimmed)
+  }
+
+  const schedRaw = (schedLines[0] || '').toLowerCase()
+  const scheduler: SchedulerKind = schedRaw === 'slurm' ? 'slurm' : schedRaw === 'lsf' ? 'lsf' : 'direct'
+
+  const queuesSet = new Set<string>()
+  if (scheduler === 'slurm') {
+    for (const line of queueLines) {
+      const part = (line.split('|')[0] || '').replace(/\*+$/, '').trim()
+      if (part) queuesSet.add(part)
+    }
+  } else if (scheduler === 'lsf') {
+    for (const line of queueLines) {
+      const col = (line.split(/\s+/)[0] || '').trim()
+      if (!col || col.toUpperCase() === 'QUEUE_NAME') continue
+      queuesSet.add(col)
+    }
+  }
+
+  return {
+    probedAt: new Date().toISOString(),
+    hostname: hostLines[0] || undefined,
+    scheduler,
+    queues: [...queuesSet],
+    queuesRaw: queueLines.join('\n'),
+    gpuSummary: gpuLines.join('\n') || undefined,
+    envSummary: envLines.join('\n') || undefined,
+  }
 }
 
 export class SshManager {
@@ -424,6 +495,23 @@ export class SshManager {
     if (r.exitCode !== 0) throw new Error(`SSH download failed: ${r.stderr.toString('utf8')}`)
     writeFileSync(opts.localPath, r.stdout)
     return { ok: true, bytes: r.stdout.byteLength, method: `${mode}-stream` }
+  }
+
+  async probeResource(resourceId: string): Promise<{ readonly resource: ResourceRecord; readonly probe: ClusterProbeResult }> {
+    const res = this.getResourceOrThrow(resourceId)
+    const out = await this.exec(resourceId, CLUSTER_PROBE_COMMAND, { timeoutMs: 20_000 })
+    const parsed = parseClusterProbeOutput(out.stdout)
+    const probe: ClusterProbeResult = {
+      ...parsed,
+      skillName: res.clusterProbe?.skillName,
+    }
+    const updated = this.db.upsertResource({
+      ...res,
+      scheduler: probe.scheduler,
+      clusterProbe: probe,
+    })
+    this.emit({ type: 'resource.updated' })
+    return { resource: updated, probe }
   }
 
   async disconnect(resourceId: string): Promise<void> {

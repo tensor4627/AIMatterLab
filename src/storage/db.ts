@@ -14,8 +14,6 @@ import type {
 export const DEFAULT_SETTINGS: PluginSettings = {
   defaultResourceId: 'local',
   pollIntervalSec: 15,
-  defaultSlurmPartition: 'gpu',
-  defaultLsfQueue: 'gpu',
   notifyOnJobDone: true,
 }
 
@@ -207,14 +205,23 @@ export class StateDatabase {
     if (!existsSync(file)) return DEFAULT_SETTINGS
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PluginSettings>
-      return { ...DEFAULT_SETTINGS, ...parsed }
+      return {
+        defaultResourceId: typeof parsed.defaultResourceId === 'string' && parsed.defaultResourceId ? parsed.defaultResourceId : DEFAULT_SETTINGS.defaultResourceId,
+        pollIntervalSec: typeof parsed.pollIntervalSec === 'number' && Number.isFinite(parsed.pollIntervalSec) ? Math.max(5, parsed.pollIntervalSec) : DEFAULT_SETTINGS.pollIntervalSec,
+        notifyOnJobDone: typeof parsed.notifyOnJobDone === 'boolean' ? parsed.notifyOnJobDone : DEFAULT_SETTINGS.notifyOnJobDone,
+      }
     } catch {
       return DEFAULT_SETTINGS
     }
   }
 
   saveSettings(patch: Partial<PluginSettings>): PluginSettings {
-    const next = { ...this.getSettings(), ...patch }
+    const current = this.getSettings()
+    const next: PluginSettings = {
+      defaultResourceId: typeof patch.defaultResourceId === 'string' && patch.defaultResourceId ? patch.defaultResourceId : current.defaultResourceId,
+      pollIntervalSec: typeof patch.pollIntervalSec === 'number' && Number.isFinite(patch.pollIntervalSec) ? Math.max(5, patch.pollIntervalSec) : current.pollIntervalSec,
+      notifyOnJobDone: typeof patch.notifyOnJobDone === 'boolean' ? patch.notifyOnJobDone : current.notifyOnJobDone,
+    }
     writeFileSync(join(this.dataDir, 'settings.json'), JSON.stringify(next, null, 2), 'utf8')
     return next
   }

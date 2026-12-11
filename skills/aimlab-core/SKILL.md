@@ -16,7 +16,7 @@ description: AIMatterLab 核心科学计算流程编排、确定形式参数生�
    - 用户如在前端直接编辑了确定形式文件，可调用 `sync_file` 校验并读回最新参数。
 
 ## 2. 作业提交与监视规范
-1. **SSH 连通性**：提交远程作业前先用 `aimlab_ssh(action: "status")` 检查通道连接状态；若交互式 2FA 通道未连接，请明确引导用户到「连接」页签内置终端完成一次 2FA 登录，禁止索要密码或验证码。
+1. **SSH 连通性与集群/工具探测**：提交远程作业前先用 `aimlab_ssh(action: "status")` 检查通道连接状态；若交互式 2FA 通道未连接，请明确引导用户到「连接」页签内置终端完成一次 2FA 登录，禁止索要密码或验证码。首次登录后调用 `aimlab_ssh(action: "probe")` 探测集群作业系统、队列/分区和已有环境，结合用户确认后用 `aimlab_ssh(action: "save_skill")` 沉淀集群或工具 Skill；缺失工具可征得用户同意后辅助安装并绑定。
 2. **作业提交**：使用 `aimlab_job(action: "submit")` 提交单工具、完整计算流程（同集群自动用 Slurm `--dependency=afterok` / LSF `-w done` 串联）或自定义任务。
 3. **禁止编造与禁止重提 `unknown`**：
    - 若作业状态为 `unknown`（回执丢失），绝不自动重提，先查询调度器队列与作业目录 `.aimlab-exit.json` 以查明该作业是否已提交或已结束。

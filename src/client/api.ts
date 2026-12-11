@@ -1,6 +1,7 @@
 import { sortJobsForPanel } from '../shared/job-sort.ts'
 import type {
   AimlabEvent,
+  ClusterProbeResult,
   JobRecord,
   JobStatus,
   PluginSettings,
@@ -20,9 +21,16 @@ export interface TerminalSnapshot {
   readonly alive: boolean
 }
 
+export interface ClientSkillSummary {
+  readonly name: string
+  readonly description: string
+  readonly source?: 'bundled' | 'user'
+  readonly kind?: 'cluster' | 'tool' | 'workflow'
+}
+
 export interface BootstrapPayload {
   readonly settings: PluginSettings
-  readonly skills: ReadonlyArray<{ readonly name: string; readonly description: string }>
+  readonly skills: readonly ClientSkillSummary[]
   readonly customTools: readonly ToolTemplate[]
   readonly resources: readonly ResourceRecord[]
   readonly sshStatuses: readonly ResourceStatusSnapshot[]
@@ -43,7 +51,7 @@ export interface ClientStoreState {
   readonly loading: boolean
   readonly error: string | null
   readonly settings: PluginSettings | null
-  readonly skills: ReadonlyArray<{ readonly name: string; readonly description: string }>
+  readonly skills: readonly ClientSkillSummary[]
   readonly customTools: readonly ToolTemplate[]
   readonly resources: readonly ResourceRecord[]
   readonly sshStatuses: Readonly<Record<string, ResourceStatusSnapshot>>
@@ -286,6 +294,15 @@ export const clientApi = {
 
   deleteResource: (resourceId: string) =>
     apiFetch<{ deleted: boolean }>('/aimlab/resources/delete', { method: 'POST', body: JSON.stringify({ resourceId }) }),
+
+  probeResource: async (resourceId: string) => {
+    const out = await apiFetch<{ resource: ResourceRecord; probe: ClusterProbeResult }>('/aimlab/resources/probe', {
+      method: 'POST',
+      body: JSON.stringify({ resourceId }),
+    })
+    await refreshBootstrap(activeSessionId)
+    return out
+  },
 
   checkSsh: (resourceId: string) =>
     apiFetch<{ status: ResourceStatusSnapshot }>('/aimlab/ssh/check', { method: 'POST', body: JSON.stringify({ resourceId }) }),

@@ -25,6 +25,17 @@ export interface SshConfig {
   readonly preferWslControlMaster?: boolean
 }
 
+export interface ClusterProbeResult {
+  readonly probedAt: string
+  readonly hostname?: string
+  readonly scheduler: SchedulerKind
+  readonly queues: readonly string[]
+  readonly queuesRaw: string
+  readonly gpuSummary?: string
+  readonly envSummary?: string
+  readonly skillName?: string
+}
+
 export interface ResourceRecord {
   readonly id: string
   readonly name: string
@@ -39,6 +50,7 @@ export interface ResourceRecord {
     readonly gpus?: number
     readonly cpus?: number
   }
+  readonly clusterProbe?: ClusterProbeResult
   readonly toolEnvs: Readonly<Record<string, ToolEnvBinding>>
   readonly createdAt: string
   readonly updatedAt: string
@@ -214,8 +226,6 @@ export interface ToolTemplate {
 export interface PluginSettings {
   readonly defaultResourceId: string
   readonly pollIntervalSec: number
-  readonly defaultSlurmPartition: string
-  readonly defaultLsfQueue: string
   readonly notifyOnJobDone: boolean
 }
 

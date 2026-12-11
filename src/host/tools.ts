@@ -1,9 +1,9 @@
 import type { JobService } from '../jobs/service.ts'
-import type { AimlabEvent, ParamSpec, ToolEnvBinding, ToolTemplate, WorkflowEdge } from '../shared/types.ts'
+import type { AimlabEvent, ParamSpec, ResourceRecord, ToolEnvBinding, ToolTemplate, WorkflowEdge } from '../shared/types.ts'
 import type { SshManager } from '../ssh/transport.ts'
 import type { WorkflowService } from '../workflows/service.ts'
 import { resolveHostService, type DshAgentLike, type DshPluginContext, type DshToolDefinition } from './dsh-types.ts'
-import { getBundledSkillList } from './skill-provider.ts'
+import { getAllSkillList, saveUserSkill, type SavedSkillKind } from './skill-provider.ts'
 
 export interface HostServicesAccessor {
   readonly workflows: () => WorkflowService
@@ -78,7 +78,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
 
         if (action === 'list_tools') {
           return {
-            skills: getBundledSkillList(),
+            skills: getAllSkillList(),
             customTools: wfSvc.db.listCustomTools(),
           }
         }
@@ -221,29 +221,40 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
     },
     {
       name: 'aimlab_ssh',
-      description: 'Check compute resource/SSH status, bind reusable tool execution environments, execute commands via multiplexed channels, or transfer files/directories.',
+      description: 'Check SSH/resource status, probe cluster scheduler/queues/tools after login, bind environments, persist reusable cluster/tool skills, execute remote commands, or transfer files.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['status', 'exec', 'transfer', 'bind_env'] },
+          action: { type: 'string', enum: ['status', 'exec', 'transfer', 'bind_env', 'probe', 'save_skill'] },
           resourceId: { type: 'string', description: 'Target resource ID (e.g. "local" or SSH resource ID).' },
           command: { type: 'string', description: 'Shell command for action=exec.' },
           cwd: { type: 'string', description: 'Working directory for action=exec.' },
           direction: { type: 'string', enum: ['upload', 'download'] },
           localPath: { type: 'string' },
           remotePath: { type: 'string' },
-          toolId: { type: 'string', description: 'Tool ID (for action=bind_env).' },
-          executable: { type: 'string', description: 'Resolved executable path on resource (for bind_env).' },
-          envActivate: { type: 'string', description: 'Shell activation snippet e.g. conda/module load (for bind_env).' },
+          toolId: { type: 'string', description: 'Tool ID (for action=bind_env or save_skill).' },
+          executable: { type: 'string', description: 'Resolved executable path on resource (for bind_env/save_skill).' },
+          envActivate: { type: 'string', description: 'Shell activation snippet e.g. conda/module load (for bind_env/save_skill).' },
           variables: { type: 'object', description: 'Environment variables map (for bind_env).' },
           verifiedStatus: { type: 'string', enum: ['passed', 'failed', 'not_run'] },
           note: { type: 'string' },
+          kind: { type: 'string', enum: ['cluster', 'tool', 'workflow'], description: 'Skill kind for action=save_skill.' },
+          skillName: { type: 'string', description: 'Unique skill identifier (for action=save_skill).' },
+          description: { type: 'string', description: 'Short summary for skill trigger (for action=save_skill).' },
+          content: { type: 'string', description: 'Markdown body of the reusable skill (for action=save_skill).' },
+          defaultPartition: { type: 'string', description: 'Confirmed Slurm default partition for resource.' },
+          defaultQueue: { type: 'string', description: 'Confirmed LSF default queue for resource.' },
+          account: { type: 'string', description: 'Confirmed billing/allocation account for resource.' },
+          gpus: { type: 'number', description: 'Confirmed default GPU count for resource.' },
         },
         required: ['action'],
         additionalProperties: false,
       },
       output: { schema: { type: 'object' }, render: renderJson },
-      isConcurrencySafe: (args) => (args as { action?: string })?.action === 'status',
+      isConcurrencySafe: (args) => {
+        const a = (args as { action?: string })?.action
+        return a === 'status' || a === 'probe'
+      },
       async execute(rawArgs) {
         const args = (rawArgs ?? {}) as Record<string, unknown>
         const sshMgr = services.ssh()
@@ -279,6 +290,86 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           })
           services.emit({ type: 'resource.updated' })
           return { resource: updated }
+        }
+        if (action === 'probe') {
+          const out = await sshMgr.probeResource(resourceId)
+          return {
+            ...out,
+            nextStep: '请结合探测到的作业系统、队列/分区和已有软件环境，与用户确认常用队列或工具安装路径后，用 action="save_skill" 沉淀为可复用 Skill。',
+          }
+        }
+        if (action === 'save_skill') {
+          const content = typeof args.content === 'string' ? args.content.trim() : ''
+          if (!content) throw new Error('content is required for save_skill')
+          const toolId = typeof args.toolId === 'string' ? args.toolId.trim() : ''
+          const kind: SavedSkillKind =
+            args.kind === 'cluster' || args.kind === 'tool' || args.kind === 'workflow'
+              ? args.kind
+              : toolId
+                ? 'tool'
+                : 'cluster'
+          const skillName =
+            (typeof args.skillName === 'string' && args.skillName.trim())
+            || (kind === 'tool' && toolId ? `tool-${toolId}-${resourceId}` : `cluster-${resourceId}`)
+          const description = typeof args.description === 'string' && args.description.trim()
+            ? args.description.trim()
+            : kind === 'cluster'
+              ? `集群 ${resourceId} 作业系统、常用队列与环境配置规范。`
+              : `工具 ${toolId || skillName} 在 ${resourceId} 的安装、环境激活与运行规范。`
+          const savedSkill = saveUserSkill({ name: skillName, description, content, kind })
+
+          let updatedResource: ResourceRecord | null = sshMgr.db.getResource(resourceId)
+          if (updatedResource) {
+            const hasSchedUpdates =
+              typeof args.defaultPartition === 'string'
+              || typeof args.defaultQueue === 'string'
+              || typeof args.account === 'string'
+              || typeof args.gpus === 'number'
+            const nextDefaults = hasSchedUpdates
+              ? {
+                  ...updatedResource.schedulerDefaults,
+                  ...(typeof args.defaultPartition === 'string' ? { partition: args.defaultPartition.trim() || undefined } : {}),
+                  ...(typeof args.defaultQueue === 'string' ? { queue: args.defaultQueue.trim() || undefined } : {}),
+                  ...(typeof args.account === 'string' ? { account: args.account.trim() || undefined } : {}),
+                  ...(typeof args.gpus === 'number' && Number.isFinite(args.gpus) ? { gpus: args.gpus } : {}),
+                }
+              : updatedResource.schedulerDefaults
+
+            const nextToolEnvs = toolId && (typeof args.executable === 'string' || typeof args.envActivate === 'string')
+              ? {
+                  ...updatedResource.toolEnvs,
+                  [toolId]: {
+                    toolId,
+                    executable: typeof args.executable === 'string' ? args.executable : updatedResource.toolEnvs[toolId]?.executable,
+                    envActivate: typeof args.envActivate === 'string' ? args.envActivate : updatedResource.toolEnvs[toolId]?.envActivate,
+                    verifiedStatus: (args.verifiedStatus as ToolEnvBinding['verifiedStatus']) || 'passed',
+                    verifiedAt: new Date().toISOString(),
+                    note: typeof args.note === 'string' ? args.note : `Skill: ${savedSkill.name}`,
+                  },
+                }
+              : updatedResource.toolEnvs
+
+            const nextProbe = kind === 'cluster'
+              ? {
+                  ...(updatedResource.clusterProbe ?? {
+                    probedAt: new Date().toISOString(),
+                    scheduler: updatedResource.scheduler,
+                    queues: [],
+                    queuesRaw: '',
+                  }),
+                  skillName: savedSkill.name,
+                }
+              : updatedResource.clusterProbe
+
+            updatedResource = sshMgr.db.upsertResource({
+              ...updatedResource,
+              schedulerDefaults: nextDefaults,
+              toolEnvs: nextToolEnvs,
+              clusterProbe: nextProbe,
+            })
+          }
+          services.emit({ type: 'resource.updated' })
+          return { skill: savedSkill, resource: updatedResource }
         }
         if (action === 'exec') {
           if (typeof args.command !== 'string' || !args.command) throw new Error('command is required for exec')

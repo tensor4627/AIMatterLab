@@ -28,6 +28,10 @@ export function apply(ctx: DshPluginContext): void {
     }
     if (ev.type === 'ssh.status' && ev.status.state === 'connected') {
       void getJobs().onResourceReconnected(ev.status.resourceId)
+      const res = getDb().getResource(ev.status.resourceId)
+      if (res && res.kind === 'ssh' && !res.clusterProbe) {
+        void getSsh().probeResource(res.id).catch(() => {})
+      }
     }
   }
   const subscribe = (fn: (ev: AimlabEvent) => void): (() => void) => {

@@ -16,8 +16,11 @@ import type { PtyHandle, PtySpawner, WinRelayChannel, WinRelaySession } from './
 const require = createRequire(import.meta.url)
 
 function tryLoadNodePty(): ((file: string, args: string[], opts: Record<string, unknown>) => PtyHandle) | null {
+  const resourcesPath = (process as NodeJS.Process & { readonly resourcesPath?: string }).resourcesPath
   const candidates = [
+    'node-pty',
     '@lydell/node-pty',
+    ...(resourcesPath ? [join(resourcesPath, 'app.asar', 'dsh', 'node_modules', 'node-pty')] : []),
     join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', '@lydell', 'node-pty'),
     join(process.cwd(), 'node_modules', '@lydell', 'node-pty'),
   ]
@@ -37,6 +40,7 @@ function tryLoadNodePty(): ((file: string, args: string[], opts: Record<string, 
 const POSIX_PTY_SHIM = `
 import os,pty,selectors,sys,fcntl,termios,struct
 cols,rows=int(sys.argv[1]),int(sys.argv[2]);cmd=sys.argv[3:]
+os.environ['TERM']='xterm-256color'
 pid,fd=pty.fork()
 if pid==0: os.execvp(cmd[0],cmd)
 fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',rows,cols,0,0))
@@ -50,10 +54,34 @@ while True:
       if not d: _,st=os.waitpid(pid,0);sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1)
       os.write(1,d)
     else:
-      d=os.read(0,4096)
+      try: d=os.read(0,4096)
+      except OSError: d=b''
       if not d: break
       os.write(fd,d)
 `.trim()
+
+export function buildWslPtyArgs(cols: number, rows: number, remoteCmdArgs: readonly string[]): string[] {
+  return ['--', 'python3', '-u', '-c', POSIX_PTY_SHIM, String(cols), String(rows), ...remoteCmdArgs]
+}
+
+function spawnWslPty(cols: number, rows: number, remoteCmdArgs: readonly string[]): PtyHandle {
+  const child = spawn('wsl.exe', buildWslPtyArgs(cols, rows, remoteCmdArgs), {
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  return {
+    write: (d) => { try { child.stdin.write(d) } catch {} },
+    resize: () => {},
+    kill: () => { try { child.kill() } catch {} },
+    onData: (cb) => {
+      child.stdout.on('data', (b: Buffer) => cb(b.toString('utf8')))
+      child.stderr.on('data', (b: Buffer) => cb(b.toString('utf8')))
+    },
+    onExit: (cb) => {
+      child.on('close', (code) => cb({ exitCode: code }))
+    },
+  }
+}
 
 function createFallbackPtySpawner(): PtySpawner {
   const nodePty = tryLoadNodePty()
@@ -233,10 +261,10 @@ export class TerminalPool {
       // OpenSSH ControlMaster (native or WSL)
       const { sshSocket } = getControlSocketPath(this.ssh.db.dataDir, res.id, mode)
       const sshArgs = buildControlMasterArgs(res.ssh, sshSocket)
-      const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
-      const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...sshArgs] : sshArgs
       this.ssh.markAuthenticating(res.id, mode)
-      const pty = this.spawnPty(bin, fullArgs, { cols, rows })
+      const pty = mode === 'wsl_controlmaster'
+        ? spawnWslPty(cols, rows, ['ssh', ...sshArgs])
+        : this.spawnPty('ssh', sshArgs, { cols, rows })
       const entry: ActiveTerminal = {
         info: { termId, kind: 'ssh-login', resourceId: res.id, title: `登录 · ${res.name}`, buffer: '', alive: true },
         buffer: '',
@@ -286,9 +314,9 @@ export class TerminalPool {
 
     const { sshSocket } = getControlSocketPath(this.ssh.db.dataDir, res.id, mode)
     const muxArgs = buildMuxExecArgs(res.ssh, sshSocket, { tty: true })
-    const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
-    const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...muxArgs] : muxArgs
-    const pty = this.spawnPty(bin, fullArgs, { cols, rows })
+    const pty = mode === 'wsl_controlmaster'
+      ? spawnWslPty(cols, rows, ['ssh', ...muxArgs])
+      : this.spawnPty('ssh', muxArgs, { cols, rows })
     const entry: ActiveTerminal = {
       info: { termId, kind: 'ssh-shell', resourceId: res.id, title: `终端 · ${res.name}`, buffer: '', alive: true },
       buffer: '',

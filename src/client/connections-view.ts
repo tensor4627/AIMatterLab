@@ -166,6 +166,17 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
     setNotice('SSH 计算资源已保存')
   }
 
+  const runProbeCluster = async (resourceId: string) => {
+    setNotice(null)
+    try {
+      const out = await clientApi.probeResource(resourceId)
+      const qCount = out.probe.queues.length
+      setNotice(`集群探测完成：${out.probe.scheduler}${qCount > 0 ? ` · 发现 ${qCount} 个队列/分区 (${out.probe.queues.slice(0, 6).join(', ')})` : ''}`)
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const runTransfer = async () => {
     if (!transferForm) return
     try {
@@ -219,19 +230,34 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
                   `${res.ssh.username}@${res.ssh.host}:${res.ssh.port} · ${st?.transportMode || 'ssh'} · ${state === 'connected' ? '已连接(复用)' : state === 'authenticating' ? '等待 2FA...' : state}`,
                 )
               : h('div', { className: 'aml-muted' }, '本机直接执行'),
+            res.clusterProbe
+              ? h(
+                  'div',
+                  { className: 'aml-muted' },
+                  `已探测: ${res.clusterProbe.scheduler}${res.clusterProbe.queues.length > 0 ? ` · 队列 ${res.clusterProbe.queues.length} 个` : ''}${res.clusterProbe.skillName ? ` · Skill: ${res.clusterProbe.skillName}` : ''}`,
+                )
+              : null,
             st?.error ? h('div', { className: 'aml-err-text' }, st.error) : null,
             h(
               'div',
               { className: 'aml-conn-btns' },
               res.kind === 'local'
-                ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void openTerm('local', 'local') }, '打开本机终端')
+                ? h(
+                    React.Fragment,
+                    null,
+                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void openTerm('local', 'local') }, '打开本机终端'),
+                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void runProbeCluster('local') }, '探测环境'),
+                  )
                 : h(
                     React.Fragment,
                     null,
                     state !== 'connected'
                       ? h('button', { type: 'button', className: 'aml-btn aml-btn-primary', onClick: () => void openTerm('ssh-login', res.id) }, '终端登录 (2FA)')
                       : h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void openTerm('ssh-shell', res.id) }, '新建复用终端'),
-                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.checkSsh(res.id) }, '探测'),
+                    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.checkSsh(res.id) }, '检查通道'),
+                    state === 'connected'
+                      ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void runProbeCluster(res.id) }, '探测集群')
+                      : null,
                     h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => setTransferForm({ resourceId: res.id, direction: 'upload', localPath: '', remotePath: res.ssh?.remoteWorkspaceRoot || '~' }) }, '传输'),
                     state === 'connected'
                       ? h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void clientApi.disconnectSsh(res.id) }, '断开')
@@ -306,7 +332,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
               h(
                 'label',
                 null,
-                '作业调度器',
+                '作业系统（首次登录后自动探测更新）',
                 h(
                   'select',
                   { className: 'aml-input', value: editing.scheduler, onChange: (e: { target: HTMLSelectElement }) => setEditing({ ...editing, scheduler: e.target.value as SchedulerKind }) },
@@ -317,7 +343,7 @@ export function ConnectionsView({ sessionId }: ConnectionsViewProps) {
               ),
               h('label', null, '私钥路径 (可选)', h('input', { className: 'aml-input', value: editing.identityFile, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, identityFile: e.target.value }) })),
               h('label', null, '跳板机 ProxyJump (可选)', h('input', { className: 'aml-input', value: editing.proxyJump, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, proxyJump: e.target.value }) })),
-              h('label', null, '默认分区 / 队列 (可选)', h('input', { className: 'aml-input', value: editing.queueOrPartition, placeholder: '留空使用全局默认', onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, queueOrPartition: e.target.value }) })),
+              h('label', null, '默认分区 / 队列 (可选)', h('input', { className: 'aml-input', value: editing.queueOrPartition, placeholder: '留空则按集群探测结果由 Agent 与你确认', onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, queueOrPartition: e.target.value }) })),
               h('label', null, '默认 GPU 数 (可选)', h('input', { className: 'aml-input', type: 'number', min: 0, value: editing.gpus, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, gpus: e.target.value }) })),
               h('label', { className: 'aml-span-2' }, '远端工作根目录', h('input', { className: 'aml-input', value: editing.remoteWorkspaceRoot, onChange: (e: { target: HTMLInputElement }) => setEditing({ ...editing, remoteWorkspaceRoot: e.target.value }) })),
             ),

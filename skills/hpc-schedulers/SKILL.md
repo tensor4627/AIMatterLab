@@ -15,7 +15,11 @@ description: Slurm 与 LSF 集群作业提交、原生 DAG 依赖串联、状态
 - **同集群 DAG 依赖接续**：`bsub -w "done(<id1>) && done(<id2>)" < job.lsf`。
 - 状态查询：`bjobs -noheader -o "jobid stat run_time pend_reason" <ids>`。
 
-## 3. 断线与 `unknown` 保护铁律
+## 3. 首次登录探测与集群 Skill 沉淀
+- 接入新集群时无需预设全局队列：SSH 登录后执行 `aimlab_ssh(action: "probe")`，依据返回的 `sbatch` / `bsub`、可用队列与 GPU 节点信息，向用户确认常用分区/队列、计费账户与模块加载方式。
+- 确认完成后调用 `aimlab_ssh(action: "save_skill", kind: "cluster", resourceId, defaultPartition/defaultQueue, content)` 沉淀为该集群的可复用 Skill 并写回 `schedulerDefaults`。
+
+## 4. 断线与 `unknown` 保护铁律
 - 提交前先持久化唯一 `attemptId`；若提交时断网未获得作业号，状态置 `unknown`。
 - **严禁自动重新提交 `unknown` 作业**，必须先按 `aimlab:<attemptId>` 标识查询调度器与工作目录 `.aimlab-exit.json`。
 - 禁止把本机 Windows 用户名推断为远程 SSH 用户名。
