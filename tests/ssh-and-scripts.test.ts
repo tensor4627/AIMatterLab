@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import {
   buildBatchedDagSubmitCommand,
@@ -13,9 +17,11 @@ import { buildWslPtyArgs, spawnWslPty } from '../src/ssh/terminal.ts'
 import {
   buildControlMasterArgs,
   buildMuxExecArgs,
+  buildSftpArgs,
   detectWslAvailable,
   parseClusterProbeOutput,
   resolveTransportMode,
+  toWslPath,
   truncateHeadTail,
 } from '../src/ssh/transport.ts'
 import { buildRelaySshArgs, buildWinSshArgs, openWinRelay } from '../src/ssh/win-relay.ts'
@@ -55,6 +61,13 @@ test('SSH transport resolves ControlMaster on POSIX/WSL and win_relay on pure Wi
 
   const linuxRelayArgs = buildRelaySshArgs(SAMPLE_SSH, 'linux')
   assert.equal(linuxRelayArgs[linuxRelayArgs.indexOf('-F') + 1], '/dev/null')
+
+  assert.equal(toWslPath('D:\\data\\traj.xyz'), '/mnt/d/data/traj.xyz')
+  assert.equal(toWslPath('/home/u/run.in'), '/home/u/run.in')
+  const sftpArgs = buildSftpArgs(SAMPLE_SSH, '/tmp/aml.sock')
+  assert.ok(sftpArgs.includes('ControlPath=/tmp/aml.sock'))
+  assert.ok(sftpArgs.includes('-b'))
+  assert.ok(sftpArgs.includes('-'))
 
   const wslPtyArgs = buildWslPtyArgs(110, 32, ['ssh', '-M', '-l', 'bastion-demo', 'bastion.example.edu'])
   assert.equal(wslPtyArgs[0], '--')
@@ -294,6 +307,27 @@ test('openWinRelay completes handoff, survives echoing PTY without false ssh_rel
       assert.equal(seqOut.exitCode, 0)
       assert.equal(seqOut.stdout.trim(), `SEQ_${i}`)
     }
+
+    // Native lossless 150 KB random binary file round-trip (putFile + getFile)
+    const tmp = mkdtempSync(join(tmpdir(), 'aml-relay-bin-'))
+    const srcBin = join(tmp, 'src.bin')
+    const dstBin = join(tmp, 'dst.bin')
+    const remoteBin = `/tmp/aml-test-bin-${process.pid}.dat`
+    try {
+      const payload = randomBytes(150 * 1024)
+      const expectedSha = createHash('sha256').update(payload).digest('hex')
+      writeFileSync(srcBin, payload)
+      const up = await relay.putFile(srcBin, remoteBin)
+      assert.equal(up.bytes, payload.byteLength)
+      const dl = await relay.getFile(remoteBin, dstBin)
+      assert.equal(dl.bytes, payload.byteLength)
+      const actualSha = createHash('sha256').update(readFileSync(dstBin)).digest('hex')
+      assert.equal(actualSha, expectedSha)
+    } finally {
+      await relay.exec(`rm -f ${remoteBin}`).catch(() => {})
+      rmSync(tmp, { recursive: true, force: true })
+    }
+
     await relay.check()
     assert.deepEqual(lostReasons, [])
   } finally {

@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, createReadStream, createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type {
   AimlabEvent,
@@ -123,6 +123,142 @@ export function buildMuxExecArgs(
     args.push(opts.command)
   }
   return args
+}
+
+export function toWslPath(localPath: string): string {
+  const m = localPath.match(/^([a-zA-Z]):[\\/](.*)$/)
+  if (!m) return localPath
+  return `/mnt/${m[1].toLowerCase()}/${m[2].replaceAll('\\', '/')}`
+}
+
+export function buildSftpArgs(ssh: SshConfig, socketPath: string): string[] {
+  return [
+    '-o', 'ProxyCommand=/bin/false',
+    '-o', 'ControlMaster=no',
+    '-o', 'ControlPersist=no',
+    '-o', 'BatchMode=yes',
+    '-o', 'StrictHostKeyChecking=yes',
+    '-o', `ControlPath=${socketPath}`,
+    '-P', String(ssh.port),
+    '-b', '-',
+    `${ssh.username}@${ssh.host}`,
+  ]
+}
+
+const sftpQuote = (p: string): string => '"' + p.replaceAll('"', '\\"') + '"'
+
+function runSftpBatch(
+  mode: SshTransportMode,
+  ssh: SshConfig,
+  socketPath: string,
+  batchLines: readonly string[],
+  timeoutMs = 600_000,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const sftpArgs = buildSftpArgs(ssh, socketPath)
+  const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'sftp'
+  const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'sftp', ...sftpArgs] : sftpArgs
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, fullArgs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let out = ''
+    let err = ''
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      reject(new Error(`SFTP batch timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8') })
+    child.stderr.on('data', (c: Buffer) => { err += c.toString('utf8') })
+    child.on('error', (e) => { clearTimeout(timer); reject(e) })
+    child.on('close', (code) => { clearTimeout(timer); resolve({ stdout: out, stderr: err, exitCode: code ?? 1 }) })
+    child.stdin.end(batchLines.join('\n') + '\n')
+  })
+}
+
+function streamFileUploadViaSsh(
+  mode: SshTransportMode,
+  sshArgs: string[],
+  localPath: string,
+  timeoutMs = 600_000,
+): Promise<{ stderr: string; exitCode: number }> {
+  const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
+  const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...sshArgs] : sshArgs
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, fullArgs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let err = ''
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      reject(new Error(`SSH stream upload timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    child.stderr.on('data', (c: Buffer) => { err += c.toString('utf8') })
+    child.on('error', (e) => { clearTimeout(timer); reject(e) })
+    child.on('close', (code) => { clearTimeout(timer); resolve({ stderr: err, exitCode: code ?? 1 }) })
+    const rs = createReadStream(localPath)
+    rs.on('error', (e) => { clearTimeout(timer); try { child.kill() } catch {}; reject(e) })
+    rs.pipe(child.stdin)
+  })
+}
+
+function streamFileDownloadViaSsh(
+  mode: SshTransportMode,
+  sshArgs: string[],
+  localPath: string,
+  timeoutMs = 600_000,
+): Promise<{ bytes: number; stderr: string; exitCode: number }> {
+  const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
+  const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...sshArgs] : sshArgs
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, fullArgs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let err = ''
+    let bytes = 0
+    const ws = createWriteStream(localPath)
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      ws.destroy()
+      reject(new Error(`SSH stream download timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    child.stdout.on('data', (c: Buffer) => { bytes += c.byteLength })
+    child.stderr.on('data', (c: Buffer) => { err += c.toString('utf8') })
+    child.on('error', (e) => { clearTimeout(timer); ws.destroy(); reject(e) })
+    ws.on('error', (e) => { clearTimeout(timer); try { child.kill() } catch {}; reject(e) })
+    child.stdin.end()
+    child.stdout.pipe(ws)
+    child.on('close', (code) => {
+      ws.end(() => {
+        clearTimeout(timer)
+        resolve({ bytes, stderr: err, exitCode: code ?? 1 })
+      })
+    })
+  })
+}
+
+function streamTarUploadViaSsh(
+  mode: SshTransportMode,
+  sshArgs: string[],
+  localDir: string,
+  timeoutMs = 600_000,
+): Promise<{ bytes: number; stderr: string; exitCode: number }> {
+  const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
+  const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...sshArgs] : sshArgs
+  return new Promise((resolve, reject) => {
+    const tar = spawn('tar', ['-czf', '-', '-C', localDir, '.'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    const child = spawn(bin, fullArgs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let bytes = 0
+    let err = ''
+    const timer = setTimeout(() => {
+      try { tar.kill() } catch {}
+      try { child.kill() } catch {}
+      reject(new Error(`SSH tar stream timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    tar.stdout.on('data', (c: Buffer) => { bytes += c.byteLength })
+    tar.stderr.on('data', (c: Buffer) => { err += c.toString('utf8') })
+    child.stderr.on('data', (c: Buffer) => { err += c.toString('utf8') })
+    tar.on('error', (e) => { clearTimeout(timer); try { child.kill() } catch {}; reject(e) })
+    child.on('error', (e) => { clearTimeout(timer); try { tar.kill() } catch {}; reject(e) })
+    tar.stdout.pipe(child.stdin)
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ bytes, stderr: err, exitCode: code ?? 1 })
+    })
+  })
 }
 
 function runCommandBinary(
@@ -433,20 +569,6 @@ export class SshManager {
     }
   }
 
-  private async uploadBase64ViaRelay(resourceId: string, b64: string, remoteTmp: string): Promise<void> {
-    const init = await this.exec(resourceId, `: > ${shellQuote(remoteTmp)}`, { timeoutMs: 30000 })
-    if (init.exitCode !== 0) throw new Error(`Remote temp init failed: ${init.output}`)
-    const CHUNK = 16384
-    for (let i = 0; i < b64.length; i += CHUNK) {
-      const slice = b64.slice(i, i + CHUNK)
-      const r = await this.exec(resourceId, `printf %s ${shellQuote(slice)} >> ${shellQuote(remoteTmp)}`, { timeoutMs: 30000 })
-      if (r.exitCode !== 0) {
-        await this.exec(resourceId, `rm -f ${shellQuote(remoteTmp)}`).catch(() => {})
-        throw new Error(`Remote chunked upload failed at offset ${i}: ${r.output}`)
-      }
-    }
-  }
-
   async transfer(
     resourceId: string,
     opts: { readonly direction: 'upload' | 'download'; readonly localPath: string; readonly remotePath: string },
@@ -463,69 +585,72 @@ export class SshManager {
       const st = statSync(opts.localPath)
       if (st.isDirectory()) {
         if (mode === 'win_relay') {
-          const tarBuf = execFileSync('tar', ['-czf', '-', '-C', opts.localPath, '.'], { maxBuffer: 32 * 1024 * 1024 })
-          const b64 = tarBuf.toString('base64')
-          if (b64.length <= 12000) {
-            const cmd = `mkdir -p ${shellQuote(opts.remotePath)} && printf %s ${shellQuote(b64)} | base64 -d | tar xzf - -C ${shellQuote(opts.remotePath)}`
-            const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
-            if (r.exitCode !== 0) throw new Error(`Remote tar extract failed: ${r.output}`)
-          } else {
-            const remoteTmp = `/tmp/.aml-up-${randomUUID().slice(0, 8)}.b64`
-            await this.uploadBase64ViaRelay(resourceId, b64, remoteTmp)
-            const cmd = `mkdir -p ${shellQuote(opts.remotePath)} && base64 -d ${shellQuote(remoteTmp)} | tar xzf - -C ${shellQuote(opts.remotePath)} ; rc=$?; rm -f ${shellQuote(remoteTmp)}; exit $rc`
-            const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
-            if (r.exitCode !== 0) throw new Error(`Remote tar extract failed: ${r.output}`)
-          }
-          return { ok: true, bytes: tarBuf.byteLength, method: 'relay-tar-pipe' }
+          const relay = this.getRelay(resourceId)
+          if (!relay) throw new Error(`Win SSH relay unavailable for ${resourceId}`)
+          const remoteTmp = `/tmp/.aml-up-${randomUUID().slice(0, 8)}.tar.gz`
+          const tarProc = spawn('tar', ['-czf', '-', '-C', opts.localPath, '.'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          })
+          const tarExit = new Promise<void>((resolve, reject) => {
+            let tarErr = ''
+            tarProc.stderr.on('data', (c: Buffer) => { tarErr += c.toString('utf8') })
+            tarProc.on('error', reject)
+            tarProc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`tar failed (${code}): ${tarErr}`))))
+          })
+          const [streamed] = await Promise.all([relay.putStream(tarProc.stdout, remoteTmp, 600_000), tarExit])
+          const cmd = `mkdir -p ${shellQuote(opts.remotePath)} && tar xzf ${shellQuote(remoteTmp)} -C ${shellQuote(opts.remotePath)} ; rc=$?; rm -f ${shellQuote(remoteTmp)}; exit $rc`
+          const r = await this.exec(resourceId, cmd, { timeoutMs: 120_000 })
+          if (r.exitCode !== 0) throw new Error(`Remote tar extract failed: ${r.output}`)
+          return { ok: true, bytes: streamed.bytes, method: 'relay-native-tar' }
         }
-        const tarBuf = execFileSync('tar', ['-czf', '-', '-C', opts.localPath, '.'], { maxBuffer: 64 * 1024 * 1024 })
         const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
         const remoteCmd = `mkdir -p ${shellQuote(opts.remotePath)} && tar xzf - -C ${shellQuote(opts.remotePath)}`
         const args = buildMuxExecArgs(res.ssh, sshSocket, { command: remoteCmd })
-        const r = await runCommandBinary(mode, args, tarBuf, 120000)
-        if (r.exitCode !== 0) throw new Error(`SSH directory upload failed: ${r.stderr.toString('utf8')}`)
-        return { ok: true, bytes: tarBuf.byteLength, method: `${mode}-tar-pipe` }
+        const r = await streamTarUploadViaSsh(mode, args, opts.localPath, 600_000)
+        if (r.exitCode !== 0) throw new Error(`SSH directory upload failed: ${r.stderr}`)
+        return { ok: true, bytes: r.bytes, method: `${mode}-tar-stream` }
       }
 
-      const fileBuf = readFileSync(opts.localPath)
       if (mode === 'win_relay') {
-        const b64 = fileBuf.toString('base64')
-        if (b64.length <= 12000) {
-          const cmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && printf %s ${shellQuote(b64)} | base64 -d > ${shellQuote(opts.remotePath)}`
-          const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
-          if (r.exitCode !== 0) throw new Error(`Remote file write failed: ${r.output}`)
-        } else {
-          const remoteTmp = `/tmp/.aml-up-${randomUUID().slice(0, 8)}.b64`
-          await this.uploadBase64ViaRelay(resourceId, b64, remoteTmp)
-          const cmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && base64 -d ${shellQuote(remoteTmp)} > ${shellQuote(opts.remotePath)} ; rc=$?; rm -f ${shellQuote(remoteTmp)}; exit $rc`
-          const r = await this.exec(resourceId, cmd, { timeoutMs: 120000 })
-          if (r.exitCode !== 0) throw new Error(`Remote file write failed: ${r.output}`)
-        }
-        return { ok: true, bytes: fileBuf.byteLength, method: 'relay-base64' }
+        const relay = this.getRelay(resourceId)
+        if (!relay) throw new Error(`Win SSH relay unavailable for ${resourceId}`)
+        const up = await relay.putFile(opts.localPath, opts.remotePath, 600_000)
+        return { ok: true, bytes: up.bytes, method: 'relay-native-stream' }
       }
       const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
+      const mkdirArgs = buildMuxExecArgs(res.ssh, sshSocket, { command: `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})"` })
+      await runCommandBinary(mode, mkdirArgs, undefined, 30_000)
+      const localSftpPath = mode === 'wsl_controlmaster' ? toWslPath(opts.localPath) : opts.localPath
+      const sftpRes = await runSftpBatch(mode, res.ssh, sshSocket, [`put ${sftpQuote(localSftpPath)} ${sftpQuote(opts.remotePath)}`]).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }))
+      if (sftpRes.exitCode === 0) {
+        return { ok: true, bytes: st.size, method: `${mode}-sftp` }
+      }
       const remoteCmd = `mkdir -p "$(dirname ${shellQuote(opts.remotePath)})" && cat > ${shellQuote(opts.remotePath)}`
       const args = buildMuxExecArgs(res.ssh, sshSocket, { command: remoteCmd })
-      const r = await runCommandBinary(mode, args, fileBuf, 120000)
-      if (r.exitCode !== 0) throw new Error(`SSH file upload failed: ${r.stderr.toString('utf8')}`)
-      return { ok: true, bytes: fileBuf.byteLength, method: `${mode}-stream` }
+      const r = await streamFileUploadViaSsh(mode, args, opts.localPath, 600_000)
+      if (r.exitCode !== 0) throw new Error(`SSH file upload failed: ${r.stderr}`)
+      return { ok: true, bytes: st.size, method: `${mode}-stream` }
     }
 
     // Download
     mkdirSync(dirname(opts.localPath), { recursive: true })
     if (mode === 'win_relay') {
-      const r = await this.exec(resourceId, `base64 -w 0 ${shellQuote(opts.remotePath)} 2>/dev/null || base64 ${shellQuote(opts.remotePath)}`, { timeoutMs: 120000 })
-      if (r.exitCode !== 0) throw new Error(`Remote file read failed: ${r.output}`)
-      const bytes = Buffer.from(r.stdout.replace(/\s+/g, ''), 'base64')
-      writeFileSync(opts.localPath, bytes)
-      return { ok: true, bytes: bytes.byteLength, method: 'relay-base64' }
+      const relay = this.getRelay(resourceId)
+      if (!relay) throw new Error(`Win SSH relay unavailable for ${resourceId}`)
+      const dl = await relay.getFile(opts.remotePath, opts.localPath, 600_000)
+      return { ok: true, bytes: dl.bytes, method: 'relay-native-stream' }
     }
     const { sshSocket } = getControlSocketPath(this.db.dataDir, resourceId, mode)
+    const localSftpPath = mode === 'wsl_controlmaster' ? toWslPath(opts.localPath) : opts.localPath
+    const sftpRes = await runSftpBatch(mode, res.ssh, sshSocket, [`get ${sftpQuote(opts.remotePath)} ${sftpQuote(localSftpPath)}`]).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }))
+    if (sftpRes.exitCode === 0 && existsSync(opts.localPath)) {
+      return { ok: true, bytes: statSync(opts.localPath).size, method: `${mode}-sftp` }
+    }
     const args = buildMuxExecArgs(res.ssh, sshSocket, { command: `cat ${shellQuote(opts.remotePath)}` })
-    const r = await runCommandBinary(mode, args, undefined, 120000)
-    if (r.exitCode !== 0) throw new Error(`SSH download failed: ${r.stderr.toString('utf8')}`)
-    writeFileSync(opts.localPath, r.stdout)
-    return { ok: true, bytes: r.stdout.byteLength, method: `${mode}-stream` }
+    const r = await streamFileDownloadViaSsh(mode, args, opts.localPath, 600_000)
+    if (r.exitCode !== 0) throw new Error(`SSH download failed: ${r.stderr}`)
+    return { ok: true, bytes: r.bytes, method: `${mode}-stream` }
   }
 
   async probeResource(resourceId: string): Promise<{ readonly resource: ResourceRecord; readonly probe: ClusterProbeResult }> {

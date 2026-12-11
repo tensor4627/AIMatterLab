@@ -1,6 +1,6 @@
 {
   "name": "aimatterlab",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "private": true,
   "description": "AIMatterLab: Scientific workflow authoring, concrete-form parameter review, SSH multiplexing, and cluster job orchestration plugin for DeepSeek Harness",
   "license": "MIT",
