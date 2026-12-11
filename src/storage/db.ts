@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import type {
   JobRecord,
   JobStatus,
+  PendingJobStop,
   PluginSettings,
   ResourceRecord,
   ToolTemplate,
@@ -95,6 +96,15 @@ export class StateDatabase {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_jobs_submitted ON jobs(submitted_at DESC);
+      CREATE TABLE IF NOT EXISTS pending_job_stops (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pending_stops_resource ON pending_job_stops(resource_id, created_at ASC);
     `)
   }
 
@@ -222,6 +232,40 @@ export class StateDatabase {
       job.updatedAt,
     )
     return job
+  }
+
+  deleteJob(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM jobs WHERE id = ?').run(id)
+    return res.changes > 0
+  }
+
+  // ── Pending Background Job Stops ─────────────────────────────────────────────
+  listPendingJobStops(resourceId?: string): PendingJobStop[] {
+    const rows = resourceId
+      ? (this.db
+          .prepare('SELECT data_json FROM pending_job_stops WHERE resource_id = ? ORDER BY created_at ASC')
+          .all(resourceId) as Array<{ data_json: string }>)
+      : (this.db
+          .prepare('SELECT data_json FROM pending_job_stops ORDER BY created_at ASC')
+          .all() as Array<{ data_json: string }>)
+    return rows.map((r) => JSON.parse(r.data_json) as PendingJobStop)
+  }
+
+  upsertPendingJobStop(stop: PendingJobStop): PendingJobStop {
+    const now = new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO pending_job_stops (id, job_id, resource_id, data_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        data_json = excluded.data_json,
+        updated_at = excluded.updated_at
+    `).run(stop.id, stop.jobId, stop.resourceId, JSON.stringify(stop), stop.createdAt, now)
+    return stop
+  }
+
+  deletePendingJobStop(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM pending_job_stops WHERE id = ?').run(id)
+    return res.changes > 0
   }
 
   // ── JSON Settings & Custom Tool Templates ────────────────────────────────────

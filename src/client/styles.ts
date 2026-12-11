@@ -241,7 +241,29 @@ body[data-ds-dark-theme] {
 .aml-job-item.is-alert { border-left: 3px solid var(--aml-err); }
 .aml-job-item.is-unread { border-left: 3px solid var(--aml-ok); }
 .aml-job-item-top { display: flex; align-items: center; gap: 6px; }
-.aml-job-title { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aml-job-title { flex: 1; min-width: 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aml-job-item-del {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: var(--aml-muted);
+  cursor: pointer;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 14px;
+  line-height: 1.2;
+}
+.aml-job-item-del:hover { color: var(--aml-err); background: rgba(220, 38, 38, 0.12); }
+.aml-stop-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: calc(var(--aml-font-size) - 0.5px);
+}
 .aml-job-item-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--aml-muted); }
 .aml-rail-index {
   width: 18px;

@@ -71,6 +71,12 @@ function SvgLineChart(props: {
   )
 }
 
+function isJobInProgress(job: JobRecord): boolean {
+  const activeStates = new Set(['pending', 'submitting', 'queued', 'running', 'unknown'])
+  if (activeStates.has(job.status)) return true
+  return job.nodes.some((n) => activeStates.has(n.status))
+}
+
 function statusLabel(job: JobRecord): string {
   if (job.status === 'completed') return job.needsAttention && !job.lastViewedAt ? '已完成 · 未查看' : '已完成'
   if (job.status === 'failed') {
@@ -96,6 +102,8 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
   const [loadingLogs, setLoadingLogs] = React.useState(false)
   const [plotData, setPlotData] = React.useState<{ fileName: string; columns: string[]; points: number[][] } | null>(null)
   const [notice, setNotice] = React.useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = React.useState<JobRecord | null>(null)
+  const [deleting, setDeleting] = React.useState(false)
 
   React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot()), sessionId), [sessionId])
 
@@ -181,10 +189,130 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
     return { nodes: wfNodes, edges: wfEdges }
   }, [selectedJob, linkedWorkflow])
 
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || deleting) return
+    const target = deleteTarget
+    setDeleting(true)
+    try {
+      const res = await clientApi.deleteJob(target.id)
+      setDeleteTarget(null)
+      if (selectedJobId === target.id) {
+        setSelectedJobId('')
+        setSelectedNodeId('')
+        setLogs(null)
+        setPlotData(null)
+      }
+      setNotice(
+        res.backgroundStopQueued
+          ? `已删除作业「${target.title}」，后台任务正在从作业系统中彻底停止当前及后续步骤。`
+          : `已删除作业记录「${target.title}」。`,
+      )
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+      setDeleteTarget(null)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const renderPendingStopsBanner = () => {
+    if (!snap.pendingStops || snap.pendingStops.length === 0) return null
+    const summary = snap.pendingStops
+      .map((s) => `${s.title} (${s.resourceId}${s.lastError ? ` · ${s.lastError}` : ''})`)
+      .join('；')
+    return h(
+      'div',
+      { className: 'aml-stop-banner' },
+      h('strong', null, `后台彻底停止任务进行中 (${snap.pendingStops.length})`),
+      h('div', { className: 'aml-muted' }, summary),
+    )
+  }
+
+  const renderDeleteModal = () => {
+    if (!deleteTarget) return null
+    const active = isJobInProgress(deleteTarget)
+    const activeStates = new Set(['pending', 'submitting', 'queued', 'running', 'unknown'])
+    const activeNodeCount = deleteTarget.nodes.filter((n) => activeStates.has(n.status)).length
+    const resRec = snap.resources.find((r) => r.id === deleteTarget.resourceId)
+    const sshDisconnected = resRec?.kind === 'ssh' && snap.sshStatuses[deleteTarget.resourceId]?.state !== 'connected'
+    return h(
+      'div',
+      {
+        className: 'aml-modal-backdrop',
+        onClick: () => { if (!deleting) setDeleteTarget(null) },
+      },
+      h(
+        'div',
+        {
+          className: 'aml-modal aml-modal-sm',
+          onClick: (e: { stopPropagation: () => void }) => e.stopPropagation(),
+        },
+        h(
+          'div',
+          { className: 'aml-modal-head' },
+          h('strong', null, active ? '⚠️ 警告：删除进行中的作业' : '确认删除作业记录'),
+          h(
+            'button',
+            { type: 'button', className: 'aml-btn-link', disabled: deleting, onClick: () => setDeleteTarget(null) },
+            '×',
+          ),
+        ),
+        active
+          ? h(
+              'div',
+              { className: 'aml-alert-banner' },
+              h(
+                'div',
+                null,
+                `作业「${deleteTarget.title}」仍在进行中（当前状态：${statusLabel(deleteTarget)}，未结束节点：${activeNodeCount} 个，目标资源：${deleteTarget.resourceId} / ${deleteTarget.scheduler}）。`,
+              ),
+              h(
+                'div',
+                { style: { marginTop: '6px' } },
+                '确定删除后，记录将立即从面板移除，同时后台停止任务会从作业系统中彻底终止该作业的当前步骤与所有后续依赖步骤，并阻止未派发节点继续提交。',
+              ),
+              sshDisconnected
+                ? h(
+                    'div',
+                    { style: { marginTop: '6px', fontWeight: 600 } },
+                    '注意：目标 SSH 连接当前已断开，后台停止任务会持久化保存并在「连接」重新登录后自动完成停机。',
+                  )
+                : null,
+            )
+          : h(
+              'div',
+              { className: 'aml-muted' },
+              `确定删除作业「${deleteTarget.title}」的记录吗？仅从作业面板移除记录，不会删除本机或集群磁盘上已生成的输出文件。`,
+            ),
+        h(
+          'div',
+          { className: 'aml-modal-foot' },
+          h('span', { className: 'aml-muted' }, `ID: ${deleteTarget.id}`),
+          h(
+            'div',
+            { className: 'aml-modal-btns' },
+            h(
+              'button',
+              { type: 'button', className: 'aml-btn aml-btn-ghost', disabled: deleting, onClick: () => setDeleteTarget(null) },
+              '取消',
+            ),
+            h(
+              'button',
+              { type: 'button', className: 'aml-btn aml-btn-danger', disabled: deleting, onClick: () => void handleConfirmDelete() },
+              deleting ? '正在删除...' : active ? '确认删除并彻底停止' : '确认删除',
+            ),
+          ),
+        ),
+      ),
+    )
+  }
+
   if (snap.jobs.length === 0) {
     return h(
       'div',
       { className: 'aml-empty-state' },
+      renderPendingStopsBanner(),
+      notice ? h('div', { className: 'aml-notice' }, notice, h('button', { type: 'button', className: 'aml-btn-link', onClick: () => setNotice(null) }, '×')) : null,
       h('h3', null, '暂无已提交的作业'),
       h('p', { className: 'aml-muted' }, '在「流程」页签点击提交运行，或在对话中委托 Agent 提交本地/集群任务。'),
       h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void refreshBootstrap(sessionId) }, '刷新'),
@@ -212,18 +340,39 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
           const isAlert = job.needsAttention && (job.status === 'failed' || job.status === 'unknown')
           const isUnreadDone = job.needsAttention && job.status === 'completed'
           return h(
-            'button',
+            'div',
             {
               key: job.id,
-              type: 'button',
+              role: 'button',
+              tabIndex: 0,
               className: `aml-job-item${active ? ' is-selected' : ''}${isAlert ? ' is-alert' : isUnreadDone ? ' is-unread' : ''}`,
               onClick: () => void handleSelectJob(job),
+              onKeyDown: (e: { key: string; preventDefault: () => void }) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  void handleSelectJob(job)
+                }
+              },
             },
             h(
               'div',
               { className: 'aml-job-item-top' },
               h('span', { className: `aml-dot aml-dot-${job.status === 'completed' ? 'done' : job.status === 'failed' || job.status === 'unknown' ? 'error' : job.status === 'running' || job.status === 'queued' ? 'active' : 'pending'}` }),
               h('strong', { className: 'aml-job-title' }, job.title),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'aml-job-item-del',
+                  title: '删除作业',
+                  'aria-label': `删除作业 ${job.title}`,
+                  onClick: (e: { stopPropagation: () => void }) => {
+                    e.stopPropagation()
+                    setDeleteTarget(job)
+                  },
+                },
+                '×',
+              ),
             ),
             h(
               'div',
@@ -241,6 +390,7 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
       ? h(
           'div',
           { className: 'aml-jobs-main' },
+          renderPendingStopsBanner(),
           notice ? h('div', { className: 'aml-notice' }, notice, h('button', { type: 'button', className: 'aml-btn-link', onClick: () => setNotice(null) }, '×')) : null,
           h(
             'header',
@@ -274,6 +424,15 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
                     h('button', { type: 'button', className: 'aml-btn aml-btn-primary', onClick: () => void handleAskAgentDiagnose(selectedJob, selectedNode) }, '交给 Agent 诊断修复'),
                   )
                 : null,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: `aml-btn ${isJobInProgress(selectedJob) ? 'aml-btn-danger' : 'aml-btn-ghost'}`,
+                  onClick: () => setDeleteTarget(selectedJob),
+                },
+                '删除作业',
+              ),
             ),
           ),
 
@@ -377,5 +536,6 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
             : null,
         )
       : null,
+    renderDeleteModal(),
   )
 }

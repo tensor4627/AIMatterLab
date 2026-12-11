@@ -372,6 +372,33 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
       jobId: submitted.job.id,
       controlAction: 'cancel',
     }, { callId: 'call3', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })
+
+    // Delete terminal job via HTTP POST /aimlab/jobs/delete -> cleanly removed, 0 pending stops
+    const delTerminal = await invokeHttp(mock.routes, 'POST', '/aimlab/jobs/delete', { jobId: submitted.job.id })
+    assert.equal(delTerminal.statusCode, 200)
+    const delTerminalJson = delTerminal.json()
+    assert.equal(delTerminalJson.deleted, true)
+    assert.equal(delTerminalJson.wasActive, false)
+    assert.equal(delTerminalJson.backgroundStopQueued, false)
+
+    // Submit a second job and delete it while active via aimlab_job(action="delete") tool
+    const submitted2 = (await jobTool.execute({
+      action: 'submit',
+      kind: 'custom',
+      title: 'Sleep Job To Delete',
+      resourceId: 'local',
+      command: 'echo AIMLAB_DEL_TEST',
+    }, { callId: 'call4', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })) as { job: any }
+    const toolDel = (await jobTool.execute({
+      action: 'delete',
+      jobId: submitted2.job.id,
+    }, { callId: 'call5', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })) as { deleted: boolean; wasActive: boolean; backgroundStopQueued: boolean }
+    assert.equal(toolDel.deleted, true)
+    assert.equal(toolDel.wasActive, true)
+    assert.equal(toolDel.backgroundStopQueued, true)
+
+    const bootAfterDel = (await invokeHttp(mock.routes, 'GET', '/aimlab/bootstrap?sessionId=sess-demo')).json()
+    assert.ok(!bootAfterDel.jobs.some((j: any) => j.id === submitted2.job.id))
   } finally {
     mock.dispose()
     if (prevDataDir === undefined) delete process.env.AIMLAB_DATA_DIR

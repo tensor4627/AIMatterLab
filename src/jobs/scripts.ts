@@ -426,3 +426,42 @@ export function parseReconcileOutput(
 
   return result
 }
+
+export function buildStopJobCommand(
+  scheduler: SchedulerKind,
+  target: { readonly schedulerJobIds: readonly string[]; readonly attemptIds: readonly string[] },
+): string {
+  const ids = [...new Set(target.schedulerJobIds.map((s) => s.trim()).filter((s) => /^\d+$/.test(s)))]
+  const attempts = [...new Set(target.attemptIds.map((s) => s.trim()).filter((s) => /^[A-Za-z0-9_.-]+$/.test(s)))]
+
+  const lines: string[] = []
+  if (scheduler === 'slurm') {
+    if (ids.length > 0) {
+      lines.push(`scancel ${ids.join(' ')} 2>/dev/null || true`)
+    }
+    if (attempts.length > 0) {
+      const patterns = attempts.flatMap((att) => [`aimlab:${att}`, `aimlab:${att}-*`]).join('|')
+      lines.push(
+        `EXTRA_IDS=$(squeue -h -o "%i|%k" 2>/dev/null | while IFS='|' read -r jid cmt; do case "$cmt" in ${patterns}) printf '%s ' "$jid" ;; esac; done)`,
+        'if [ -n "$EXTRA_IDS" ]; then scancel $EXTRA_IDS 2>/dev/null || true; fi',
+      )
+    }
+  } else if (scheduler === 'lsf') {
+    if (ids.length > 0) {
+      lines.push(`bkill ${ids.join(' ')} 2>/dev/null || true`)
+    }
+    if (attempts.length > 0) {
+      const patterns = attempts.flatMap((att) => [`aimlab_${att}`, `aimlab_${att}-*`]).join('|')
+      lines.push(
+        `EXTRA_IDS=$(bjobs -noheader -o "jobid job_name" 2>/dev/null | while read -r jid jname; do case "$jname" in ${patterns}) printf '%s ' "$jid" ;; esac; done)`,
+        'if [ -n "$EXTRA_IDS" ]; then bkill $EXTRA_IDS 2>/dev/null || true; fi',
+      )
+    }
+  } else {
+    for (const pid of ids) {
+      lines.push(`kill -TERM -${pid} ${pid} 2>/dev/null || true; sleep 0.3; kill -KILL -${pid} ${pid} 2>/dev/null || true`)
+    }
+  }
+  lines.push('echo "AIMLAB_STOP_OK"')
+  return lines.join('\n')
+}

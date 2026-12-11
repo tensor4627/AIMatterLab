@@ -224,6 +224,19 @@ export interface ToolTemplate {
   readonly builtin?: boolean
 }
 
+export interface PendingJobStop {
+  readonly id: string
+  readonly jobId: string
+  readonly title: string
+  readonly resourceId: string
+  readonly scheduler: SchedulerKind
+  readonly schedulerJobIds: readonly string[]
+  readonly attemptIds: readonly string[]
+  readonly createdAt: string
+  readonly lastAttemptAt?: string
+  readonly lastError?: string
+}
+
 export interface PluginSettings {
   readonly defaultResourceId: string
   readonly pollIntervalSec: number
@@ -238,6 +251,8 @@ export type AimlabEvent =
   | { readonly type: 'ready'; readonly ts: string }
   | { readonly type: 'workflow.updated'; readonly workflow: WorkflowRecord }
   | { readonly type: 'job.updated'; readonly job: JobRecord }
+  | { readonly type: 'job.deleted'; readonly jobId: string }
+  | { readonly type: 'job.stops.updated'; readonly pendingStops: readonly PendingJobStop[] }
   | { readonly type: 'job.alert'; readonly jobId: string; readonly status: JobStatus; readonly title: string }
   | { readonly type: 'ssh.status'; readonly status: ResourceStatusSnapshot }
   | { readonly type: 'terminal.data'; readonly termId: string; readonly data: string }

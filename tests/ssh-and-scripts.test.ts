@@ -8,6 +8,7 @@ import {
   buildBatchedDagSubmitCommand,
   buildBatchedPollCommand,
   buildRunWrapperScript,
+  buildStopJobCommand,
   parseBatchedPollOutput,
   parseReconcileOutput,
   resolveSchedulerDefaults,
@@ -333,4 +334,32 @@ test('openWinRelay completes handoff, survives echoing PTY without false ssh_rel
   } finally {
     relay.close()
   }
+})
+
+test('buildStopJobCommand cancels explicit IDs and sweeps downstream DAG nodes by attemptId', () => {
+  const slurmStop = buildStopJobCommand('slurm', {
+    schedulerJobIds: ['101', '102', '101', 'not-numeric'],
+    attemptIds: ['att-main', 'att-main-n2'],
+  })
+  assert.match(slurmStop, /scancel 101 102/)
+  assert.match(slurmStop, /squeue -h -o "%i\|%k"/)
+  assert.match(slurmStop, /aimlab:att-main\|aimlab:att-main-\*\|aimlab:att-main-n2\|aimlab:att-main-n2-\*/)
+  assert.match(slurmStop, /AIMLAB_STOP_OK/)
+
+  const lsfStop = buildStopJobCommand('lsf', {
+    schedulerJobIds: ['8801'],
+    attemptIds: ['att-lsf'],
+  })
+  assert.match(lsfStop, /bkill 8801/)
+  assert.match(lsfStop, /bjobs -noheader -o "jobid job_name"/)
+  assert.match(lsfStop, /aimlab_att-lsf\|aimlab_att-lsf-\*/)
+  assert.match(lsfStop, /AIMLAB_STOP_OK/)
+
+  const directStop = buildStopJobCommand('direct', {
+    schedulerJobIds: ['43210'],
+    attemptIds: ['att-dir'],
+  })
+  assert.match(directStop, /kill -TERM -43210 43210/)
+  assert.match(directStop, /kill -KILL -43210 43210/)
+  assert.match(directStop, /AIMLAB_STOP_OK/)
 })

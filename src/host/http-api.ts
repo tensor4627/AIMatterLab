@@ -121,6 +121,7 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
               sshStatuses,
               workflows: deps.workflows().listWorkflows(sessionId),
               jobs: deps.jobs().listJobs(),
+              pendingStops: deps.jobs().listPendingStops(),
               terminals: deps.terminals().list(),
             })
             return
@@ -252,6 +253,18 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
               typeof body.nodeId === 'string' ? body.nodeId : undefined,
             )
             sendJson(res, 200, { job })
+            return
+          }
+
+          if (pathname === '/aimlab/jobs/delete' && method === 'POST') {
+            const body = await readJsonBody(req)
+            const jobId = typeof body.jobId === 'string' ? body.jobId.trim() : ''
+            if (!jobId) {
+              sendJson(res, 400, { error: 'jobId is required' })
+              return
+            }
+            const out = deps.jobs().deleteJob(jobId)
+            sendJson(res, 200, out)
             return
           }
 

@@ -157,11 +157,11 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
     },
     {
       name: 'aimlab_job',
-      description: 'Submit, list, inspect logs/outputs, and control (cancel/retry/ack_error/reconcile) local or cluster (Slurm/LSF/SSH) jobs and DAG workflows.',
+      description: 'Submit, list, inspect logs/outputs, control (cancel/retry/ack_error/reconcile), and delete (with background stop for active jobs) local or cluster (Slurm/LSF/SSH) jobs and DAG workflows.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['submit', 'list', 'inspect', 'control'] },
+          action: { type: 'string', enum: ['submit', 'list', 'inspect', 'control', 'delete'] },
           kind: { type: 'string', enum: ['workflow', 'single', 'custom'] },
           workflowId: { type: 'string' },
           jobId: { type: 'string' },
@@ -219,6 +219,10 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             typeof args.nodeId === 'string' ? args.nodeId : undefined,
           )
           return toJsonSafe({ job })
+        }
+        if (action === 'delete') {
+          if (typeof args.jobId !== 'string' || !args.jobId) throw new Error('jobId is required for delete')
+          return toJsonSafe(jobSvc.deleteJob(args.jobId))
         }
         throw new Error(`Unsupported aimlab_job action: ${action}`)
       },

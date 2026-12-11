@@ -4,6 +4,7 @@ import type {
   ClusterProbeResult,
   JobRecord,
   JobStatus,
+  PendingJobStop,
   PluginSettings,
   ResourceRecord,
   ResourceStatusSnapshot,
@@ -36,6 +37,7 @@ export interface BootstrapPayload {
   readonly sshStatuses: readonly ResourceStatusSnapshot[]
   readonly workflows: readonly WorkflowRecord[]
   readonly jobs: readonly JobRecord[]
+  readonly pendingStops?: readonly PendingJobStop[]
   readonly terminals: readonly TerminalSnapshot[]
 }
 
@@ -57,6 +59,7 @@ export interface ClientStoreState {
   readonly sshStatuses: Readonly<Record<string, ResourceStatusSnapshot>>
   readonly workflows: readonly WorkflowRecord[]
   readonly jobs: readonly JobRecord[]
+  readonly pendingStops: readonly PendingJobStop[]
   readonly terminals: readonly TerminalSnapshot[]
   readonly alerts: readonly JobAlertItem[]
 }
@@ -72,6 +75,7 @@ let store: ClientStoreState = {
   sshStatuses: {},
   workflows: [],
   jobs: [],
+  pendingStops: [],
   terminals: [],
   alerts: [],
 }
@@ -134,6 +138,16 @@ function applyEvent(ev: AimlabEvent): void {
   } else if (ev.type === 'job.updated') {
     const rest = store.jobs.filter((j) => j.id !== ev.job.id)
     store = { ...store, jobs: sortJobsForPanel([ev.job, ...rest]) }
+    emitStore()
+  } else if (ev.type === 'job.deleted') {
+    store = {
+      ...store,
+      jobs: store.jobs.filter((j) => j.id !== ev.jobId),
+      alerts: store.alerts.filter((a) => a.jobId !== ev.jobId),
+    }
+    emitStore()
+  } else if (ev.type === 'job.stops.updated') {
+    store = { ...store, pendingStops: ev.pendingStops }
     emitStore()
   } else if (ev.type === 'job.alert') {
     if (store.settings?.notifyOnJobDone !== false) {
@@ -204,6 +218,7 @@ export async function refreshBootstrap(sessionId?: string): Promise<void> {
       sshStatuses: statusMap,
       workflows: data.workflows,
       jobs: sortJobsForPanel(data.jobs),
+      pendingStops: data.pendingStops ?? [],
       terminals: data.terminals,
       alerts: store.alerts,
     }
@@ -292,6 +307,26 @@ export const clientApi = {
 
   controlJob: (jobId: string, action: 'cancel' | 'ack_error' | 'retry' | 'reconcile', nodeId?: string) =>
     apiFetch<{ job: JobRecord }>('/aimlab/jobs/control', { method: 'POST', body: JSON.stringify({ jobId, action, nodeId }) }),
+
+  deleteJob: async (jobId: string) => {
+    const out = await apiFetch<{
+      deleted: boolean
+      jobId: string
+      wasActive: boolean
+      backgroundStopQueued: boolean
+      pendingStops: PendingJobStop[]
+    }>('/aimlab/jobs/delete', { method: 'POST', body: JSON.stringify({ jobId }) })
+    if (out.deleted) {
+      store = {
+        ...store,
+        jobs: store.jobs.filter((j) => j.id !== jobId),
+        alerts: store.alerts.filter((a) => a.jobId !== jobId),
+        pendingStops: out.pendingStops ?? store.pendingStops,
+      }
+      emitStore()
+    }
+    return out
+  },
 
   inspectJobLogs: (jobId: string, nodeId?: string, tail = 200) =>
     apiFetch<{ stdout: string; stderr: string; files: string[] }>(
