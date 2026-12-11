@@ -715,6 +715,7 @@ body[data-ds-dark-theme] {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
   font-size: calc(var(--aml-font-size) - 0.5px);
   font-weight: 500;
   color: var(--aml-text);
@@ -733,21 +734,25 @@ body[data-ds-dark-theme] {
 }
 .aml-range-row {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 34px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
 }
 .aml-range-row input[type="range"] {
-  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  margin: 2px 0 0;
   accent-color: var(--aml-accent);
   cursor: pointer;
 }
 .aml-range-val {
-  min-width: 44px;
-  text-align: right;
+  display: block;
+  text-align: left;
   font-variant-numeric: tabular-nums;
   color: var(--aml-muted);
-  font-size: calc(var(--aml-font-size) - 0.5px);
+  font-size: calc(var(--aml-font-size) - 1px);
+  line-height: 1.3;
 }
 .aml-span-2 { grid-column: span 2; }
 .aml-empty-state {

@@ -206,7 +206,7 @@ export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
                 h(
                   'label',
                   null,
-                  '界面字体大小',
+                  '界面字体',
                   h(
                     'div',
                     { className: 'aml-range-row' },
@@ -224,7 +224,7 @@ export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
                 h(
                   'label',
                   null,
-                  '终端与日志字体大小',
+                  '终端与日志字体',
                   h(
                     'div',
                     { className: 'aml-range-row' },
