@@ -9,3 +9,23 @@ release/
 .aimatterlab/
 .build/
 artifacts/
+
+# Local profiles, caches and jobs from prior desktop checkouts
+.studio/
+.config/
+.pnpm-store/
+/.agents/skills/
+desktop/generated/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+validation/local/
+backend/worker/*.egg-info/
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+custom-cv-library/
+NVIDIA Corporation/
+review-artifacts/

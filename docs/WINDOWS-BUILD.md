@@ -25,12 +25,14 @@ pnpm run package:win
 
 ## 核对产物
 
-`package:win` 不会发布或运行安装程序。以 0.1.16 为例，保留同目录的 `win-unpacked`、安装包及 `.exe.sha256`，再用以下命令核对安装包和解包目录。校验会读取内嵌压缩包，无需安装应用。
+`package:win` 不会发布或运行安装程序。以 0.1.17 为例，保留同目录的 `win-unpacked`、安装包、`.exe.sha256`、`.exe.blockmap` 和 `latest.yml`，再用以下命令核对安装包和解包目录。校验会读取内嵌压缩包，无需安装应用。
 
 ```powershell
-$out = 'artifacts/0.1.16/win-x64-unsigned'
-node tools/verify-installer.mjs --exe "$out/AIMatterLab-Full-0.1.16-win-x64-unsigned-setup.exe"
+$out = 'artifacts/0.1.17/win-x64-unsigned'
+node tools/verify-installer.mjs --exe "$out/AIMatterLab-Full-0.1.17-win-x64-unsigned-setup.exe"
 ```
 
 
 如需同时生成免安装包，运行 `pnpm run pack:release`。已有安装包时使用 `node tools/pack-release.mjs --verifyOnly --archive`。这两条命令均会将程序解压至临时目录，逐文件比对 SHA-256 后启动隐藏窗口测试。构建时和验收时请预留安装包、解压副本和临时目录所需的磁盘空间。
+
+更新包必须来自同一批构建。`node tools/pack-release.mjs --verifyOnly` 会核对应用内更新配置、清单、安装包摘要和块映射。关于差分下载演练和发布顺序，请参阅 [Windows 更新说明](DESKTOP-UPDATES.md)。

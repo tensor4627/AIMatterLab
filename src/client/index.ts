@@ -9,6 +9,7 @@ import { h, React, useClientStore, type ClientContext } from './runtime.ts'
 import { AimlabLogoIcon, AimlabMainPage, AimlabSettingsSection, AimlabWorkflowIcon } from './settings-view.ts'
 import { SCIENCE_SETTINGS_CSS } from './settings-styles.ts'
 import { AIMLAB_CSS } from './styles.ts'
+import { installUpdateViews, UPDATE_CSS } from './update-view.ts'
 
 export const name = 'aimatterlab-client'
 export const inject = ['slots'] as const
@@ -17,7 +18,7 @@ const STYLE_ID = 'aimatterlab/client.css'
 
 function injectStylesheet(): () => void {
   if (typeof document === 'undefined') return () => {}
-  const fullCss = `${AIMLAB_CSS}\n${SCIENCE_SETTINGS_CSS}\n${xtermCss}`
+  const fullCss = `${AIMLAB_CSS}\n${SCIENCE_SETTINGS_CSS}\n${UPDATE_CSS}\n${xtermCss}`
   const existing = document.querySelector(`style[data-plugin-css="${STYLE_ID}"]`)
   if (existing) {
     existing.textContent = fullCss
@@ -133,7 +134,7 @@ function AimlabComposerDisclosure({ session }: { readonly session?: { readonly r
 }
 
 export function apply(ctx: ClientContext): void {
-  const disposers: Array<() => void> = [injectStylesheet(), installBrand(ctx)]
+  const disposers: Array<() => void> = [injectStylesheet(), installBrand(ctx), installUpdateViews(ctx)]
 
   // 1. Workspace and integrated settings
   disposers.push(

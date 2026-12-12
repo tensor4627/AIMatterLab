@@ -89,7 +89,7 @@ async function visit(restart, extension) {
     assert.match(await page.title(), /AIMatterLab/)
     assert.ok(!/DeepSeek Harness|\bDSH\b/i.test(await page.locator('body').innerText()))
     if (extension) {
-      await extension({ page, dialog, hero, screenshot: name => capture(page, name), phase: label => { step = label } })
+      await extension({ app, page, dialog, hero, screenshot: name => capture(page, name), phase: label => { step = label } })
       assert.deepEqual(errors, [], 'Uncaught renderer errors')
       return
     }

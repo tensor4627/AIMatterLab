@@ -5,7 +5,9 @@
 ## 1. 桌面运行环境与 UI 插槽
 
 - **桌面入口** [main.cjs](../desktop/main.cjs) 管理单实例、沙箱窗口、菜单、加载与错误重试。[host.cjs](../desktop/host.cjs) 用随包 Node 启动 DSH 的原生 Web 服务，在本机回环地址申请动态端口。主进程交换启动凭据，确认科学计算接口就绪后加载无令牌的页面。主进程退出时通过 IPC 关闭服务。
+- **桌面更新** [更新服务](../desktop/updates.cjs) 按 DSH 桌面端的普通更新流程调度检查、下载和确认安装。[版本筛选与校验](../desktop/update-feed.cjs) 只处理 Full 正式标签。[主进程](../desktop/desktop-updates.cjs) 隔离更新请求，通过受限的 preload 接口向通用设置和侧栏同步状态。见[发布与差分验收](DESKTOP-UPDATES.md)。
 - **独立构建** [stage-runtime.mjs](../tools/stage-runtime.mjs) 按 [运行时锁文件](../runtime/pnpm-lock.yaml) 复制 Windows x64 依赖，内置 Node、ConPTY、科学计算模块和手册，生成许可清单与关键文件摘要。原生 CLI 和服务保留在文件系统中，Electron 壳打包进 ASAR。
+- **插件边界** Full 在构建时将本分支编译后的插件写入应用运行目录，并把它登记到 DSH 安装依赖中。安装依赖优先于用户配置目录中的同名插件。集成 `dsh-plugin` 的新版本时按正式标签合并源码，保留 Full 的通用设置、终端依赖解析和独立数据目录，再生成新版桌面包。
 - **终端退出** Windows x64 的 `@lydell/node-pty` 1.2.0-beta.14 在子进程自然结束后可能保留读取线程。组装时只在应用副本的输出套接字关闭后调用原生 `dispose()`。升级时重查此项。[终端测试](../tools/smoke-terminal.cjs) 使用实际的 `useConptyDll` 模式，要求子进程输出正确，父进程自行退出。
 - **界面定制** [brand-runtime.mjs](../tools/brand-runtime.mjs) 与 [product-navigation.mjs](../tools/product-navigation.mjs) 只处理构建目录内的 DSH 0.2.2-rc.1 运行时副本，修改前端、会话导出文件名和配置默认值。匹配失败会停止构建。升级时先复核页面和插槽，保留原生模型、会话及配置读写服务。
 - **数据共享** `desktop/host.cjs` 关闭原生 OpenTelemetry 导出。全新配置在 `dsh-base/cordis.patch.yml` 分别关闭 `session-log-deepseek` 和 `plugin-package-inventory-deepseek` 的附加字段。原生设置可明确开启会话日志，已有用户配置优先。模型请求、工具和网络搜索仍按所选服务的正常协议工作。

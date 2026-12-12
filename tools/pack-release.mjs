@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { verifyPackage } from './verify-package.mjs'
+import { verifyUpdateArtifacts, verifyUpdateConfig } from './update-artifacts.mjs'
 import { verifyInstaller } from './verify-installer.mjs'
 
 const root = resolve(import.meta.dirname, '..')
@@ -23,17 +24,20 @@ if (signed) {
   const { verifyWindowsSignatures } = await import('./verify-signature.mjs')
   verifyWindowsSignatures(installer, join(out, 'win-unpacked', 'AIMatterLab Full.exe'))
 }
-console.log('Desktop verification', verifyPackage(join(out, 'win-unpacked')))
+if (verifyOnly) console.log('Windows update verified', verifyUpdateArtifacts(out, version, signed))
+verifyUpdateConfig(join(out, 'win-unpacked'), version, signed)
+run('smoke-installed-update', '--dir', join(out, 'win-unpacked'))
 const result = await verifyInstaller(installer, {
   emitArchive: !verifyOnly || archive,
   testApplication(app) {
+    verifyUpdateConfig(app, version, signed)
     console.log('Relocated application verification', verifyPackage(app))
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       /^(SystemRoot|SystemDrive|ComSpec|WINDIR|TEMP|TMP|PROCESSOR_ARCHITECTURE)$/i.test(key)))
     execFileSync(join(app, 'resources/runtime/node.exe'), [join(root, 'tools/smoke-terminal.cjs')], {
       cwd: app, stdio: 'inherit', windowsHide: true, timeout: 20000, env,
     })
-    for (const test of ['smoke-desktop', 'smoke-navigation', 'smoke-animation', 'smoke-recovery']) {
+    for (const test of ['smoke-desktop', 'smoke-update-ui', 'smoke-navigation', 'smoke-animation', 'smoke-recovery']) {
       run(test, '--exe', join(app, 'AIMatterLab Full.exe'))
     }
   },

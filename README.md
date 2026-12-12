@@ -2,11 +2,13 @@
 
 Windows x64 科学计算桌面应用。在对话中创建流程，核对参数和源文件，连接计算资源并跟踪作业。内置科学计算模块、Node.js 和独立的 DeepSeek Harness（DSH）运行环境，无需安装全局 CLI 或额外导入插件。
 
-[快速入门](docs/QUICKSTART.md) · [Windows 构建与排障](docs/WINDOWS-BUILD.md) · [本地构建验收](docs/releases/full-0.1.16.md)
+[下载正式版](https://github.com/tensor4627/AIMatterLab/releases/latest) · [快速入门](docs/QUICKSTART.md) · [Windows 构建与排障](docs/WINDOWS-BUILD.md) · [应用内更新](docs/DESKTOP-UPDATES.md) · [构建验收](docs/releases/full-0.1.17.md)
 
 ## 开始使用
 
-从本地构建目录 `artifacts/0.1.16/win-x64-unsigned/` 运行安装包，或保留整个 `win-unpacked` 目录并直接打开其中的 `AIMatterLab Full.exe`。也可以把同目录下的 `.7z` 免安装包完整解压到新目录，再从该目录启动。标有 `unsigned` 的文件是未签名的本地构建。
+从 [最新 Full 正式版](https://github.com/tensor4627/AIMatterLab/releases/latest) 下载 Windows x64 安装包。标有 `unsigned` 的文件未进行 Windows 代码签名，下载后请核对同名 `.sha256` 文件。免安装版请把 `.7z` 完整解压到新目录，再启动 `AIMatterLab Full.exe`。
+
+**从 0.1.16 升级需要手动安装这一次。** 从 0.1.17 起，安装版可在 **设置 → 通用设置** 或 **帮助 → 检查更新** 获取后续 Full 正式版。应用自动检查，由你选择何时下载及安装。优先差分下载，无法复用旧包时回退到完整安装包。免安装版会引导前往发布页手动更新。
 
 1. 在首页打开 **模型设置**，配置提供商。模型协议、密钥管理、会话和智能体调用沿用原生 DSH 服务。提供商和模型名称按实际服务显示。
 2. 选择工作区，点击输入框下的 **AIMatterLab** 启用当前会话的科学计算模式。参照[快速入门](docs/QUICKSTART.md)生成一张示例流程图，核对文件差异后再保存。
@@ -16,6 +18,10 @@ Windows x64 科学计算桌面应用。在对话中创建流程，核对参数�
 默认数据目录为 `%APPDATA%\AIMatterLab Full`。会话与模型配置、智能体数据、科学计算数据和默认工作区分别位于 `harness`、`agents`、`science`、`workspace`。与原有 AIMatterLab 和独立 DSH 分开存储，首次运行不会自动复制旧配置文件、连接或作业。已有作业请继续在原环境跟踪。模型服务仍可读取已配置的环境变量。
 
 全新配置默认关闭向 DeepSeek 官方 API 附加会话日志和插件清单。可在 **通用设置** 中主动开启日志共享。正常对话仍会将推理所需的上下文发给所选模型服务。
+
+## 旧版与插件
+
+`main` 与 `dsh-full` 现以 Full 桌面版为主线。[旧版实现](https://github.com/tensor4627/AIMatterLab/tree/archive/legacy-main)及其[历史下载](https://github.com/tensor4627/AIMatterLab/blob/archive/legacy-main/LEGACY-RELEASES.md)已归档。旧版 0.3.x 和 Full 各自管理数据与更新，请在原环境里继续跟踪已有作业。需要安装到独立 DSH 时，使用 [dsh-plugin](https://github.com/tensor4627/AIMatterLab/tree/dsh-plugin)。
 
 ## 从源码构建
 
@@ -31,7 +37,7 @@ pnpm run desktop
 | `pnpm run stage` | 从独立的运行时锁文件安装依赖，编译科学计算模块，在 `.build` 中组装桌面应用 |
 | `pnpm run typecheck` 和 `pnpm test` | 检查前后端类型和功能回归。首次测试前先运行 `pnpm run stage` |
 | `pnpm run package:dir` | 仅生成可直接运行的 Windows 应用目录 |
-| `pnpm run package:win` | 生成安装程序、SHA-256 校验文件和应用目录 |
+| `pnpm run package:win` | 生成安装程序、SHA-256 校验文件、`latest.yml`、`.exe.blockmap` 和应用目录 |
 | `pnpm run pack:release` | 执行类型检查、组装、测试、打包、安装包核验、导出同一份 `.7z` 免安装包及成品桌面测试 |
 | `node tools/pack-release.mjs --verifyOnly` | 复验已有未签名成品，追加 `--archive` 可重新导出免安装包。界面截图保存在 `.build/evidence/packaged/` |
 

@@ -6,6 +6,7 @@ const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, dialog, Menu, session, shell } = require('electron')
 const { externalLink, localRequest, startHost } = require('./host.cjs')
 
+const { connectUpdates } = require('./desktop-updates.cjs')
 const product = 'AIMatterLab'
 const root = path.dirname(__dirname)
 const runtime = app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(root, '.build', 'runtime')
@@ -22,6 +23,7 @@ let host
 let origin
 let quitting = false
 let busy = false
+let checkUpdates
 
 function focus() {
   if (!win || win.isDestroyed() || hidden) return
@@ -65,7 +67,10 @@ function installMenu() {
       { type: 'separator' }, { label: '放大', role: 'zoomIn' }, { label: '缩小', role: 'zoomOut' },
       { label: '实际大小', role: 'resetZoom' }, { label: '全屏', role: 'togglefullscreen' },
     ] },
-    { label: '帮助(&H)', submenu: [{ label: '关于 ' + product, click: () => { void about() } }] },
+    { label: '帮助(&H)', submenu: [
+      { label: '检查更新…', click: () => checkUpdates?.() },
+      { label: '关于 ' + product, click: () => { void about() } },
+    ] },
   ]))
 }
 
@@ -166,12 +171,27 @@ function createWindow() {
     width: 1440, height: 950, minWidth: 850, minHeight: 600,
     title: product, icon, show: false, autoHideMenuBar: true, backgroundColor: '#fcfbff',
     webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
       session: session.fromPartition('aimatterlab', { cache: false }),
       sandbox: true, contextIsolation: true, nodeIntegration: false,
       webSecurity: true, webviewTag: false,
     },
   })
   protect(win.webContents)
+  checkUpdates = connectUpdates({
+    win, runtime, hidden, currentVersion: require('../package.json').version,
+    origin: () => origin,
+    async prepare() {
+      if (quitting || busy || !host) throw Error('Workspace unavailable')
+      busy = true
+      await stopHost()
+    },
+    recover() {
+      if (quitting || win.isDestroyed()) return
+      busy = false
+      if (!host) void launch()
+    },
+  })
   win.on('page-title-updated', event => event.preventDefault())
   win.webContents.on('render-process-gone', () => {
     if (!quitting && host && !busy) void status('renderer')

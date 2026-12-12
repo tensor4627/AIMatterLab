@@ -81,13 +81,19 @@ function models(source) {
 }
 
 function settings(source, version) {
+  // The disabled automatic sign-in still registers a step for explicit login.
+  // Selecting that empty step during startup closes settings opened by Help.
+  source = replace(source, /onboardingSteps\.find\(\(step\) => !completedOnboarding\.has\(step\.id\)\)/g,
+    'onboardingSteps.find((step) => step.id !== "deepseek-official" && !completedOnboarding.has(step.id))')
+  source = replace(source, /function CurrentVersionRow\(\{ t \}\) \{/g, match =>
+    match + '\n\t\t\tif (globalThis.aimatterlabUpdates) return null;')
   source = replace(source, /t\("general\.currentVersion", \{ version: "0\.2\.2-rc\.1" \}\)/g,
     't("general.currentVersion", { version: ' + JSON.stringify(product + ' ' + version) + ' })')
   // Reuse the shell's native state and teardown. No synthetic clicks, no
   // standalone settings renderer and no IPC exposed to arbitrary sections.
   source = replace(source, /const shellInstance = shellHandle\.create\(\);/g, (match) => match + '\n' + [
     'const openLabSettings = event => {',
-    '  if (event.detail === "models" || event.detail === "aimatterlab") shellInstance.actions.openSection(event.detail);',
+    '  if (event.detail === "general" || event.detail === "models" || event.detail === "aimatterlab") shellInstance.actions.openSection(event.detail);',
     '};',
     'window.addEventListener("aimatterlab:settings", openLabSettings);',
   ].join('\n'))

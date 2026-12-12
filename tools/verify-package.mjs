@@ -117,7 +117,7 @@ export function verifyPackage(dir) {
   assert.equal(shell.version, version)
   assert.equal(shell.name, 'aimatterlab-full')
   assert.equal(shell.main, 'desktop/main.cjs')
-  for (const file of ['desktop/main.cjs', 'desktop/host.cjs', 'desktop/status.html', 'assets/aimatterlab.ico']) {
+  for (const file of [...readdirSync(join(root, 'desktop')).map(name => 'desktop/' + name), 'assets/aimatterlab.ico']) {
     assert.ok(extract(file).equals(readFileSync(join(root, file))), 'Packaged shell differs: ' + file)
   }
 
@@ -127,6 +127,8 @@ export function verifyPackage(dir) {
   const dshPkg = modules + '@deepseek-ai/dsh'
   const plugin = modules + 'aimatterlab/'
   const manifest = JSON.parse(read(dshPkg + '/package.json'))
+  assert.equal(JSON.parse(read('node_modules/electron-updater/package.json')).version, '6.8.9')
+  assert.ok(files.has('resources/app-update.yml'))
   assert.equal(manifest.version, dsh)
   assert.equal(manifest.dependencies.aimatterlab, version)
   assert.equal(JSON.parse(read(plugin + 'package.json')).version, version)

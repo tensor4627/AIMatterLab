@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { setupName, updateFeed, verifyUpdateArtifacts, verifyUpdateConfig, writeDirectoryUpdateConfig } from './update-artifacts.mjs'
 import { verifyPackage } from './verify-package.mjs'
 import { Arch, build, Platform } from 'electron-builder'
 
@@ -27,7 +28,7 @@ function verify(base) {
 verify(runtime)
 const suffix = signed ? '' : '-unsigned'
 const out = join(root, 'artifacts', version, 'win-x64' + suffix)
-const name = 'AIMatterLab-Full-' + version + '-win-x64' + suffix + '-setup.exe'
+const name = setupName(version, signed)
 const targets = Platform.WINDOWS.createTarget(dir ? 'dir' : 'nsis', Arch.x64)
 if (!signed) {
   process.env.CSC_IDENTITY_AUTO_DISCOVERY = 'false'
@@ -44,18 +45,21 @@ await build({
     electronDist: dirname(require('electron')),
     electronLanguages: ['en-US', 'zh-CN', 'zh-TW'],
     asar: true, npmRebuild: false, compression: 'normal',
+    // PublishManager writes app-update.yml and latest.yml locally even with publish: 'never'.
+    publish: [updateFeed(version)], detectUpdateChannel: false,
     forceCodeSigning: Boolean(signed),
-    win: { icon: join(root, 'assets/aimatterlab.ico'), signExecutable: Boolean(signed) },
+    win: { icon: join(root, 'assets/aimatterlab.ico'), signExecutable: Boolean(signed), verifyUpdateCodeSignature: Boolean(signed) },
     nsis: {
-      artifactName: name, oneClick: false, perMachine: false,
+      artifactName: name, oneClick: false, perMachine: false, differentialPackage: true,
       createDesktopShortcut: true, createStartMenuShortcut: true,
       shortcutName: 'AIMatterLab Full', allowToChangeInstallationDirectory: true,
       runAfterFinish: false, deleteAppDataOnUninstall: false,
     },
     // DSH resolves its plugins from disk. Keep the runtime outside the shell
     // archive and the builder's dependency pruner, including nested packages.
-    afterPack: ({ appOutDir }) => {
-      const installed = join(appOutDir, 'resources', 'runtime')
+    afterPack: async context => {
+      if (dir) await writeDirectoryUpdateConfig(context)
+      const installed = join(context.appOutDir, 'resources', 'runtime')
       cpSync(runtime, installed, { recursive: true, force: false, errorOnExist: true })
       verify(installed)
     },
@@ -63,8 +67,10 @@ await build({
 })
 const exe = join(out, 'win-unpacked', 'AIMatterLab Full.exe')
 if (!existsSync(exe)) throw Error('Desktop executable missing')
+verifyUpdateConfig(dirname(exe), version, signed)
 console.log('Packaged application verified', verifyPackage(dirname(exe)))
 if (!dir) {
+  console.log('Windows update verified', verifyUpdateArtifacts(out, version, signed))
   const setup = join(out, name)
   writeFileSync(setup + '.sha256', hash(setup) + '  ' + basename(setup) + '\n')
   console.log(setup)
