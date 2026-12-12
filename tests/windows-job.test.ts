@@ -11,7 +11,9 @@ test('native Windows jobs outlive a short-lived host and record success, exit an
   skip: process.platform !== 'win32',
 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "aml-win 'test-"))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  // A detached PowerShell process writes its receipt just before exiting.
+  // Windows can still hold its working directory briefly after the last assertion.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
   const userScript = join(dir, 'run.ps1')
   writeFileSync(userScript, 'Write-Output "fixture"')
   const cases = [
