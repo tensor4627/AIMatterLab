@@ -1,8 +1,6 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import type { AimlabEvent, ResourceStatusSnapshot, TerminalSnapshot } from '../shared/types.ts'
 import {
@@ -17,15 +15,8 @@ import type { PtyHandle, PtySpawner, WinRelaySession } from './win-relay.ts'
 const require = createRequire(import.meta.url)
 
 function tryLoadNodePty(): ((file: string, args: string[], opts: Record<string, unknown>) => PtyHandle) | null {
-  const resourcesPath = (process as NodeJS.Process & { readonly resourcesPath?: string }).resourcesPath
-  const candidates = [
-    'node-pty',
-    '@lydell/node-pty',
-    ...(resourcesPath ? [join(resourcesPath, 'app.asar', 'dsh', 'node_modules', 'node-pty')] : []),
-    join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', '@lydell', 'node-pty'),
-    join(process.cwd(), 'node_modules', '@lydell', 'node-pty'),
-  ]
-  for (const id of candidates) {
+  // Resolve only the packages shipped alongside this module, never a workspace or an old profile.
+  for (const id of ['@lydell/node-pty', 'node-pty']) {
     try {
       const mod = require(id) as { spawn?: (file: string, args: string[], opts: Record<string, unknown>) => PtyHandle }
       if (typeof mod?.spawn === 'function') {

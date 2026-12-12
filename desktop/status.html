@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self'">
+  <title>AIMatterLab</title>
+  <style>
+    :root { color-scheme: light dark; --ink: #332c43; --muted: #645d74; --paper: #fcfbff; --accent: #7050ac }
+    @media (prefers-color-scheme: dark) {
+      :root { --ink: #f7f4ff; --muted: #c1b8d3; --paper: #201d28; --accent: #bfa6f5 }
+    }
+    body {
+      display: grid; place-items: center; margin: 0; min-height: 100vh; text-align: center;
+      font: 15px/1.7 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      color: var(--ink); background: radial-gradient(ellipse at top, #8468be12, transparent 65%), var(--paper);
+    }
+    main { padding: 36px; max-width: 28em }
+    img { display: block; margin: auto; filter: drop-shadow(0 6px 14px #8468be16) }
+    h1 { font-size: 24px; letter-spacing: -.6px; margin: 12px 0 20px }
+    p { margin: 0 0 12px; color: var(--muted) }
+    section { display: none }
+    section:target { display: block }
+    a { display: inline-block; padding: 6px 22px; color: var(--paper); background: var(--accent); text-decoration: none; border-radius: 9px }
+    a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px }
+    #loading:target ~ a { display: none }
+    #loading::after { content: ''; display: block; margin: auto; width: 8em; height: 3px; border-radius: 4px; background: var(--accent) }
+    @media (prefers-reduced-motion: no-preference) {
+      #loading::after { animation: breathe 1.6s ease-in-out infinite alternate }
+      @keyframes breathe { from { transform: scaleX(.3); opacity: .45 } }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="../assets/aimatterlab.ico" width="66" height="66" alt="">
+    <h1>AIMatterLab</h1>
+    <section id="loading" role="status"><p>正在准备工作空间…</p></section>
+    <section id="startup"><strong>本地服务启动失败</strong><p>请检查安装文件是否完整，以及应用数据目录是否可写。</p></section>
+    <section id="science"><strong>计算工作区未能加载</strong><p>请检查科学计算组件与本地数据文件是否可用。</p></section>
+    <section id="lost"><strong>本地服务已停止</strong><p>重新连接后，请先在「作业」中确认进度，避免重复提交。</p></section>
+    <section id="renderer"><strong>窗口意外中断</strong><p>本地服务仍在运行，重新加载即可继续。</p></section>
+    <a href="?retry">重试</a>
+  </main>
+</body>
+</html>

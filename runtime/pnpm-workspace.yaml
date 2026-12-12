@@ -1,0 +1,8 @@
+nodeLinker: hoisted
+allowBuilds:
+  '@deepseek-ai/dsh-subprocess-local': true
+  '@google/genai': true
+  protobufjs: true
+  sharp: false
+  node-pty: false
+  koffi: true

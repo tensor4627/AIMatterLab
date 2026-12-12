@@ -1,10 +1,10 @@
-import type { ToolTemplate } from '../shared/types.ts'
-import { clientApi, type ClientStoreState } from './api.ts'
+import type { PluginSettings, ToolTemplate } from '../shared/types.ts'
+import { clientApi, refreshBootstrap, type ClientStoreState } from './api.ts'
 import { ConnectionsView } from './connections-view.ts'
 import { JobsView } from './jobs-view.ts'
 import { h, React, useClientStore, type ClientContext } from './runtime.ts'
 
-type AimlabCenterTab = 'settings' | 'jobs' | 'connections' | 'tools'
+type AimlabCenterTab = 'jobs' | 'connections' | 'tools'
 
 const templateLabels: Record<ToolTemplate['category'], string> = {
   md: '分子动力学', sampling: '采样', neb: 'NEB', training: '训练', analysis: '分析', data: '数据', custom: '自定义',
@@ -63,6 +63,18 @@ function ToolCatalog({ skills, customTools }: Pick<ClientStoreState, 'skills' | 
   )
 }
 
+export function AimlabWorkflowIcon({ size = 18 }: { readonly size?: number }) {
+  return h('svg', {
+    width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true,
+    className: 'aml-workflow-icon', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+  },
+  h('path', { d: 'M7 12H10Q12 12 12 10V7Q12 5 14 5H16M10 12Q12 12 12 14V17Q12 19 14 19H16' }),
+  h('rect', { x: 2, y: 9.5, width: 5, height: 5, rx: 1.5 }),
+  h('rect', { x: 16, y: 2.5, width: 5, height: 5, rx: 1.5 }),
+  h('rect', { x: 16, y: 16.5, width: 5, height: 5, rx: 1.5 }))
+}
+
 export function AimlabLogoIcon(props?: { readonly size?: number }) {
   const size = props?.size ?? 16
   return h(
@@ -103,240 +115,193 @@ export function AimlabLogoIcon(props?: { readonly size?: number }) {
 
 export function AimlabMainPage({ ctx }: { readonly ctx: ClientContext }) {
   const snap = useClientStore()
-  const [tab, setTab] = React.useState<AimlabCenterTab>('settings')
-  const [notice, setNotice] = React.useState<string | null>(null)
+  const [tab, setTab] = React.useState<AimlabCenterTab>('tools')
+  const switcher = (id: AimlabCenterTab, label: string) =>
+    h('button', {
+      type: 'button', className: tab === id ? 'is-active' : '', 'aria-pressed': tab === id,
+      onClick: () => setTab(id),
+    }, label)
 
-  const settings = snap.settings
-  const isFullWorkspace = tab === 'jobs' || tab === 'connections'
-
-  const updateSetting = async (patch: Record<string, unknown>) => {
-    try {
-      await clientApi.updateSettings(patch)
-      setNotice('全局设置已保存')
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : String(error))
-    }
-  }
-
-  return h(
-    'div',
-    { className: `aml-center-page${isFullWorkspace ? ' is-full-workspace' : ''}` },
-    h(
-      'header',
-      { className: 'aml-center-head' },
-      h(
-        'div',
-        { className: 'aml-title-group' },
-        h(AimlabLogoIcon, { size: 24 }),
-        h(
-          'div',
-          null,
-          h('h1', { className: 'aml-h1' }, 'AIMatterLab 控制中心'),
-          h('div', { className: 'aml-muted' }, '计算流程、作业与资源管理'),
+  return h('div', { className: `aml-center-page aml-science${tab === 'tools' ? '' : ' is-full-workspace'}` },
+    h('header', { className: 'aml-center-head' },
+      h('div', { className: 'aml-title-group' },
+        h(AimlabWorkflowIcon, { size: 32 }),
+        h('div', null,
+          h('h1', { className: 'aml-h1' }, '科学工作台'),
+          snap.loaded ? h('div', { className: 'aml-muted' },
+            `${snap.skills.length} 份手册 · ${snap.customTools.length} 个模板 · ${snap.workflows.length} 个流程`,
+          ) : null,
         ),
+        h('button', {
+          type: 'button', className: 'aml-btn aml-btn-ghost',
+          onClick: () => window.dispatchEvent(new CustomEvent('aimatterlab:settings', { detail: 'aimatterlab' })),
+        }, '科学计算设置'),
       ),
-      h(
-        'div',
-        { className: 'aml-seg' },
-        h('button', { type: 'button', className: tab === 'settings' ? 'is-active' : '', onClick: () => setTab('settings') }, '全局设置与状态'),
-        h('button', { type: 'button', className: tab === 'jobs' ? 'is-active' : '', onClick: () => setTab('jobs') }, `作业 (${snap.jobs.length})`),
-        h('button', { type: 'button', className: tab === 'connections' ? 'is-active' : '', onClick: () => setTab('connections') }, `连接 (${snap.resources.length})`),
-        h('button', { type: 'button', className: tab === 'tools' ? 'is-active' : '', onClick: () => setTab('tools') }, '科学手册与工具模板'),
+      h('div', { className: 'aml-seg', role: 'group', 'aria-label': '工作台视图' },
+        switcher('tools', '科学手册与工具模板'),
+        switcher('jobs', snap.loaded ? `作业 (${snap.jobs.length})` : '作业'),
+        switcher('connections', snap.loaded ? `连接 (${snap.resources.length})` : '连接'),
       ),
     ),
-    notice ? h('div', { className: 'aml-notice' }, notice, h('button', { type: 'button', className: 'aml-btn-link', onClick: () => setNotice(null) }, '×')) : null,
-    tab === 'jobs'
-      ? h('div', { className: 'aml-center-embed' }, h(JobsView, { ctx, sessionId: '' }))
-      : tab === 'connections'
-        ? h('div', { className: 'aml-center-embed' }, h(ConnectionsView, { ctx, sessionId: '' }))
-        : tab === 'settings'
-      ? settings
-        ? h(
-            'div',
-            { className: 'aml-center-grid aml-settings-grid' },
-            h(
-              'section',
-              { className: 'aml-card' },
-              h('div', { className: 'aml-card-head' }, h('strong', null, '调度与监视偏好')),
-              h(
-                'div',
-                { className: 'aml-form-grid' },
-                h(
-                  'label',
-                  null,
-                  '默认计算资源',
-                  h(
-                    'select',
-                    {
-                      className: 'aml-input',
-                      value: settings.defaultResourceId,
-                      onChange: (e: { target: HTMLSelectElement }) => void updateSetting({ defaultResourceId: e.target.value }),
-                    },
-                    snap.resources.map((r) => h('option', { key: r.id, value: r.id }, r.name)),
-                  ),
-                ),
-                h(
-                  'label',
-                  null,
-                  '轮询间隔（秒）',
-                  h('input', {
-                    className: 'aml-input',
-                    type: 'number',
-                    min: 5,
-                    value: String(settings.pollIntervalSec),
-                    onChange: (e: { target: HTMLInputElement }) => void updateSetting({ pollIntervalSec: Math.max(5, Number(e.target.value) || 15) }),
-                  }),
-                ),
-                h('span', { className: 'aml-muted aml-span-2' }, '同一资源合并查询。运行中最短 15 秒，排队中最短 30 秒，连接失败时自动延长间隔。'),
-                h(
-                  'label',
-                  { className: 'aml-span-2 aml-check-row' },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: settings.notifyOnJobDone,
-                    onChange: (e: { target: HTMLInputElement }) => void updateSetting({ notifyOnJobDone: e.target.checked }),
-                  }),
-                  h('span', null, '作业完成或发生异常时弹出通知提示'),
-                ),
-              ),
-              h(
-                'div',
-                { className: 'aml-hint-box' },
-                '在「连接」中配置队列、QoS 和探测超时。登录后可点「探测集群」查看 GPU、模块及 Conda 环境。',
-              ),
-            ),
-            h(
-              'section',
-              { className: 'aml-card' },
-              h(
-                'div',
-                { className: 'aml-card-head' },
-                h('strong', null, '界面与阅读偏好'),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'aml-btn aml-btn-ghost',
-                    onClick: () =>
-                      void updateSetting({
-                        uiFontSize: 13,
-                        terminalFontSize: 13,
-                        defaultFlowLayout: 'graph',
-                        logTailLines: 200,
-                      }),
-                  },
-                  '恢复默认样式',
-                ),
-              ),
-              h(
-                'div',
-                { className: 'aml-form-grid' },
-                h(
-                  'label',
-                  null,
-                  '界面字体',
-                  h(
-                    'div',
-                    { className: 'aml-range-row' },
-                    h('input', {
-                      type: 'range',
-                      min: 11,
-                      max: 18,
-                      step: 1,
-                      value: String(settings.uiFontSize),
-                      onChange: (e: { target: HTMLInputElement }) => void updateSetting({ uiFontSize: Number(e.target.value) }),
-                    }),
-                    h('span', { className: 'aml-range-val' }, `${settings.uiFontSize} px`),
-                  ),
-                ),
-                h(
-                  'label',
-                  null,
-                  '终端与日志字体',
-                  h(
-                    'div',
-                    { className: 'aml-range-row' },
-                    h('input', {
-                      type: 'range',
-                      min: 10,
-                      max: 20,
-                      step: 1,
-                      value: String(settings.terminalFontSize),
-                      onChange: (e: { target: HTMLInputElement }) => void updateSetting({ terminalFontSize: Number(e.target.value) }),
-                    }),
-                    h('span', { className: 'aml-range-val' }, `${settings.terminalFontSize} px`),
-                  ),
-                ),
-                h(
-                  'label',
-                  null,
-                  '「流程」默认展示',
-                  h(
-                    'select',
-                    {
-                      className: 'aml-input',
-                      value: settings.defaultFlowLayout,
-                      onChange: (e: { target: HTMLSelectElement }) => void updateSetting({ defaultFlowLayout: e.target.value }),
-                    },
-                    h('option', { value: 'graph' }, '流程图主视图'),
-                    h('option', { value: 'overview' }, '横向参数总览'),
-                  ),
-                ),
-                h(
-                  'label',
-                  null,
-                  '日志默认加载行数',
-                  h(
-                    'select',
-                    {
-                      className: 'aml-input',
-                      value: String(settings.logTailLines),
-                      onChange: (e: { target: HTMLSelectElement }) => void updateSetting({ logTailLines: Number(e.target.value) }),
-                    },
-                    h('option', { value: '100' }, '100 行'),
-                    h('option', { value: '200' }, '200 行'),
-                    h('option', { value: '500' }, '500 行'),
-                    h('option', { value: '1000' }, '1000 行'),
-                  ),
-                ),
-              ),
-              h('div', { className: 'aml-font-preview' },
-                h('span', { className: 'aml-font-preview-label' }, '终端与日志预览'),
-                h('samp', null, '$ tail run.log\n0O 1lI  -1.23e-04'),
-              ),
-            ),
-            h(
-              'section',
-              { className: 'aml-card' },
-              h('div', { className: 'aml-card-head' }, h('strong', null, '运行概览')),
-              h('div', { className: 'aml-stat-row' }, h('span', { className: 'aml-stat-label' }, '已登记计算资源'), h('strong', { className: 'aml-stat-val' }, String(snap.resources.length))),
-              h('div', { className: 'aml-stat-row' }, h('span', { className: 'aml-stat-label' }, '已载入计算流程'), h('strong', { className: 'aml-stat-val' }, String(snap.workflows.length))),
-              h('div', { className: 'aml-stat-row' }, h('span', { className: 'aml-stat-label' }, '全局作业记录'), h('strong', { className: 'aml-stat-val' }, String(snap.jobs.length))),
-              h('div', { className: 'aml-stat-row' }, h('span', { className: 'aml-stat-label' }, '可用手册与工具技能'), h('strong', { className: 'aml-stat-val' }, String(snap.skills.length))),
-              h('div', { className: 'aml-hint-box' }, '从会话顶部进入「流程」「作业」或「连接」，也可用 /aimlab 查看状态。'),
-            ),
-          )
-        : h(
-            'section',
-            { className: 'aml-card' },
-            h('div', { className: 'aml-card-head' }, h('strong', null, '正在加载插件配置…')),
-            h('div', { className: 'aml-muted' }, '正在向 DSH 宿主读取计算资源与全局设置。'),
-          )
-      : h(ToolCatalog, { skills: snap.skills, customTools: snap.customTools }),
+    snap.error ? loadError(snap.error) : null,
+    !snap.loaded
+      ? snap.error ? null : h('p', { role: 'status', className: 'aml-muted' }, '正在载入科学工作台…')
+      : tab === 'tools'
+        ? h(ToolCatalog, { skills: snap.skills, customTools: snap.customTools })
+        : h('div', { className: 'aml-center-embed' },
+            h(tab === 'jobs' ? JobsView : ConnectionsView, { ctx, sessionId: '' }),
+          ),
   )
 }
 
-export function AimlabBundleConfig() {
-  const snap = useClientStore()
+function loadError(message: string) {
+  return h('div', { className: 'aml-science-error', role: 'alert' },
+    h('span', null, `无法刷新科学计算数据。${message}`),
+    h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => void refreshBootstrap() }, '重试'),
+  )
+}
 
-  return h(
-    'div',
-    { className: 'aml-bundle-cfg' },
-    h('div', { className: 'aml-bundle-cfg-head' }, h(AimlabLogoIcon, { size: 18 }), h('strong', null, 'AIMatterLab 科学计算插件')),
-    h(
-      'div',
-      { className: 'aml-muted' },
-      `计算资源 ${snap.resources.length} 个 · 作业 ${snap.jobs.length} 项 · 自动轮询基准 ${snap.settings?.pollIntervalSec ?? 15}s`,
+const displayDefaults = {
+  uiFontSize: 13,
+  terminalFontSize: 13,
+  defaultFlowLayout: 'graph',
+  logTailLines: 200,
+} as const
+
+// Each response carries the entire settings snapshot. Keep writes in user order,
+// including when the user closes the dialog and immediately opens it again.
+let settingsWrites = Promise.resolve()
+
+export function AimlabSettingsSection() {
+  const snap = useClientStore()
+  const [pending, setPending] = React.useState<Partial<PluginSettings>>({})
+  const [notice, setNotice] = React.useState('')
+  const [error, setError] = React.useState('')
+  const [intervalDraft, setIntervalDraft] = React.useState<string | null>(null)
+
+  if (!snap.settings) {
+    return snap.error ? loadError(snap.error) : h('p', { className: 'aml-muted', role: 'status' }, '正在载入科学计算设置…')
+  }
+  const settings = { ...snap.settings, ...pending }
+  const saving = Object.keys(pending).length > 0
+  const save = (patch: Partial<PluginSettings>) => {
+    setPending((current) => ({ ...current, ...patch }))
+    setNotice('')
+    setError('')
+    settingsWrites = settingsWrites.then(async () => {
+      try {
+        await clientApi.updateSettings(patch)
+        setNotice('已保存')
+      } catch (err) {
+        setError(`设置保存失败。${err instanceof Error ? err.message : String(err)}`)
+      } finally {
+        setPending((current) => {
+          const next = { ...current }
+          for (const key of Object.keys(patch) as (keyof PluginSettings)[]) delete next[key]
+          return next
+        })
+      }
+    })
+  }
+
+  const interval = Number(intervalDraft ?? settings.pollIntervalSec)
+  const invalid = !Number.isInteger(interval) || interval < 5 || interval > 3600
+  const commitInterval = () => {
+    if (intervalDraft === null || invalid) return
+    setIntervalDraft(null)
+    if (interval !== settings.pollIntervalSec) save({ pollIntervalSec: interval })
+  }
+  const sizeField = (key: 'uiFontSize' | 'terminalFontSize', label: string, min: number, max: number) =>
+    h('label', null, label,
+      h('select', {
+        className: 'aml-input', value: settings[key], disabled: pending[key] !== undefined,
+        onChange: (e: { target: HTMLSelectElement }) => save({ [key]: Number(e.target.value) }),
+      }, Array.from({ length: max - min + 1 }, (_, i) =>
+        h('option', { key: min + i, value: min + i }, `${min + i} px`))),
+    )
+  const logLines = [...new Set([50, 100, 200, 500, 1000, 2000, settings.logTailLines])].sort((a, b) => a - b)
+  const knownResource = snap.resources.some((r) => r.id === settings.defaultResourceId)
+
+  return h('div', { className: 'aml-science-settings', 'data-aml-settings': 'science' },
+    h('header', { className: 'aml-pref-heading' },
+      h('h2', null, '科学计算'),
+      h('span', { role: 'status', className: 'aml-muted' },
+        saving ? '正在保存…' : invalid ? '轮询间隔未保存' : error ? '' : notice || '更改自动保存'),
+    ),
+    snap.error ? loadError(snap.error) : null,
+    error ? h('div', { className: 'aml-science-error', role: 'alert' }, error) : null,
+    h('section', { 'aria-label': '调度与监视' },
+      h('h3', null, '调度与监视'),
+      h('div', { className: 'aml-form-grid' },
+        h('label', null, '默认计算资源',
+          h('select', {
+            className: 'aml-input', value: settings.defaultResourceId, disabled: pending.defaultResourceId !== undefined,
+            onChange: (e: { target: HTMLSelectElement }) => save({ defaultResourceId: e.target.value }),
+          },
+            knownResource ? null : h('option', { disabled: true, value: settings.defaultResourceId }, '资源不可用，请重新选择'),
+            snap.resources.map((r) => h('option', { key: r.id, value: r.id }, r.name)),
+          ),
+        ),
+        h('label', null, '轮询间隔（秒）',
+          h('input', {
+            className: 'aml-input', type: 'number', min: 5, max: 3600, step: 1,
+            value: intervalDraft ?? String(settings.pollIntervalSec), disabled: pending.pollIntervalSec !== undefined,
+            'aria-invalid': invalid, 'aria-describedby': 'aml-interval-hint',
+            onChange: (e: { target: HTMLInputElement }) => { setIntervalDraft(e.target.value); setNotice('') },
+            onBlur: commitInterval,
+            onKeyDown: (e: { key: string; currentTarget: HTMLInputElement; preventDefault: () => void; stopPropagation: () => void }) => {
+              if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() }
+              if (e.key === 'Escape' && intervalDraft !== null) {
+                e.preventDefault()
+                e.stopPropagation()
+                setIntervalDraft(null)
+              }
+            },
+          }),
+        ),
+      ),
+      h('p', { id: 'aml-interval-hint', role: invalid ? 'alert' : undefined, className: invalid ? 'aml-err-text' : 'aml-muted' },
+        invalid ? '请输入 5 到 3600 之间的整数，按 Esc 可恢复原值。'
+          : '同一资源合并查询。运行中最短间隔 15 秒，排队中最短 30 秒。连接失败时自动延长。'),
+      h('label', { className: 'aml-check-row' },
+        h('input', {
+          type: 'checkbox', checked: settings.notifyOnJobDone, disabled: pending.notifyOnJobDone !== undefined,
+          onChange: (e: { target: HTMLInputElement }) => save({ notifyOnJobDone: e.target.checked }),
+        }),
+        '作业完成或异常时显示通知',
+      ),
+    ),
+    h('section', { 'aria-label': '流程与阅读' },
+      h('div', { className: 'aml-pref-heading' },
+        h('h3', null, '流程与阅读'),
+        h('button', {
+          type: 'button', className: 'aml-btn-link', disabled: saving,
+          onClick: () => save(displayDefaults),
+        }, '恢复默认样式'),
+      ),
+      h('div', { className: 'aml-form-grid' },
+        h('label', null, '「流程」默认展示',
+          h('select', {
+            className: 'aml-input', value: settings.defaultFlowLayout, disabled: pending.defaultFlowLayout !== undefined,
+            onChange: (e: { target: HTMLSelectElement }) => save({ defaultFlowLayout: e.target.value === 'graph' ? 'graph' : 'overview' }),
+          },
+            h('option', { value: 'graph' }, '流程图主视图'),
+            h('option', { value: 'overview' }, '横向参数总览'),
+          ),
+        ),
+        h('label', null, '日志默认加载行数',
+          h('select', {
+            className: 'aml-input', value: settings.logTailLines, disabled: pending.logTailLines !== undefined,
+            onChange: (e: { target: HTMLSelectElement }) => save({ logTailLines: Number(e.target.value) }),
+          }, logLines.map((n) => h('option', { key: n, value: n }, `${n} 行`))),
+        ),
+        sizeField('uiFontSize', '科学工作台与流程字号', 11, 18),
+        sizeField('terminalFontSize', '终端与日志字号', 10, 20),
+      ),
+      h('div', { className: 'aml-font-preview' },
+        h('span', { className: 'aml-font-preview-label' }, '终端与日志预览'),
+        h('samp', null, '$ tail run.log\n0O 1lI  -1.23e-04'),
+      ),
     ),
   )
 }

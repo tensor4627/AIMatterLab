@@ -18,7 +18,7 @@ import { JobService, type SubmitJobInput } from '../src/jobs/service.ts'
 import type { ResourceRecord } from '../src/shared/types.ts'
 import { SshManager } from '../src/ssh/transport.ts'
 import { AIMLAB_CSS } from '../src/client/styles.ts'
-import { StateDatabase } from '../src/storage/db.ts'
+import { DEFAULT_SETTINGS, StateDatabase } from '../src/storage/db.ts'
 
 function createMockContext() {
   const commands = new Map<string, DshCommandDefinition>()
@@ -144,7 +144,7 @@ test('Curve preview skips gaps for keyboard and pointer readouts and reports onl
   assert.doesNotMatch(JSON.stringify(single), /NaN/)
 })
 
-test('Control center filters skill and template cards by normalized terms and category, then resets', async (t) => {
+test('Science workspace filters skill and template cards by normalized terms and category, then resets', async (t) => {
   let catalog: any[] = []
   const { sandbox, registeredSlots, render, unmount } = loadClientFixture((...args) => {
     if (args[1]?.skills && args[1]?.customTools) catalog = args
@@ -162,7 +162,8 @@ test('Control center filters skill and template cards by normalized terms and ca
   const center = () => render([main.component, { ctx: {} }])
   center()
   await setImmediate()
-  assert.ok(findProps(center(), (_, p) => p.className === 'aml-font-preview'))
+  assert.equal(findProps(center(), (_, p) => p.className === 'aml-font-preview'), undefined)
+  assert.equal(button(center(), '科学手册与工具模板')['aria-pressed'], true)
   button(center(), '科学手册与工具模板').onClick()
   center()
   unmount() // The hook fixture models one mounted component at a time.
@@ -184,6 +185,86 @@ test('Control center filters skill and template cards by normalized terms and ca
   assert.deepEqual(names(), ['HPC'])
   button(view(), '重置筛选').onClick()
   assert.deepEqual(names(), ['GPUMD', 'HPC', 'MD Device'])
+})
+
+test('Science settings load through the native panel, validate drafts and serialize independent writes', async (t) => {
+  const { sandbox, registeredSlots, render, unmount, emit } = loadClientFixture()
+  t.after(unmount)
+  const slot = registeredSlots.find((s) => s.name === 'settings.section' && s.id === 'aimatterlab')!
+  const view = () => render([slot.component, {}])
+  const interval = () => findProps(view(), (type, props) => type === 'input' && props.type === 'number')!
+  const notification = () => findProps(view(), (type, props) => type === 'input' && props.type === 'checkbox')!
+  const saved: unknown[] = []
+  let allowSave!: () => void
+  const gate = new Promise<void>((resolve) => { allowSave = resolve })
+  const settings = { ...DEFAULT_SETTINGS, logTailLines: 248 }
+  let failWrite = false
+  sandbox.fetch = async (url: string, init: RequestInit) => {
+    if (url === '/aimlab/bootstrap') return bootstrapView({
+      settings, resources: [{ id: 'local', name: '本地' }, { id: 'ssh', name: '集群' }],
+    })
+    assert.equal(url, '/aimlab/settings')
+    assert.equal(init.method, 'POST')
+    const patch = JSON.parse(String(init.body))
+    saved.push(patch)
+    if (saved.length === 1) await gate
+    if (failWrite) return Response.json({ error: '写入失败' }, { status: 500 })
+    return Response.json({ settings: Object.assign(settings, patch) })
+  }
+  view()
+  await setImmediate()
+  assert.ok(findProps(view(), (_, p) => p.className === 'aml-font-preview'))
+  assert.ok(findProps(view(), (type, p) => type === 'option' && p.value === 248))
+  for (const value of ['', '4', '8.5', '3601']) {
+    interval().onChange({ target: { value } })
+    interval().onBlur()
+    assert.equal(interval()['aria-invalid'], true)
+  }
+  interval().onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  assert.equal(interval().value, '15')
+  interval().onChange({ target: { value: '6' } })
+  interval().onChange({ target: { value: '60' } })
+  await setImmediate()
+  assert.equal(saved.length, 0)
+  interval().onKeyDown({ key: 'Enter', preventDefault() {}, currentTarget: { blur: interval().onBlur } })
+  notification().onChange({ target: { checked: false } })
+  await setImmediate()
+  assert.deepEqual(saved, [{ pollIntervalSec: 60 }])
+  assert.equal(notification().checked, false)
+  assert.equal(notification().disabled, true)
+  allowSave()
+  await setImmediate()
+  assert.deepEqual(saved, [{ pollIntervalSec: 60 }, { notifyOnJobDone: false }])
+  assert.equal(interval().value, '60')
+  assert.equal(notification().checked, false)
+  assert.match(JSON.stringify(view()), /已保存/)
+  failWrite = true
+  notification().onChange({ target: { checked: true } })
+  await setImmediate()
+  assert.match(JSON.stringify(view()), /写入失败/)
+  assert.equal(notification().checked, false)
+  failWrite = false
+  button(view(), '恢复默认样式').onClick()
+  await setImmediate()
+  assert.deepEqual(saved.at(-1), { uiFontSize: 13, terminalFontSize: 13, defaultFlowLayout: 'graph', logTailLines: 200 })
+  assert.equal(notification().checked, false)
+  emit({ type: 'settings.updated', settings: { ...settings, pollIntervalSec: 120 } })
+  assert.equal(interval().value, '120')
+})
+
+test('Science settings offer retry after a failed bootstrap', async (t) => {
+  const { sandbox, registeredSlots, render, unmount } = loadClientFixture()
+  t.after(unmount)
+  const slot = registeredSlots.find((s) => s.name === 'settings.section' && s.id === 'aimatterlab')!
+  const view = () => render([slot.component, {}])
+  sandbox.fetch = async () => Response.json({ error: '暂时无法读取' }, { status: 503 })
+  view()
+  await setImmediate()
+  assert.match(JSON.stringify(view()), /暂时无法读取/)
+  sandbox.fetch = async () => bootstrapView({ settings: DEFAULT_SETTINGS })
+  button(view(), '重试').onClick()
+  await setImmediate()
+  assert.ok(findProps(view(), (_, p) => p['data-aml-settings'] === 'science'))
 })
 
 test('SSH tool status checks only the requested resource and does not authenticate', async (t) => {
@@ -840,12 +921,19 @@ test('Plugin composer collapses the goal bar with the input and stays open while
 test('Built client bundle registers DSH UI slots and scopes parameter drafts to their workflow', async () => {
   const { code, sandbox, registeredSlots, renderView, emit } = loadClientFixture()
   const renderFlow = () => renderView('flow')
-  const sidebarSlot = registeredSlots.find((s) => s.name === 'sidebar.panellist' && s.id === 'aimatterlab' && s.label === 'AIMatterLab')
+  const sidebarSlot = registeredSlots.find((s) => s.name === 'sidebar.panellist' && s.id === 'aimatterlab' && s.label === '科学工作台')
   assert.ok(sidebarSlot)
   const iconTree = sidebarSlot.component({ size: 16 })
   const renderedSvg = typeof iconTree[0] === 'function' ? iconTree[0](iconTree[1]) : iconTree
   assert.equal(renderedSvg[0], 'svg')
-  assert.match(JSON.stringify(renderedSvg), /#8468BE/)
+  assert.equal(renderedSvg[1].className, 'aml-workflow-icon')
+  assert.equal(renderedSvg[1].stroke, 'currentColor')
+  assert.equal(renderedSvg[1].width, 16)
+  const mark = registeredSlots.find((s) => s.name === 'sidebar.brand.mark')
+  assert.ok(mark)
+  assert.match(JSON.stringify(mark.component({ size: 24 })), /#8468BE/)
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.brand.name'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.hero.brand.mark'))
   assert.doesNotMatch(JSON.stringify(renderedSvg), /AIMatterLab/)
 
   for (const selector of [':root', '--dsw-alias-border-l2', '--aml-font-size', '--aml-mono-font-size', '.aml-center-page']) {
@@ -853,7 +941,10 @@ test('Built client bundle registers DSH UI slots and scopes parameter drafts to 
   }
   assert.match(code, /\.aml-composer-disclosure\s*\{\s*display:\s*none;/)
 
-  for (const name of ['main', 'plugins.bundle.config']) assert.ok(registeredSlots.some((s) => s.name === name && s.key === 'aimatterlab'))
+  assert.ok(registeredSlots.some((s) => s.name === 'main' && s.key === 'aimatterlab'))
+  assert.ok(registeredSlots.some((s) => s.name === 'settings.section' && s.id === 'aimatterlab' && s.label === '科学计算'))
+  assert.ok(registeredSlots.some((s) => s.name === 'settings.section.icon' && s.id === 'aimatterlab'))
+  assert.equal(registeredSlots.some((s) => s.name === 'plugins.bundle.config'), false)
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.dock' && s.id === 'aimlab-composer-disclosure'))
   assert.deepEqual(registeredSlots.filter((s) => s.name === 'conversation.view').map((s) => [s.id, s.label]), [
     ['aimlab-flow', '流程'], ['aimlab-jobs', '作业'], ['aimlab-connections', '连接'],

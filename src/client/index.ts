@@ -1,11 +1,13 @@
 import xtermCss from '@xterm/xterm/css'
 import { dismissAlert } from './api.ts'
+import { installBrand } from './brand.ts'
 import { AimlabComposerPill } from './composer-pill.ts'
 import { ConnectionsView } from './connections-view.ts'
 import { FlowView } from './flow-view.ts'
 import { JobsView, partialFailureSummary } from './jobs-view.ts'
 import { h, React, useClientStore, type ClientContext } from './runtime.ts'
-import { AimlabBundleConfig, AimlabLogoIcon, AimlabMainPage } from './settings-view.ts'
+import { AimlabLogoIcon, AimlabMainPage, AimlabSettingsSection, AimlabWorkflowIcon } from './settings-view.ts'
+import { SCIENCE_SETTINGS_CSS } from './settings-styles.ts'
 import { AIMLAB_CSS } from './styles.ts'
 
 export const name = 'aimatterlab-client'
@@ -15,7 +17,7 @@ const STYLE_ID = 'aimatterlab/client.css'
 
 function injectStylesheet(): () => void {
   if (typeof document === 'undefined') return () => {}
-  const fullCss = `${AIMLAB_CSS}\n${xtermCss}`
+  const fullCss = `${AIMLAB_CSS}\n${SCIENCE_SETTINGS_CSS}\n${xtermCss}`
   const existing = document.querySelector(`style[data-plugin-css="${STYLE_ID}"]`)
   if (existing) {
     existing.textContent = fullCss
@@ -131,9 +133,9 @@ function AimlabComposerDisclosure({ session }: { readonly session?: { readonly r
 }
 
 export function apply(ctx: ClientContext): void {
-  const disposers: Array<() => void> = [injectStylesheet()]
+  const disposers: Array<() => void> = [injectStylesheet(), installBrand(ctx)]
 
-  // 1. Sidebar entry + main settings page (like CodeRuler)
+  // 1. Workspace and integrated settings
   disposers.push(
     ctx.slots.inject('sidebar.panellist', () =>
       ctx.slots.register(
@@ -141,9 +143,9 @@ export function apply(ctx: ClientContext): void {
           name: 'sidebar.panellist',
           id: 'aimatterlab',
           order: 25,
-          label: () => 'AIMatterLab',
+          label: () => '科学工作台',
         },
-        AimlabLogoIcon,
+        AimlabWorkflowIcon,
       ),
     ),
     ctx.slots.inject('main', () =>
@@ -152,8 +154,14 @@ export function apply(ctx: ClientContext): void {
         AimlabMainPage,
       ),
     ),
-    ctx.slots.inject('plugins.bundle.config', () =>
-      ctx.slots.register({ name: 'plugins.bundle.config', key: 'aimatterlab' }, AimlabBundleConfig),
+    ctx.slots.inject('settings.section', () =>
+      ctx.slots.register(
+        { name: 'settings.section', id: 'aimatterlab', order: 15, label: () => '科学计算' },
+        AimlabSettingsSection,
+      ),
+    ),
+    ctx.slots.inject('settings.section.icon', () =>
+      ctx.slots.register({ name: 'settings.section.icon', id: 'aimatterlab' }, AimlabLogoIcon),
     ),
   )
 

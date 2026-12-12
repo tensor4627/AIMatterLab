@@ -433,6 +433,7 @@ for (const fault of ['ACK offset mismatch', 'fend timeout', 'missing upload frag
     const local = join(tmp, 'local.bin')
     const pty = localRelayPty(POSIX_TEST_SHELL.file, POSIX_TEST_SHELL.args, { cols: 120, rows: 30 })
     let dropped = false
+    let writesAfterDrop = 0
     let signalDropped: () => void = () => {}
     const droppedUploadFrame = new Promise<void>((resolve) => { signalDropped = resolve })
     const spawner: PtySpawner = () => ({
@@ -443,6 +444,7 @@ for (const fault of ['ACK offset mismatch', 'fend timeout', 'missing upload frag
           pty.write(line.slice(0, -5) + '\n')
           return
         }
+        if (dropped) writesAfterDrop++
         if (fault === 'missing upload fragment' && !dropped) {
           const frame = /^\d+:\.:\d+:([A-Za-z0-9+/=]+)\n$/.exec(line)
           if (frame && JSON.parse(Buffer.from(frame[1], 'base64').toString())[0] === 'fdata') {
@@ -485,7 +487,18 @@ for (const fault of ['ACK offset mismatch', 'fend timeout', 'missing upload frag
       } else if (fault === 'missing upload fragment') {
         const upload = assert.rejects(relay.putStream(Readable.from([randomBytes(88 * 1024)]), remote, 3000), /ssh_relay_exited|ssh_connection_closed/)
         await Promise.race([droppedUploadFrame, upload])
+        assert.equal(dropped, true)
+        // Native Windows reuses the recent fput ACK for 30 seconds. Expire
+        // that cache so the next ping actually exposes the missing sequence.
+        if (process.platform === 'win32') {
+          await relay.check()
+          assert.equal(writesAfterDrop, 0)
+          const expired = performance.now() + 60_000
+          t.mock.method(performance, 'now', () => expired)
+        }
         await Promise.all([upload, assert.rejects(relay.check(), /ssh_relay_exited|ssh_connection_closed/)])
+        assert.equal(writesAfterDrop, 1)
+        assert.equal(relay.isClosed(), true)
         assert.equal(existsSync(join(tmp, 'remote.bin')), false)
       } else {
         await assert.rejects(relay.putStream(Readable.from([Buffer.from('upload')]), remote, 400),

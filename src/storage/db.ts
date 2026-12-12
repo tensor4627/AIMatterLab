@@ -44,7 +44,7 @@ function normalizeSettings(raw: Partial<PluginSettings>, fallback: PluginSetting
 }
 
 export function resolveDefaultDataDir(): string {
-  return process.env.AIMLAB_DATA_DIR?.trim() || join(homedir(), '.dsh', 'plugin-data', 'aimatterlab')
+  return process.env.AIMLAB_DATA_DIR?.trim() || join(homedir(), '.aimatterlab-full', 'science')
 }
 
 import { isActiveJobStatus, jobSortTier, sortJobsForPanel } from '../shared/job-sort.ts'

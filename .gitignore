@@ -7,3 +7,5 @@ release/
 *.db-wal
 *.db-shm
 .aimatterlab/
+.build/
+artifacts/

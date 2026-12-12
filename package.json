@@ -2,7 +2,7 @@
   "name": "aimatterlab",
   "version": "0.1.15",
   "private": true,
-  "description": "AIMatterLab: Scientific workflow authoring, concrete-form parameter review, SSH multiplexing, and cluster job orchestration plugin for DeepSeek Harness",
+  "description": "AIMatterLab scientific workflow desktop and integrated tools",
   "license": "MIT",
   "type": "module",
   "main": "./dist/host/index.js",
@@ -29,7 +29,10 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-ui-slots"
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar"
       ]
     }
   },
@@ -37,7 +40,11 @@
     "@types/node": "^24.0.0",
     "@xterm/addon-fit": "0.10.0",
     "@xterm/xterm": "5.5.0",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "electron": "44.5.1",
+    "electron-builder": "26.15.3",
+    "playwright": "1.65.0",
+    "sharp": "0.35.5"
   },
   "optionalDependencies": {
     "@lydell/node-pty": "1.2.0-beta.14"
@@ -46,6 +53,12 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "build": "tsc -p tsconfig.build.json && node tools/build-client.mjs",
     "test": "node --test \"tests/**/*.test.ts\"",
-    "pack:release": "node tools/pack-release.mjs"
+    "pack:release": "node tools/pack-release.mjs",
+    "install:runtime": "pnpm --dir runtime install --frozen-lockfile",
+    "stage": "pnpm run build && node tools/stage-runtime.mjs",
+    "desktop": "pnpm run stage && electron desktop/main.cjs",
+    "package:dir": "pnpm run stage && node tools/package-desktop.mjs --dir",
+    "package:win": "pnpm run stage && node tools/package-desktop.mjs",
+    "test:desktop": "node tools/smoke-desktop.mjs"
   }
 }

@@ -1,0 +1,2 @@
+# Keep the upstream Node license byte-for-byte, including its original indentation.
+runtime/node-LICENSE.txt -text -whitespace
