@@ -1,7 +1,7 @@
 // node tools/smoke-installed-update.mjs --dir <win-unpacked> [--live]
 // Simulate the NSIS marker only in a disposable copy. No download or installation.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util'
 import { _electron as electron } from 'playwright'
 import { setupName, updateFeed, verifyUpdateConfig } from './update-artifacts.mjs'
 import { verifyPackage } from './verify-package.mjs'
+import host from '../desktop/host.cjs'
 
 const { values: { dir, live } } = parseArgs({ options: { dir: { type: 'string' }, live: { type: 'boolean' } } })
 assert.ok(dir && process.platform === 'win32' && process.arch === 'x64', 'Expected --dir <win-unpacked> on Windows x64')
@@ -33,6 +34,34 @@ function isolatedEnvironment() {
   return {
     ...env, PATH, USERPROFILE: home, HOME: home, APPDATA: join(home, 'roaming'), LOCALAPPDATA: join(home, 'local'),
     TEMP: home, TMP: home, AIMATTERLAB_SMOKE: '1', AIMATTERLAB_USER_DATA: join(home, 'data'),
+  }
+}
+
+// Distinguish a packaged CLI failure from Electron routing or renderer failure.
+// Only diagnostic categories and module identifiers leave the temporary home.
+async function diagnoseHost(env) {
+  const profile = join(home, 'diagnostic')
+  const { executable, args, options } = host.hostOptions(join(copy, 'resources/runtime'), profile, env)
+  mkdirSync(options.cwd, { recursive: true })
+  const child = spawn(executable, args, { ...options, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
+  const service = host.supervise(child)
+  let logs = ''
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on('data', chunk => { logs = (logs + chunk).slice(-16384) })
+  }
+  try {
+    const address = await service.ready
+    const response = await fetch(address, { redirect: 'manual', signal: AbortSignal.timeout(10000) })
+    console.log('Isolated CLI started, HTTP status', response.status)
+    await response.body?.cancel()
+  } catch {
+    const categories = logs.match(/\b(?:ERR_[A-Z_]+|EPIPE|ENOENT|EPERM|EACCES|EADDRINUSE|MODULE_NOT_FOUND|SyntaxError|TypeError|ReferenceError|RangeError|SQLITE_[A-Z_]+)\b/g)
+    const modules = [...logs.matchAll(/(?:package|module) ['"]([@a-z0-9_./-]+)['"]/gi)]
+      .map(m => m[1]).filter(name => !name.startsWith('/'))
+    const frames = [...logs.matchAll(/([a-z0-9._-]+\.[cm]?js:\d+:\d+)/gi)].map(m => m[1]).slice(0, 6)
+    console.log('Isolated CLI failed', { code: child.exitCode, signal: child.signalCode, categories, modules, frames })
+  } finally {
+    await service.stop()
   }
 }
 
@@ -89,8 +118,22 @@ async function check(app, page, env) {
     cache: join(env.LOCALAPPDATA, 'aimatterlab-full-updater'), signed: actual.signed,
     updater: '6.8.9', url: updateFeed(version).url,
   })
-  await page.waitForURL(url => url.protocol === 'http:' && url.hostname === '127.0.0.1', { timeout: 120000 })
-  await page.locator('.aml-home h1').waitFor({ timeout: 45000 })
+  const win = await app.browserWindow(page)
+  await win.evaluate(w => w.webContents.setBackgroundThrottling(false))
+  try {
+    await page.waitForURL(url => (url.protocol === 'http:' && url.hostname === '127.0.0.1') ||
+      (url.protocol === 'file:' && /^#(startup|science|renderer|lost)$/.test(url.hash)),
+      { waitUntil: 'commit', timeout: 165000 })
+    const current = new URL(page.url())
+    assert.equal(current.protocol, 'http:', 'Unexpected app status ' + current.hash)
+    assert.equal(current.hostname, '127.0.0.1')
+    await page.locator('.aml-home h1').waitFor({ timeout: 45000 })
+  } catch (error) {
+    const current = new URL(page.url())
+    console.log('Desktop navigation', current.protocol, current.protocol === 'file:' ? current.hash : '')
+    await diagnoseHost(env)
+    throw error
+  }
   const initial = await page.evaluate(() => window.aimatterlabUpdates.getState())
   assert.equal(initial.manualOnly, false)
   assert.equal(initial.phase, 'idle')

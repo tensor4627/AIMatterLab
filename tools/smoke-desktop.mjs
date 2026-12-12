@@ -89,7 +89,7 @@ async function visit(restart, extension) {
     page.on('pageerror', error => errors.push(error.name))
     page.setDefaultTimeout(15000)
     await page.waitForURL(url => url.protocol === 'http:' ||
-      (url.protocol === 'file:' && /^#(startup|science|renderer|lost)$/.test(url.hash)), { timeout: 120000 })
+      (url.protocol === 'file:' && /^#(startup|science|renderer|lost)$/.test(url.hash)), { waitUntil: 'commit', timeout: 165000 })
     const url = new URL(page.url())
     assert.equal(url.protocol, 'http:', 'Desktop launch failed ' + url.hash)
     assert.equal(url.hostname, '127.0.0.1')
