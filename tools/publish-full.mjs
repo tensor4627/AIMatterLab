@@ -63,9 +63,15 @@ export async function inspectCandidate({ dir, version, commit, plugin }) {
     block.sizes.reduce((total, size) => total + size, 0) === files[0].size, 'Invalid installer blockmap')
   const tag = 'dsh-full-v' + version
   const stamp = createHash('sha256').update(JSON.stringify([commit, plugin, files.map(f => f.digest)])).digest('hex')
+  // Only include the matching desktop notes from the trusted base checkout.
+  // A plugin release can share a number with a different Full release.
+  const notes = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8')
+    .replaceAll('\r\n', '\n').split(/^## /m).find(entry => entry.startsWith(version + ' 桌面版 '))
+    ?.split('\n').slice(1).join('\n').trim()
   const body = [
     'AIMatterLab Full ' + version + ' · Windows x64',
     '科学计算插件来源为 [' + plugin + '](' + github + '/tree/' + plugin + ')，已集成到桌面程序中。',
+    ...(notes ? ['### 本版变化', notes, '### 下载和更新'] : []),
     '**本版未进行 Windows 代码签名。** 下载后可在 PowerShell 中使用 ' +
       '`Get-FileHash -Algorithm SHA256 -LiteralPath <文件路径>`，核对同名 `.sha256` 文件中的摘要。',
     '首次安装或从 0.1.16 升级，请手动下载并运行 `' + exe + '`。' +

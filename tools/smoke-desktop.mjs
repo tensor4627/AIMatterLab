@@ -50,6 +50,32 @@ async function capture(page, name) {
   await writeFile(join(evidence, name + '.png'), Buffer.from(bytes, 'base64'))
 }
 
+export async function waitForScienceMode(page, enabled) {
+  // Neither the loading state nor a failed initial read counts as a saved choice.
+  const state = enabled ? 'enabled' : 'off'
+  await page.locator('.aml-mode-pill:enabled[data-state="' + state + '"][aria-pressed="' + enabled + '"]').waitFor()
+}
+
+async function verifyScienceSwitch(page) {
+  const change = async enabled => {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/aimlab/mode' && r.request().method() === 'POST'),
+      page.locator('.aml-mode-pill').click(),
+    ])
+    assert.equal(response.status(), 200)
+    const saved = response.request().postDataJSON()
+    assert.ok(typeof saved.sessionId === 'string' && saved.sessionId)
+    assert.equal(saved.enabled, enabled)
+    assert.deepEqual(await response.json(), { enabled })
+    await waitForScienceMode(page, enabled)
+    return saved.sessionId
+  }
+  const sessionId = await change(false)
+  await page.reload()
+  await waitForScienceMode(page, false)
+  assert.equal(await change(true), sessionId, 'Expected the same session after reloading')
+}
+
 async function visit(restart, extension) {
   step = restart ? 'restart' : 'first launch'
   const app = await electron.launch({
@@ -93,6 +119,8 @@ async function visit(restart, extension) {
       assert.deepEqual(errors, [], 'Uncaught renderer errors')
       return
     }
+    step = 'science enabled on a fresh session'
+    await waitForScienceMode(page, true)
     if (restart) {
       step = 'persisted settings'
       await hero.getByRole('button', { name: /科学计算设置|Scientific computing/ }).click()
@@ -100,10 +128,10 @@ async function visit(restart, extension) {
       console.log('PASS · persisted science settings after process restart')
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
-      step = 'session controls'
-      await page.locator('.aml-mode-pill').click()
-      await page.locator('.aml-mode-pill[aria-pressed="true"]').waitFor()
-      console.log('PASS · scientific mode switch')
+      step = 'persisted session opt-out and re-enable'
+      await verifyScienceSwitch(page)
+      assert.deepEqual(errors, [], 'Uncaught renderer errors')
+      console.log('PASS · science defaults on, stays off after reload and re-enables in the same session')
       return
     }
     await capture(page, 'home')

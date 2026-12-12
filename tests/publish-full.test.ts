@@ -74,6 +74,7 @@ function mockGitHub() {
         assert.equal(data.target_commitish, 'main')
         assert.equal(data.tag_name, tag)
         assert.ok(data.body.includes(plugin) && data.body.includes('未进行 Windows 代码签名'))
+        assert.ok(data.body.includes('### 本版变化') && !data.body.includes('0.1.18 桌面版'))
         release = { ...data, assets: [], id: 44 }
         return Response.json(release)
       }

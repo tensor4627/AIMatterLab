@@ -14,7 +14,7 @@ const launch = origin + '/?token=local_test-123'
 test('desktop launches only the pinned CLI with a private science and host profile', () => {
   const { executable, args, options } = hostOptions(runtime, userData, {
     Path: 'shell-path', DSH_HOME: 'original', dsh_agents_home: 'original', DSH_PRIMARY_RUNTIME: 'original',
-    AIMLAB_DATA_DIR: 'original', AIMATTERLAB_USER_DATA: 'ignored', NODE_OPTIONS: '--inspect',
+    AIMLAB_DEFAULT_MODE: '0', AIMLAB_DATA_DIR: 'original', AIMATTERLAB_USER_DATA: 'ignored', NODE_OPTIONS: '--inspect',
     ELECTRON_RUN_AS_NODE: '1', NODE_PATH: 'external', DEEPSEEK_API_KEY: 'fake-provider',
   })
   assert.equal(executable, join(runtime, 'node.exe'))
@@ -28,7 +28,7 @@ test('desktop launches only the pinned CLI with a private science and host profi
   assert.deepEqual(options.env, {
     Path: 'shell-path', DEEPSEEK_API_KEY: 'fake-provider', DSH_TELEMETRY_DISABLED: '1',
     DSH_HOME: join(userData, 'harness'), DSH_AGENTS_HOME: join(userData, 'agents'),
-    AIMLAB_DATA_DIR: join(userData, 'science'),
+    AIMLAB_DATA_DIR: join(userData, 'science'), AIMLAB_DEFAULT_MODE: '1',
   })
 })
 

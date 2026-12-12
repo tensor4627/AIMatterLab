@@ -54,6 +54,7 @@ export class StateDatabase {
   readonly dataDir: string
   readonly dbPath: string
   readonly db: DatabaseSync
+  private readonly defaultSessionMode = process.env.AIMLAB_DEFAULT_MODE === '1'
 
   constructor(dataDir = resolveDefaultDataDir()) {
     this.dataDir = dataDir
@@ -180,17 +181,26 @@ export class StateDatabase {
     return res.changes > 0
   }
 
+  // Full enables science for an unset session. The independent plugin stays
+  // opt-in. The composer and the first prompt read the very same decision.
   getSessionMode(sessionId: string): boolean {
-    return this.db.prepare('SELECT enabled FROM session_modes WHERE session_id = ?').get(sessionId)?.enabled === 1
+    if (!sessionId) return false
+    const row = this.db.prepare('SELECT enabled FROM session_modes WHERE session_id = ?').get(sessionId)
+    return row ? row.enabled === 1 : this.defaultSessionMode
   }
 
   setSessionMode(sessionId: string, enabled: boolean): boolean {
-    const result = enabled
-      ? this.db.prepare(`
-          INSERT INTO session_modes (session_id, enabled) VALUES (?, 1)
-          ON CONFLICT(session_id) DO UPDATE SET enabled = 1 WHERE session_modes.enabled = 0
-        `).run(sessionId)
-      : this.db.prepare('DELETE FROM session_modes WHERE session_id = ? AND enabled = 1').run(sessionId)
+    const value = Number(enabled)
+    // Do not create a record or emit a change when the default already
+    // applies. Remember explicit opt-outs, even across a desktop restart.
+    const result = enabled === this.defaultSessionMode
+      ? this.db.prepare('UPDATE session_modes SET enabled = ? WHERE session_id = ? AND enabled != ?')
+          .run(value, sessionId, value)
+      : this.db.prepare(`
+          INSERT INTO session_modes (session_id, enabled) VALUES (?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled
+          WHERE session_modes.enabled != excluded.enabled
+        `).run(sessionId, value)
     return result.changes > 0
   }
 

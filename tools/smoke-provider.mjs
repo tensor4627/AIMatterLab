@@ -4,7 +4,7 @@ import { readFile, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative, sep } from 'node:path'
 import { once } from 'node:events'
-import { runDesktopSmoke } from './smoke-desktop.mjs'
+import { runDesktopSmoke, waitForScienceMode } from './smoke-desktop.mjs'
 
 const model = 'lab-offline'
 const responseText = 'Local provider verification complete'
@@ -77,8 +77,8 @@ async function checkParameterSync({ page, flow, workflow, screenshot }) {
 }
 
 export async function runProviderSmoke(onWorkflow, beforeProvider) {
-  const observed = { issued: false, returned: false, guidance: false, identity: false, debugBanner: false }
-  const tools = new Set()
+  const observed = { issued: false, returned: false, debugBanner: false }
+  let firstTurn
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
       response.writeHead(404).end()
@@ -91,10 +91,16 @@ export async function runProviderSmoke(onWorkflow, beforeProvider) {
       response.writeHead(400).end()
       return
     }
-    for (const tool of body.tools ?? []) tools.add(tool.function?.name)
     const prompt = JSON.stringify(body.messages)
-    observed.identity ||= prompt.includes('You are AIMatterLab, a scientific computing and coding assistant')
-    observed.guidance ||= prompt.includes('仅适用于本会话的计算任务')
+    // The native session-title request has no tools. Check the first actual
+    // agent call, before a tool result can introduce any scientific context.
+    if (!firstTurn && body.tools?.length) {
+      firstTurn = {
+        tools: new Set(body.tools.map(tool => tool.function?.name)),
+        identity: prompt.includes('You are AIMatterLab, a scientific computing and coding assistant'),
+        guidance: prompt.includes('仅适用于本会话的计算任务'),
+      }
+    }
     observed.debugBanner ||= prompt.includes('DeepSeek Harness implementation checkout')
     observed.returned ||= body.messages.some(m => m.role === 'tool' && JSON.stringify(m.content).includes('offline-demo'))
     const issue = !observed.issued && body.tools?.some(t => t.function?.name === 'aimlab_workflow')
@@ -119,6 +125,10 @@ export async function runProviderSmoke(onWorkflow, beforeProvider) {
     }
   })
   async function testProvider({ page, dialog, hero, phase, screenshot }) {
+    let modeWrites = 0
+    page.on('request', request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname === '/aimlab/mode') modeWrites++
+    })
     await beforeProvider?.(page)
     phase('create loopback provider')
     await hero.getByRole('button', { name: /模型设置|Model settings/ }).click()
@@ -136,8 +146,7 @@ export async function runProviderSmoke(onWorkflow, beforeProvider) {
     await dialog.waitFor({ state: 'hidden' })
 
     phase('choose offline model')
-    await page.locator('.aml-mode-pill').click()
-    await page.locator('.aml-mode-pill[aria-pressed="true"]').waitFor()
+    await waitForScienceMode(page, true)
     const card = page.locator('[data-composer-card]')
     if (!await card.getByText(model, { exact: true }).isVisible()) {
       await card.getByText(/请选择模型|Select model|Choose model/).click()
@@ -152,15 +161,17 @@ export async function runProviderSmoke(onWorkflow, beforeProvider) {
     await page.getByText(responseText).first().waitFor({ timeout: 30000 })
     await screenshot(onWorkflow ? 'session' : 'provider-session')
     console.log('PASS · native custom provider, loopback request and rendered response')
-    phase('scientific tools and prompt')
+    phase('first agent request with science on by default')
+    assert.equal(modeWrites, 0, 'Science must work without turning on the session switch')
+    assert.ok(firstTurn, 'No tool-enabled agent request')
     for (const name of ['aimlab_workflow', 'aimlab_job', 'aimlab_ssh']) {
-      assert.ok(tools.has(name), 'Missing tool ' + name)
+      assert.ok(firstTurn.tools.has(name), 'Missing tool ' + name)
     }
-    assert.ok(observed.identity, 'Native preset did not identify the assistant')
-    assert.ok(observed.guidance, 'Missing session science guidance')
+    assert.ok(firstTurn.identity, 'Native preset did not identify the assistant')
+    assert.ok(firstTurn.guidance, 'Missing session science guidance')
     assert.ok(!observed.debugBanner, 'Development instructions present in a release session')
     assert.ok(observed.returned, 'No workflow returned to the provider')
-    console.log('PASS · native preset, scientific context and tool result')
+    console.log('PASS · first agent request includes science guidance and tools without a mode change')
 
     phase('workflow tab')
     await page.getByRole('tab', { name: '流程', exact: true }).click()

@@ -27,6 +27,7 @@ function hostOptions(runtime, userData, inherited = process.env) {
         DSH_HOME: path.join(userData, 'harness'),
         DSH_AGENTS_HOME: path.join(userData, 'agents'),
         AIMLAB_DATA_DIR: path.join(userData, 'science'),
+        AIMLAB_DEFAULT_MODE: '1',
         DSH_TELEMETRY_DISABLED: '1',
       },
     },
