@@ -2,6 +2,7 @@ import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_pro
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, createReadStream, createWriteStream, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, posix } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type {
   AimlabEvent,
@@ -879,9 +880,18 @@ export class SshManager {
         tarProc.on('error', reject)
         tarProc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`tar failed (${code}): ${tarErr}`))))
       })
+      // Node drains an unread child stdout on exit. Attach a bounded pipe now,
+      // before the relay awaits fput, even for archives that fit in one write.
+      const archive = new PassThrough({ highWaterMark: 64 * 1024 })
+      let produced = 0
+      tarProc.stdout.on('data', (chunk: Buffer) => { produced += chunk.byteLength })
+      const ready = Promise.all([tarExit, pipeline(tarProc.stdout, archive)]).then(() => {
+        checkConnection()
+        return produced
+      })
       let finalized = false
       try {
-        const streamed = await relay.putStream(tarProc.stdout, remoteTmp, 600_000, tarExit, relayProgress(opts, undefined, true))
+        const streamed = await relay.putStream(archive, remoteTmp, 600_000, ready, relayProgress(opts, undefined, true))
         checkConnection()
         const extracted = await relay.exec(finalize, 120_000)
         if (extracted.exitCode !== 0) throw new Error(`Remote tar validation or extract failed: ${extracted.stderr || extracted.stdout}`)
@@ -889,8 +899,9 @@ export class SshManager {
         finalized = true
         return { ok: true, bytes: streamed.bytes, method: 'relay-native-tar' }
       } finally {
+        archive.destroy()
         if (tarProc.exitCode === null && tarProc.signalCode === null) tarProc.kill()
-        await tarExit.catch(() => {})
+        await Promise.allSettled([ready, tarExit])
         if (!finalized && isCurrent()) await relay.exec(cleanup, 10_000).catch(() => {})
       }
     })

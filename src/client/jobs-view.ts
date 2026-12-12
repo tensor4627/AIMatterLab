@@ -256,12 +256,12 @@ export function JobsView({ ctx, sessionId }: JobsViewProps) {
   const handleAskAgentDiagnose = async (job: JobRecord, node?: JobNodeState | null) => {
     if (job.status === 'partial_failed' && node?.status !== 'failed') node = job.nodes.find((n) => n.status === 'failed')
     const target = node ? `节点「${node.label}」` : `作业「${job.title}」`
-    const sent = await sendPromptToSession(
+    const issue = await sendPromptToSession(
       ctx,
       sessionId,
       `请诊断修复异常作业 ${job.id}（${target}，状态=${job.status}，资源=${job.resourceId}）。\n异常摘要：${node?.errorSummary || job.errorSummary || '请先调用 aimlab_job(action="inspect", jobId="' + job.id + '") 查看日志与产物。'}`,
     )
-    setNotice(sent ? '已将异常诊断请求发送至当前会话 Agent' : '请在下方对话栏向 Agent 描述此作业异常')
+    setNotice(issue ?? '已将异常诊断请求发送至当前会话 Agent')
   }
 
   const dagGraphData = React.useMemo(() => {

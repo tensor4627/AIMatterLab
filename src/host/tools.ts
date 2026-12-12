@@ -3,7 +3,7 @@ import { normalizeSlurmOptions } from '../shared/slurm.ts'
 import type { AimlabEvent, ResourceRecord, ToolEnvBinding, ToolTemplate } from '../shared/types.ts'
 import type { SshManager } from '../ssh/transport.ts'
 import type { UpsertWorkflowInput, WorkflowService } from '../workflows/service.ts'
-import { resolveHostService, type DshAgentLike, type DshPluginContext, type DshToolDefinition } from './dsh-types.ts'
+import { resolveHostService, type DshAgentLike, type DshPluginContext, type DshToolDefinition, type IsSessionEnabled } from './dsh-types.ts'
 import { optionalString, submitJobInput } from './inputs.ts'
 import { getAllSkillList, saveUserSkill, type SavedSkillKind } from './skill-provider.ts'
 
@@ -23,15 +23,9 @@ export interface HostServicesAccessor {
   readonly emit: (ev: AimlabEvent) => void
 }
 
-function resolveSessionContext(ctx: DshPluginContext, agentRaw: unknown): {
-  readonly sessionId: string
-  readonly workspaceRoot: string
-} {
-  const agent = agentRaw as DshAgentLike | undefined
-  const wd = resolveHostService(ctx, 'workingDirectory')
-  const cwd = (agent?.session && wd?.get(agent.session)) || agent?.session?.header?.cwd || process.cwd()
-  const sessionId = agent?.session?.id || 'default-session'
-  return { sessionId, workspaceRoot: cwd }
+interface AgentServices extends HostServicesAccessor {
+  readonly isEnabled: IsSessionEnabled
+  readonly skillsChanged: () => void
 }
 
 function bindTool(resource: ResourceRecord, toolId: string, args: Record<string, unknown>, note?: string) {
@@ -59,9 +53,15 @@ function toJsonSafe<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
-export function registerAimlabTools(ctx: DshPluginContext, services: HostServicesAccessor): () => void {
+export function registerAimlabTools(ctx: DshPluginContext, services: AgentServices): () => void {
   const tools = resolveHostService(ctx, 'tools')
   if (!tools) return () => {}
+
+  // A tool may already have been admitted before a user switched off the session.
+  const requireSession = (agent?: DshAgentLike) => {
+    if (!agent?.session || !services.isEnabled(agent)) throw new Error('当前会话未启用 AIMatterLab')
+    return agent.session
+  }
 
   const defs: DshToolDefinition[] = [
     {
@@ -104,7 +104,9 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
       },
       async execute(rawArgs, exec) {
         const args = (rawArgs ?? {}) as Record<string, unknown>
-        const { sessionId, workspaceRoot } = resolveSessionContext(ctx, exec.agent)
+        const session = requireSession(exec.agent)
+        const sessionId = session.id
+        const workspaceRoot = resolveHostService(ctx, 'workingDirectory')?.get(session) || session.header?.cwd || process.cwd()
         const wfSvc = services.workflows()
         const action = String(args.action || 'get')
 
@@ -192,7 +194,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
       },
       async execute(rawArgs, exec) {
         const args = (rawArgs ?? {}) as Record<string, unknown>
-        const { sessionId } = resolveSessionContext(ctx, exec.agent)
+        const sessionId = requireSession(exec.agent).id
         const jobSvc = services.jobs()
         const action = String(args.action || 'list')
 
@@ -269,7 +271,8 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
         const a = (args as { action?: string })?.action
         return a === 'status' || a === 'probe'
       },
-      async execute(rawArgs) {
+      async execute(rawArgs, exec) {
+        requireSession(exec.agent)
         const args = (rawArgs ?? {}) as Record<string, unknown>
         const sshMgr = services.ssh()
         const action = String(args.action || 'status')
@@ -337,6 +340,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           }
           const nextDefaults = Object.keys(defaults).length ? { ...target.schedulerDefaults, ...defaults } : target.schedulerDefaults
           const savedSkill = saveUserSkill({ name: skillName, description, content, kind })
+          services.skillsChanged()
           const nextToolEnvs = toolId && (typeof args.executable === 'string' || typeof args.envActivate === 'string')
             ? bindTool(target, toolId, args, `Skill: ${savedSkill.name}`)
             : target.toolEnvs
@@ -385,7 +389,19 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
     },
   ]
 
-  const disposers = defs.map((def) => tools.register(def))
+  // Newer DSH views resolve sources by agent scope. Earlier versions select
+  // conditional registrations once per model step via tools.resolve().
+  if (tools.include) {
+    const byName = new Map(defs.map((def) => [def.name, def]))
+    return tools.include({
+      get(name, scope) {
+        const def = byName.get(name)
+        return def && services.isEnabled(scope) ? def : undefined
+      },
+      getAll: (scope) => services.isEnabled(scope) ? defs : [],
+    })
+  }
+  const disposers = defs.map((def) => tools.register(def, { when: ({ agent }) => services.isEnabled(agent) }))
   return () => {
     for (const d of disposers) {
       try { d() } catch {}

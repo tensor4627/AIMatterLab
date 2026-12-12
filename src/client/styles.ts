@@ -1224,6 +1224,14 @@ body[data-ds-dark-theme] :is(.aml-dag-node, .aml-dag-mini-node) {
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
+.aml-mode-pill[data-state="unknown"] {
+  --aml-mode-bg: color-mix(in srgb, var(--aml-muted) 20%, var(--aml-card));
+  --aml-mode-fg: var(--aml-text);
+  --aml-mode-border: var(--aml-muted);
+  border-style: dashed;
+}
+.aml-mode-pill[data-state="unknown"]::after { content: "?"; }
+.aml-mode-pill[data-state="unknown"][aria-busy="true"]::after { content: "…"; }
 .aml-mode-pill:is([data-state="enabled"], [data-state="completed"]) {
   --aml-mode-bg: #2457d5;
   --aml-mode-fg: #fff;

@@ -229,6 +229,11 @@ export function registerAimlabHttpApi(ctx: DshPluginContext, deps: HttpRuntimeDe
         deps.emit({ type: 'workflow.updated', workflow: out.workflow })
         return out
       },
+      '/aimlab/workflows/annotation-sent': (body) => {
+        const workflow = deps.workflows().markAnnotationSent(String(body.workflowId || ''), String(body.annotationId || ''))
+        deps.emit({ type: 'workflow.updated', workflow })
+        return { workflow }
+      },
       '/aimlab/jobs/submit': async (body) => {
         const job = await deps.jobs().submitJob(submitJobInput(String(body.sessionId || 'default-session'), body))
         return { job }

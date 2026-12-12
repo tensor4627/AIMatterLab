@@ -2,6 +2,12 @@
 
 All notable user-visible changes for the AIMatterLab DeepSeek Harness (DSH) plugin (`dsh-plugin` branch) are documented here.
 
+## [0.1.17] - 2026-12-12 (AIMatterLab-dsh)
+
+- 修复原生 Windows SSH 中继上传目录时偶发的空归档和 `gzip: unexpected end of file`。插件现在会立即接收本地打包输出，并在远端确认提交文件前核对字节数。传输继续复用已登录的 SSH 连接。
+- 修复 AIMatterLab 关闭后工具和手册仍进入模型请求的问题。白底表示当前会话已关闭，灰底虚线框表示开关状态尚未确认。关闭后保留对话历史和后台作业。
+- 会话关闭或开关状态无法确认时，批注只保存，作业诊断请求不会发往对话。启用后，批注收到发送确认才标记为已发送。
+
 ## [0.1.16] - 2026-12-12 (AIMatterLab-dsh)
 
 - 流程图恢复纯色底，浅色主题下为白底，选中节点显示蓝框。运行时绿色水位升至一半并轻微起伏，完成后填满绿色，失败或状态未知时显示红底。半满只表示正在运行，开启「减少动态效果」后水位静止。

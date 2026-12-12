@@ -6,7 +6,7 @@
 
 | 成立条件 | 反例与约束 | 回归入口 |
 | --- | --- | --- |
-| 用户和项目指令由 DSH 加载，插件只添加一份任务上下文 | 两份完整指令互相覆盖。宿主优先选 `context`，缺失时才选 `section`。无会话或关闭时返回空文本。发布文件列表不含仓库的 `AGENTS.md` | session-mode、host-api-and-tools、打包清单 |
+| 插件只在启用的会话中向 Agent 提供能力 | 无会话或关闭时无新增指引、手册或工具声明。已缓存的手册与工具在读取和执行前复查开关。关闭后批注只保存，诊断不发送。用户和项目指令由 DSH 加载，包内不含仓库的 `AGENTS.md` | session-mode、host-api-and-tools、client-state-regressions、打包清单 |
 | 模式按会话持久化，写入与消息受宿主准入约束 | 委托访问不能读取模式和会话摘要，模式事件只发给所有者。无连接服务时不挂载路由。未知路径不会触发请求体处理 | session-mode、host-api-and-tools |
 | 关闭模式不会停掉计算。底栏只汇总当前会话的流程作业 | 全局失败曾影响无关会话。先筛会话、流程及作业类型，再依次检查未处理异常、执行、等待和完成。取消中不显示运行灯 | composer-pill-state、host-api-and-tools |
 | 页面显示当前会话和当前尝试的最新观测 | 慢返回的旧快照会恢复已删除作业。快照和事件用序号合并，重新连接重新取快照。请求按会话、节点和尝试隔离 | client-state-regressions、host-api-and-tools |
@@ -47,7 +47,7 @@
 | 重连或改目标不会让旧请求落到新设备 | 排队命令曾可能跨越重连。绑定连接版本、配置和中继实例，执行前复核。更换目标和删除资源前后检查活动作业、未定回执及待停止请求 | ssh-transport-regressions、host-api-and-tools |
 | 观测频率以资源为单位 | 同资源节点批量查询。定时巡检不重叠，失败退避不缩短用户间隔。断线保留最后观测。恢复独立分支时只要求该节点和所需产物来源在线 | job-submission、cross-resource-transfer |
 | 慢探测不会清空已获取的队列 | 先发布基础结果，按需执行环境探测。分项计时，缺少结束标记视为不完整，警告注明阶段和旧数据。无固定行数截断。并发请求共享基础查询 | cluster-probe、host-api-and-tools |
-| 数据完整后才使用 | 中继按资源串行传输，单文件检查偏移和摘要，目录等待打包进程成功、归档验证后才解包。跨资源经本机暂存，失败不提交下游。同资源下游先检查并链接产物 | ssh-and-scripts、ssh-transport-regressions、cross-resource-transfer |
+| 数据完整后才使用 | 单文件检查偏移和摘要。即使远端确认晚于本地打包进程退出，中继也须完整保留归档。空归档或字节数不符时不发送 `fend`，允许零字节普通文件。跨资源经本机暂存，失败不提交下游 | ssh-and-scripts、transfer-progress、ssh-transport-regressions、cross-resource-transfer |
 
 ## 适用边界
 

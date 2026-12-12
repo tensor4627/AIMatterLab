@@ -40,7 +40,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
       for (const upload of uploads) upload.abort(err)
       for (const download of downloads.values()) download.fail(err)
     },
-    async putStream(source: Readable, remotePath: string, timeoutMs = 600_000, beforeCommit?: Promise<void>,
+    async putStream(source: Readable, remotePath: string, timeoutMs = 600_000, beforeCommit?: Promise<number | void>,
       onProgress?: RelayProgress,
       target?: { readonly sourceName: string; readonly check?: () => void }) {
       const id = nextId()
@@ -96,7 +96,12 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
             onProgress?.(bytes)
           }
         }
-        if (beforeCommit) await wait(beforeCommit)
+        // The wire hash alone cannot detect data lost before the first fdata.
+        // Even a tar.gz of an empty directory has a nonzero length.
+        const produced = beforeCommit && await wait(beforeCommit)
+        if (produced !== undefined && (!produced || produced !== bytes)) {
+          throw new Error(`本地 tar 归档长度异常，生成 ${produced} 字节，远端确认 ${bytes} 字节。已中止上传。`)
+        }
         target?.check?.()
         signal.throwIfAborted()
         onProgress?.(bytes, undefined, true)

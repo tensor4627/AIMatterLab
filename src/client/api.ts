@@ -308,9 +308,10 @@ export function subscribeComposerEvents(listener: (event: ComposerEvent) => void
 }
 
 export async function requestComposerMode(sessionId: string, signal: AbortSignal, enabled?: boolean): Promise<boolean> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)])
   const result = enabled === undefined
-    ? await apiFetch<{ enabled?: unknown }>(`/aimlab/mode?sessionId=${encodeURIComponent(sessionId)}`, { signal })
-    : await apiPost<{ enabled?: unknown }>('/aimlab/mode', { sessionId, enabled }, signal)
+    ? await apiFetch<{ enabled?: unknown }>(`/aimlab/mode?sessionId=${encodeURIComponent(sessionId)}`, { signal: deadline, cache: 'no-store' })
+    : await apiPost<{ enabled?: unknown }>('/aimlab/mode', { sessionId, enabled }, deadline)
   if (typeof result?.enabled !== 'boolean') throw new Error('Invalid AIMatterLab mode response')
   return result.enabled
 }
@@ -438,7 +439,10 @@ export const clientApi = {
     paramKey?: string
     text: string
     status?: 'open' | 'sent' | 'resolved'
-  }) => apiPost<{ workflow: WorkflowRecord }>('/aimlab/workflows/annotate', payload),
+  }) => apiPost<{ workflow: WorkflowRecord; annotation: { id: string } }>('/aimlab/workflows/annotate', payload),
+
+  markAnnotationSent: (workflowId: string, annotationId: string) =>
+    apiPost<{ workflow: WorkflowRecord }>('/aimlab/workflows/annotation-sent', { workflowId, annotationId }),
 
   submitJob: (payload: Record<string, unknown>) =>
     apiPost<{ job: JobRecord }>('/aimlab/jobs/submit', payload),
@@ -554,21 +558,33 @@ export const clientApi = {
   },
 }
 
+// Check the destination session just before dispatch. A concurrent switch off
+// overrides an older GET response. Never retry a possibly delivered message.
 export async function sendPromptToSession(
   ctx: ClientContext,
   sessionId: string | undefined,
   text: string,
-): Promise<boolean> {
-  if (!sessionId || !ctx.sessions?.scope) return false
+): Promise<string | null> {
+  if (!sessionId) return '未找到当前会话，未发送给 Agent。'
+  const controller = new AbortController()
+  const unsubscribe = subscribeComposerEvents((event) => {
+    if (event.type === 'mode.updated' && event.sessionId === sessionId && !event.enabled) controller.abort()
+  })
+  const disabled = '未发送给 Agent。请先在当前会话的对话栏启用 AIMatterLab。'
   try {
-    const scope = ctx.sessions.scope(sessionId)
-    const conv = scope?.get?.<{ send?: (msg: string) => Promise<void> }>('conversation')
-    if (conv && typeof conv.send === 'function') {
-      await conv.send(text)
-      return true
-    }
+    if (!await requestComposerMode(sessionId, controller.signal) || controller.signal.aborted) return disabled
   } catch {
-    return false
+    return controller.signal.aborted ? disabled : '无法确认 AIMatterLab 是否已启用，未发送给 Agent。请在对话栏检查模式。'
+  } finally {
+    unsubscribe()
   }
-  return false
+  try {
+    const scope = ctx.sessions?.scope?.(sessionId)
+    const conv = scope?.get?.<{ send?: (msg: string) => Promise<void> }>('conversation')
+    if (typeof conv?.send !== 'function') return '当前会话无法自动发送，请在对话栏告知 Agent。'
+    await conv.send(text)
+    return null
+  } catch {
+    return '未能确认 Agent 是否收到消息，请先检查当前会话。'
+  }
 }

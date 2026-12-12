@@ -74,12 +74,15 @@
 - **登录和保活** 同一宿主进程内，原生 Relay 按已配置的直连地址或首跳跳板机的主机名和端口限制并发登录。失败后按 15、30、60、120 秒退避，手动取消登录后等待 3 秒。近 30 秒收到有效响应时复用存活结果，并发检查合并为一次。中继每 45 秒检查空闲情况，保活使用现有连接。
 - **集群探测** [probe.ts](../src/ssh/probe.ts) 在首次连接或迁移旧版探测缓存时执行 `basic`，先查主机名、调度器及全部队列。手动探测和 `aimlab_ssh(action="probe")` 默认执行 `full`，额外查询 GPU、PATH、模块和 Conda。通过 `executables` 追加命令名。每项独立计时，默认 60 秒，可按资源设置为 1 到 600 秒。查询复用已有会话，同一资源的并发请求共用基础结果。先发布队列，再更新环境。失败项写入 `warnings` 并标明缓存来源。连接身份变化或资源删除后丢弃旧结果。探测结果不覆盖用户选择的作业系统。未加载到当前非交互 Shell 的模块或命令可能不会出现。
 - **文件传输** 同一 Relay 资源的传输依次执行。队列绑定发起时的会话和连接配置，断开或切换身份后拒绝旧请求。单文件双向传输检查偏移和摘要，校验通过后替换目标。上传目录时本机 `tar` 生成归档，确认打包完成并收到传输回执后，在远端校验压缩流和归档目录再解包。下载接口按单文件处理。
+  - **Windows 目录上传** 在生成 `tar` 子进程后立即用 `pipeline` 接入有背压的 `PassThrough`，随后等待远端 `fput`。如果先等回执，Node.js 可能在子进程退出时排空还没有消费者的标准输出。发送 `fend` 前检查本机打包进程的退出状态与输出字节数，拒绝空归档及与远端确认长度不符的流。Windows 自带 `tar.exe` 写标准输出时可能按 10 KiB 对齐，需要按实际流校验，不能凭另一次写文件的大小断定归档损坏。
   - **Windows 传输进度** `POST /aimlab/ssh/transfer` 的 `Accept: application/x-ndjson` 在同一响应内返回进度与最终回执，默认接口仍返回单份 JSON。上传按远端确认偏移计数，下载按本地成功写入计数。目录上传显示压缩流累计字节和速度。只在收到最终成功回执后显示完成。缺回执时核对目标，客户端不会自动补发请求。
 - **内置终端**：Windows 原生 SSH 登录使用 ConPTY。终端输出按 16 毫秒合帧，通过 `/aimlab/events` 推送至前端。
 
 ## 6. Agent 工具、运行时准则与常用命令
 
-- **会话指引** [宿主入口](../src/host/index.ts) 按会话读取开关，启用时通过 `systemPrompt.context`（兼容 `section`）添加简短的计算任务指引和运行态摘要。用户与项目的指令文件由 DSH 发现和加载。插件不扫描、不改写这些文件，发布包不携带仓库的 `AGENTS.md`。详细流程规则放在 [aimlab-core](../skills/aimlab-core/SKILL.md) 等按需读取的手册中。工具注册、页签与作业监视独立于该开关。
+- **会话指引** [宿主入口](../src/host/index.ts) 按会话读取开关，启用时通过 `systemPrompt.context`（兼容 `section`）添加简短的计算任务指引和运行态摘要。用户与项目的指令文件由 DSH 发现和加载。插件不扫描、不改写这些文件，发布包不携带仓库的 `AGENTS.md`。详细流程规则放在 [aimlab-core](../skills/aimlab-core/SKILL.md) 等按需读取的手册中。关闭后保留历史消息、人工命令、面板操作与后台监视。
+- **会话隔离** DSH 0.2.2 通过 `tools.register(def, { when })` 在每步选择工具，支持 `tools.include` 的宿主按查看者作用域查询。两条路径均在执行前复查会话，缺少会话时拒绝执行。手册目录和正文由 `scope.session.id` 决定可见性。开关变化和手册保存后调用 `control.invalidate()`，使宿主重新生成目录。请用同一工作目录下的两个会话交替开关验证。
+- **消息发送** 前端提交批注、请求作业诊断时在发送前核对目标会话模式。关闭或状态无法确认时不发送。批注先以 `open` 保存，收到发送确认后才调用 `POST /aimlab/workflows/annotation-sent` 标记，已解决的批注不会被重新打开。
 - **Agent 工具** 由 [tools.ts](../src/host/tools.ts) 注册。
   - `aimlab_workflow`（`get` / `upsert` / `sync_file` / `list_tools` / `save_tool`）
   - `aimlab_job`（`submit` / `list` / `inspect` / `control` / `delete`），其中 `control` 支持 `cancel`、`ack_error`、`retry` 和 `reconcile`。

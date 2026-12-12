@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { resolveDefaultDataDir } from '../storage/db.ts'
-import type { DshSkillCandidate, DshSkillDefinition, DshSkillProvider } from './dsh-types.ts'
+import type { DshSkillProvider, IsSessionEnabled } from './dsh-types.ts'
 
 export const AIMLAB_SKILL_PROVIDER_NAME = 'aimatterlab'
 const SKILLS_DIR_PATH = fileURLToPath(new URL('../../skills/', import.meta.url))
@@ -156,7 +156,7 @@ export function getAllSkillList(): ReadonlyArray<{
   ]
 }
 
-export function createAimlabSkillProvider(): DshSkillProvider {
+export function createAimlabSkillProvider(isEnabled: IsSessionEnabled): DshSkillProvider {
   const byName = new Map(bundledCandidates().map((s) => [s.name, s]))
   const userCandidates = () => listUserSkills().map(({ name, description, filePath }) => ({
     name, description,
@@ -169,13 +169,15 @@ export function createAimlabSkillProvider(): DshSkillProvider {
   }))
   return {
     name: AIMLAB_SKILL_PROVIDER_NAME,
-    list: async () => [...bundledCandidates(), ...userCandidates()],
-    async get(candidate: DshSkillCandidate): Promise<DshSkillDefinition> {
+    list: async (options) => isEnabled(options?.scope) ? [...bundledCandidates(), ...userCandidates()] : [],
+    async get(candidate, options) {
+      if (!isEnabled(options?.scope)) return undefined
       const bundled = candidate.source === 'user' ? undefined : byName.get(candidate.name)
       const selected = bundled ?? userCandidates().find((u) => u.name === candidate.name)
       if (!selected) throw new Error(`Unknown AIMatterLab skill: ${candidate.name}`)
       const { locator, rank: _rank, ...metadata } = selected
-      return { ...metadata, content: await readFile(locator, 'utf8') }
+      const content = await readFile(locator, 'utf8')
+      return isEnabled(options?.scope) ? { ...metadata, content } : undefined
     },
   }
 }

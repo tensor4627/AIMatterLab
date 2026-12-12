@@ -45,6 +45,25 @@ test('relay progress counts only acknowledged upload bytes and validated downloa
   assert.deepEqual(upload, [0])
 })
 
+test('relay refuses empty or incomplete tar output before fend but allows empty regular files', async () => {
+  const calls: unknown[] = []
+  const files = relayFiles(async () => {}, () => 1, ([op, id, offset, data]) => {
+    calls.push(op)
+    const bytes = op === 'fdata' ? Number(offset) + Buffer.from(String(data), 'base64').length : 0
+    files.dispatch(['fok', id, op, bytes])
+  }, ([op]) => calls.push(op))
+  for (const [actual, expected] of [[0, 0], [0, 10240], [10, 100]]) {
+    calls.length = 0
+    const source = Readable.from([Buffer.alloc(actual)])
+    await assert.rejects(files.putStream(source, 'target', 2000, Promise.resolve(expected)), /归档长度异常/)
+    assert.equal(calls.at(-1), 'fabort')
+    assert.ok(!calls.includes('fend'))
+  }
+  calls.length = 0
+  assert.deepEqual(await files.putStream(Readable.from([]), 'empty.txt'), { bytes: 0 })
+  assert.deepEqual(calls, ['fput', 'fend'])
+})
+
 test('one transfer POST streams only to the initiator and retains legacy JSON receipts', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'aimlab-transfer-api-'))
   const localPath = join(root, 'input.bin')
