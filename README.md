@@ -23,6 +23,8 @@ Windows x64 科学计算桌面应用。在对话中创建流程，核对参数�
 
 `main` 与 `dsh-full` 现以 Full 桌面版为主线。[旧版实现](https://github.com/tensor4627/AIMatterLab/tree/archive/legacy-main)及其[历史下载](https://github.com/tensor4627/AIMatterLab/blob/archive/legacy-main/LEGACY-RELEASES.md)已归档。旧版 0.3.x 和 Full 各自管理数据与更新，请在原环境里继续跟踪已有作业。需要安装到独立 DSH 时，使用 [dsh-plugin](https://github.com/tensor4627/AIMatterLab/tree/dsh-plugin)。
 
+插件发布新正式版后，[同步工作流](docs/PLUGIN-SYNC.md)会检查兼容性，在 Windows 上完成打包与验收，通过后发布 Full 正式版。插件与 Full 的版本号独立递增。
+
 ## 从源码构建
 
 使用 Windows x64、Node.js **24.22.3** 和 pnpm **11.25.0**。构建将当前 Node 可执行文件和对应许可一同打包。首次构建需要获取锁文件依赖、Electron 和 NSIS 工具。希望运行全部脚本测试时，将 Git for Windows 的 `usr\bin` 加入当前终端的 PATH，确保能找到 `sh.exe`。

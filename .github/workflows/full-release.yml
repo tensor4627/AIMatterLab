@@ -1,0 +1,206 @@
+name: Publish Full from a stable plugin release
+
+on:
+  release:
+    types: [published]
+  schedule:
+    # Also covers plugin tags that do not contain this workflow and bot releases.
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Optional published dsh-vX.Y.Z tag (empty selects the newest)
+        type: string
+        required: false
+      preview:
+        description: Build and verify without pushing or publishing
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/full-release.yml
+      - tools/plugin-release.mjs
+      - tools/sync-plugin.mjs
+      - tools/publish-full.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-release
+  cancel-in-progress: false
+
+env:
+  GIT_AUTHOR_NAME: github-actions[bot]
+  GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+  GIT_COMMITTER_NAME: github-actions[bot]
+  GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'tensor4627/AIMatterLab' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'release' || (!github.event.release.prerelease &&
+      startsWith(github.event.release.tag_name, 'dsh-v')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      plugin: ${{ steps.plan.outputs.plugin }}
+      plugin_sha: ${{ steps.plan.outputs.plugin_sha }}
+      version: ${{ steps.plan.outputs.version }}
+      changed: ${{ steps.plan.outputs.changed }}
+      stamp: ${{ steps.plan.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - name: Test release selection, merge and publication with isolated fixtures
+        run: node --test tests/plugin-release.test.ts tests/sync-plugin.test.ts tests/publish-full.test.ts
+      - name: Resolve the published plugin and check for conflicts
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.plugin || '' }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor origin/dsh-full HEAD
+          args=()
+          if [[ -n "$REQUESTED" ]]; then args=(--tag "$REQUESTED"); fi
+          release=$(node tools/plugin-release.mjs "${args[@]}")
+          plugin=$(jq -r .tag <<< "$release")
+          if [[ -z "$plugin" ]]; then echo "No stable plugin release"; exit 0; fi
+          plan=$(node tools/sync-plugin.mjs --tag "$plugin")
+          echo "$plan"
+          jq -r '"base=\(.base)\nplugin=\(.pluginTag)\nplugin_sha=\(.pluginCommit)\nversion=\(.version)\nchanged=\(.changed)"' <<< "$plan" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(date -u +%FT%TZ)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: github.event_name != 'push' && needs.plan.outputs.changed == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      commit: ${{ steps.merge.outputs.commit }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      GIT_AUTHOR_DATE: ${{ needs.plan.outputs.stamp }}
+      GIT_COMMITTER_DATE: ${{ needs.plan.outputs.stamp }}
+      PLUGIN: ${{ needs.plan.outputs.plugin }}
+      PLUGIN_SHA: ${{ needs.plan.outputs.plugin_sha }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Use identical Git line endings on both platforms
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.plan.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - name: Prepare the candidate without write credentials
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git switch -c dsh-full
+          plan=$(node tools/sync-plugin.mjs --tag "$PLUGIN" --apply)
+          echo "$plan"
+          node -e 'const p=JSON.parse(process.argv[1]); if(!p.applied || p.pluginCommit!==process.env.PLUGIN_SHA || p.version!==process.env.VERSION)process.exit(1)' "$plan"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build and qualify Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:Path += ';C:\Program Files\Git\usr\bin'
+          npm install --global pnpm@11.25.0
+          pnpm install --frozen-lockfile
+          pnpm run pack:release
+          $dir = "artifacts/$env:VERSION/win-x64-unsigned"
+          $base = "AIMatterLab-Full-$env:VERSION-win-x64-unsigned"
+          $out = Join-Path $env:RUNNER_TEMP 'distribution'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          foreach ($name in @("$base-setup.exe","$base-setup.exe.blockmap","$base-setup.exe.sha256","$base.7z","$base.7z.sha256","latest.yml")) {
+            Copy-Item -LiteralPath (Join-Path $dir $name) -Destination $out
+          }
+          node tools/publish-full.mjs --dir $out --version $env:VERSION --plugin $env:PLUGIN --commit (git rev-parse HEAD)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: full-${{ needs.plan.outputs.version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/distribution/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    needs: [plan, build]
+    if: github.event_name != 'push' && (github.event_name != 'workflow_dispatch' || !inputs.preview)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 30
+    env:
+      GIT_AUTHOR_DATE: ${{ needs.plan.outputs.stamp }}
+      GIT_COMMITTER_DATE: ${{ needs.plan.outputs.stamp }}
+      BASE: ${{ needs.plan.outputs.base }}
+      PLUGIN: ${{ needs.plan.outputs.plugin }}
+      PLUGIN_SHA: ${{ needs.plan.outputs.plugin_sha }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      COMMIT: ${{ needs.build.outputs.commit }}
+    steps:
+      # Always use the trusted base scripts in this job. No candidate checkout or install.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.plan.outputs.base }}
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/full-distribution
+      - name: Verify candidate identity and fast-forward both branches atomically
+        env:
+          OUT: ${{ runner.temp }}/full-distribution
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="dsh-full-v$VERSION"
+          node tools/plugin-release.mjs --tag "$PLUGIN"
+          [[ "$(git rev-parse "refs/tags/$PLUGIN^{commit}")" == "$PLUGIN_SHA" ]]
+          node tools/publish-full.mjs --dir "$OUT" --version "$VERSION" --commit "$COMMIT" --plugin "$PLUGIN"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            # A prior run may have pushed successfully before an upload was interrupted.
+            [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$COMMIT" ]]
+            [[ "$(git rev-parse origin/main)" == "$COMMIT" && "$(git rev-parse origin/dsh-full)" == "$COMMIT" ]]
+            [[ "$(git show -s --format=%P "$COMMIT")" == "$BASE $PLUGIN_SHA" ]]
+          else
+            [[ "$(git rev-parse origin/main)" == "$BASE" ]]
+            git switch -c dsh-full
+            verified=$(node tools/sync-plugin.mjs --tag "$PLUGIN" --object-only)
+            jq -e --arg commit "$COMMIT" --arg tag "$tag" '.changed and .commit==$commit and .tag==$tag' <<< "$verified"
+            git push --atomic origin "$COMMIT:refs/heads/main" "$COMMIT:refs/heads/dsh-full" "$COMMIT:refs/tags/$tag"
+          fi
+          node tools/publish-full.mjs --dir "$OUT" --version "$VERSION" --commit "$COMMIT" --plugin "$PLUGIN" --publish
+      - name: Explain how to retry an interrupted publication
+        if: failure()
+        run: |
+          echo 'If the refs were pushed, keep the original artifacts and re-run only the failed publish job within 14 days. See docs/PLUGIN-SYNC.md.' >> "$GITHUB_STEP_SUMMARY"
