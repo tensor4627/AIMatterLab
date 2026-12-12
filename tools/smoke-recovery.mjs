@@ -62,7 +62,9 @@ async function checkSingleInstance(app, origin) {
 async function watchTestHost(instance) {
   return instance.evaluateHandle(({ app }, { home, profile, devRuntime }) => {
     const path = process.getBuiltinModule('path')
-    const runtime = app.isPackaged ? path.join(process.resourcesPath, 'runtime') : devRuntime
+    const canonical = process.getBuiltinModule('fs').realpathSync.native
+    const runtime = canonical(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : devRuntime)
+    const data = canonical(profile)
     const isolated = () => process.env.AIMATTERLAB_SMOKE === '1'
       && process.env.AIMATTERLAB_USER_DATA === profile && app.getPath('userData') === profile
       && process.env.TEMP === home && path.dirname(profile) === home
@@ -70,10 +72,10 @@ async function watchTestHost(instance) {
     const channel = process.getBuiltinModule('diagnostics_channel').channel('tracing:child_process.spawn:start')
     let target
     function capture({ process: child, options }) {
-      if (options.file !== path.join(runtime, 'node.exe') || options.cwd !== path.join(profile, 'workspace')) return
+      if (options.file !== path.join(runtime, 'node.exe') || options.cwd !== path.join(data, 'workspace')) return
       if (!options.args.includes(path.join(runtime, 'node_modules/@deepseek-ai/dsh/lib/bin.js'))) return
-      if (!options.envPairs.includes('DSH_HOME=' + path.join(profile, 'harness'))) return
-      if (!options.envPairs.includes('AIMLAB_DATA_DIR=' + path.join(profile, 'science'))) return
+      if (!options.envPairs.includes('DSH_HOME=' + path.join(data, 'harness'))) return
+      if (!options.envPairs.includes('AIMLAB_DATA_DIR=' + path.join(data, 'science'))) return
       channel.unsubscribe(capture)
       target = child
     }

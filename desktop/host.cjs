@@ -121,7 +121,10 @@ function supervise(child, startupMs = 90000) {
 }
 
 function startHost(runtime, userData) {
-  const { executable, args, options } = hostOptions(runtime, userData)
+  // The loader canonicalizes installed modules. Use the same spelling for
+  // the CLI, its patch and the profile when reloading a writable setting.
+  fs.mkdirSync(userData, { recursive: true })
+  const { executable, args, options } = hostOptions(fs.realpathSync.native(runtime), fs.realpathSync.native(userData))
   fs.mkdirSync(options.cwd, { recursive: true })
   return supervise(spawn(executable, args, options))
 }

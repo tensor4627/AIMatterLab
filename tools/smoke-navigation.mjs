@@ -57,6 +57,7 @@ await runDesktopSmoke(async ({ page, dialog, hero, phase, screenshot }) => {
     name: '向 DeepSeek 官方 API 额外发送会话日志', exact: true, disabled: false, checked,
   })
   async function checkUpload(expected) {
+    phase('read persisted session log preference ' + expected)
     await general.click()
     await upload().waitFor()
     assert.equal(await upload().getAttribute('aria-checked'), String(expected))
@@ -65,13 +66,19 @@ await runDesktopSmoke(async ({ page, dialog, hero, phase, screenshot }) => {
   await upload().scrollIntoViewIfNeeded()
   await capture('privacy-default')
   // This temporary home has no provider credentials. No session is started.
-  await upload(false).click()
-  await upload(true).waitFor()
+  async function setUpload(value) {
+    phase('save session log preference ' + value)
+    const failed = page.getByText('无法保存设置', { exact: true })
+    await upload(!value).click()
+    await upload(value).or(failed).first().waitFor()
+    assert.ok(!await failed.isVisible(), 'The native profile rejected the session log preference')
+    await upload(value).waitFor()
+  }
+  await setUpload(true)
   await page.reload()
   await hero.getByRole('button', { name: /科学计算设置|Scientific computing/ }).click()
   await checkUpload(true)
-  await upload(true).click()
-  await upload(false).waitFor()
+  await setUpload(false)
   // Slightly smaller than the minimum supported outer window, accounting for
   // title and border chrome. Long help text should wrap, not scroll sideways.
   await page.setViewportSize({ width: 820, height: 540 })
