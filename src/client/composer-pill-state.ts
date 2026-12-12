@@ -61,6 +61,20 @@ function compareWorkflows(a: PillWorkflow, b: PillWorkflow): number {
   return a.updatedAt.localeCompare(b.updatedAt) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
 }
 
-function compareSubmissions(a: PillJob, b: PillJob): number {
+// The jobs panel prioritises alerts. Its first entry may be an older attempt.
+export function selectRevisionJob<T extends Pick<JobRecord, 'id' | 'sessionId' | 'kind' | 'workflowId' | 'workflowRevision' | 'submittedAt'>>(
+  workflow: Pick<WorkflowRecord, 'id' | 'sessionId' | 'revision'>,
+  jobs: readonly T[],
+): T | undefined {
+  let latest: T | undefined
+  for (const job of jobs) {
+    if (job.kind !== 'workflow' || job.workflowId !== workflow.id || job.sessionId !== workflow.sessionId ||
+      job.workflowRevision === undefined || job.workflowRevision !== workflow.revision) continue
+    if (!latest || compareSubmissions(job, latest) > 0) latest = job
+  }
+  return latest
+}
+
+function compareSubmissions(a: Pick<PillJob, 'id' | 'submittedAt'>, b: Pick<PillJob, 'id' | 'submittedAt'>): number {
   return a.submittedAt.localeCompare(b.submittedAt) || a.id.localeCompare(b.id)
 }

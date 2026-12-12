@@ -802,6 +802,7 @@ export class JobService {
       attemptId,
       sessionId,
       workflowId: wf.id,
+      workflowRevision: wf.revision,
       flowEdges: wf.edges,
       kind: 'workflow',
       title: wf.title,

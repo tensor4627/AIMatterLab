@@ -63,6 +63,7 @@ test('SSH staging failure is definite, but loss after calling submit stays unkno
       }
       const failed = await jobs.submitJob(input)
       if (kind === 'workflow') {
+        assert.equal(db.getJob(failed.id)?.workflowRevision, workflow.revision)
         assert.equal(db.getJob(failed.id)?.nodes[1].ports?.outputs[0].role, 'target')
         assert.deepEqual(failed.nodes[0].outputs, ['out'])
       }

@@ -38,6 +38,16 @@ function jobStatusTone(status?: JobStatus): string {
   return 'pending'
 }
 
+// Reuse the fill element as a node completes so the surface rises without a timer.
+function nodeFill(status?: JobNodeState['status']) {
+  if (status !== 'running' && status !== 'completed') return null
+  return h('span', { className: 'aml-node-fill', 'aria-hidden': true },
+    status === 'running' ? h('svg', { className: 'aml-node-wave', viewBox: '0 0 400 14', preserveAspectRatio: 'none', focusable: 'false' },
+      h('path', { opacity: 0.52, d: 'M0 5 Q50 13 100 5 T200 5 T300 5 T400 5 V14 H0Z' }),
+      h('path', { d: 'M0 7 Q50 -3 100 7 T200 7 T300 7 T400 7 V14 H0Z' }),
+    ) : null)
+}
+
 export function DagCanvas(props: DagCanvasProps) {
   const [manualZoom, setZoom] = React.useState<number | 'fit' | null>(null)
   const [size, setSize] = React.useState({ width: 0, height: 0 })
@@ -91,6 +101,11 @@ export function DagCanvas(props: DagCanvasProps) {
     pane.scrollTop = reveal(selected.y, nodeH, pane.scrollTop, pane.clientHeight)
   }, [selected?.x, selected?.y, zoom, props.mode, size, nodeH, nodeW])
 
+  const selectedMini = React.useRef<HTMLButtonElement | null>(null)
+  React.useEffect(() => {
+    selectedMini.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [props.mode, props.selectedNodeId])
+
   if (props.mode === 'mini') {
     return h(
       'div',
@@ -100,6 +115,7 @@ export function DagCanvas(props: DagCanvasProps) {
         { className: 'aml-dag-mini-track' },
         props.nodes.map((node, idx) => {
           const active = node.id === props.selectedNodeId
+          const status = jobById.get(node.id)?.status
           const annCount = props.annotationCounts?.[node.id] ?? 0
           return h(
             React.Fragment,
@@ -111,10 +127,15 @@ export function DagCanvas(props: DagCanvasProps) {
               {
                 type: 'button',
                 className: `aml-dag-mini-node${active ? ' is-selected' : ''}`,
+                ref: active ? selectedMini : undefined,
+                'aria-pressed': active,
+                'data-run-status': status,
                 onClick: () => props.onSelectNode(node.id),
               },
-              h('span', { className: `aml-dot aml-dot-${node.status}` }),
+              nodeFill(status),
+              h('span', { className: `aml-dot aml-dot-${status ? jobStatusTone(status) : node.status}` }),
               h('span', { className: 'aml-dag-mini-label' }, node.label),
+              status ? h('span', { className: 'aml-dag-mini-status' }, jobNodeStatusLabel[status]) : null,
               annCount > 0 ? h('span', { className: 'aml-badge' }, String(annCount)) : null,
             ),
           )
@@ -263,7 +284,7 @@ export function DagCanvas(props: DagCanvasProps) {
             const badges = graph.badges.get(node.id)!
             const foot = jobNode?.schedulerJobId ? `Job #${jobNode.schedulerJobId}`
               : `一级参数 ${node.params.filter((p) => p.tier === 1).length} · 文件 ${node.concreteFiles.length}`
-            const tone = props.mode === 'job' ? jobStatusTone(jobNode?.status) : node.status
+            const tone = jobNode ? jobStatusTone(jobNode.status) : node.status
             const annCount = props.annotationCounts?.[node.id] ?? 0
             return h(
               'button',
@@ -271,13 +292,15 @@ export function DagCanvas(props: DagCanvasProps) {
                 key: node.id,
                 type: 'button',
                 'aria-pressed': selected,
-                title: [node.label, node.toolName || node.toolId, node.resourceId, foot,
-                  ...badges.map(({ kind, names }) => roleLabels[kind] + ' · ' + names.join('、'))].join('\n'),
+                'data-run-status': jobNode?.status,
+                title: [node.label, node.toolName || node.toolId, node.resourceId, jobNode && jobNodeStatusLabel[jobNode.status], foot,
+                  ...badges.map(({ kind, names }) => roleLabels[kind] + ' · ' + names.join('、'))].filter(Boolean).join('\n'),
                 'data-match': keyword && matches.includes(node.id) ? '' : undefined,
                 className: `aml-dag-node aml-tone-${tone}${selected ? ' is-selected' : ''}`,
                 style: { left: `${pos.x}px`, top: `${pos.y}px`, width: `${nodeW}px`, height: `${nodeH}px` },
                 onClick: () => props.onSelectNode(node.id),
               },
+              nodeFill(jobNode?.status),
               h(
                 'div',
                 { className: 'aml-dag-node-top' },
@@ -289,7 +312,7 @@ export function DagCanvas(props: DagCanvasProps) {
                 'div',
                 { className: 'aml-dag-node-meta' },
                 h('span', { className: 'aml-dag-tool', 'data-kind': 'tool', title: node.toolName || node.toolId }, node.toolName || node.toolId),
-                h('span', null, props.mode === 'job' ? jobNodeStatusLabel[jobNode?.status ?? 'pending'] : node.resourceId),
+                h('span', null, jobNode ? jobNodeStatusLabel[jobNode.status] : node.resourceId),
               ),
               badges.length ? badges.map(({ kind, names }) => h('span', {
                 key: kind, className: 'aml-dag-badge', 'data-kind': kind, title: names.join('\n'),

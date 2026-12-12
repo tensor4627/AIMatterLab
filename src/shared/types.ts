@@ -212,6 +212,7 @@ export interface JobNodeState {
 }
 
 export interface JobRecord extends SlurmOptions {
+  readonly workflowRevision?: number
   readonly flowEdges?: readonly WorkflowEdge[]
   readonly id: string
   readonly attemptId: string
