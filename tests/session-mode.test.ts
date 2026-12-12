@@ -44,11 +44,19 @@ test('owner-only session mode refreshes DSH context and emits persisted changes 
   type Prompt = Parameters<NonNullable<NonNullable<DshPluginContext['systemPrompt']>['context']>>[0]
   const routes: HttpRoute[] = []
   const prompts: Prompt[] = []
+  type Include = NonNullable<NonNullable<DshPluginContext['tools']>['include']>
+  let source!: Parameters<Include>[0]
+  const first = { session: { id: 'first' } }
+  const other = { session: { id: 'other' } }
   const dispose: Array<() => void> = []
   let auth: 'owner' | 'delegated' | 401 | 503 = 'owner'
   let allowDelegatedEvents = false
   const ctx: DshPluginContext = {
     commands: { register: () => () => {} },
+    tools: {
+      register() { assert.fail('Registering global definitions would bypass scoped discovery') },
+      include(definitions) { source = definitions; return () => {} },
+    },
     systemPrompt: {
       context(def) { prompts.push(def); return () => {} },
       section() { assert.fail('Runtime context already registered') },
@@ -73,6 +81,8 @@ test('owner-only session mode refreshes DSH context and emits persisted changes 
     assert.equal(stream.statusCode, 200)
     assert.equal((await invoke('GET', '/aimlab/bootstrap?sessionId=first')).statusCode, 200)
     assert.deepEqual((await invoke('GET', '/aimlab/mode?sessionId=first')).json(), { enabled: false })
+    assert.deepEqual(source.getAll(first), [])
+    assert.equal(source.get('aimlab_job', first), undefined)
     assert.equal(prompts[0].text({ session: { id: 'first' } }), '')
     assert.equal((await invoke('GET', '/aimlab/mode?sessionId=%00')).statusCode, 400)
     assert.equal((await invoke('POST', '/aimlab/mode', { sessionId: 'first', enabled: 'true' })).statusCode, 400)
@@ -109,6 +119,13 @@ test('owner-only session mode refreshes DSH context and emits persisted changes 
 
       assert.deepEqual((await invoke('POST', '/aimlab/mode', { sessionId: 'first', enabled: true })).json(), { enabled: true })
       assert.equal(fixtureDb.getSessionMode('first'), true)
+      const active = source.getAll(first)
+      assert.deepEqual(active.map((tool) => tool.name), ['aimlab_workflow', 'aimlab_job', 'aimlab_ssh'])
+      assert.equal(source.get('aimlab_job', first), active[1])
+      assert.deepEqual(source.getAll(), [])
+      assert.deepEqual(source.getAll(other), [])
+      assert.equal(source.get('aimlab_job', other), undefined)
+      assert.equal(prompts[0].text({ scope: first }), prompts[0].text(first))
       assert.match(prompts[0].text({ session: { id: 'first' } }), /draft-first/)
       assert.doesNotMatch(prompts[0].text({ session: { id: 'first' } }), /draft-other/)
       assert.equal(prompts[0].text({ session: { id: 'other' } }), '')
@@ -123,6 +140,8 @@ test('owner-only session mode refreshes DSH context and emits persisted changes 
 
       assert.deepEqual((await invoke('POST', '/aimlab/mode', { sessionId: 'first', enabled: false })).json(), { enabled: false })
       assert.equal(fixtureDb.getSessionMode('first'), false)
+      assert.deepEqual(source.getAll(first), [])
+      assert.equal(source.get('aimlab_job', first), undefined)
       assert.equal(prompts[0].text({ session: { id: 'first' } }), '')
       const updates = stream.body.split('\n').filter((line) => line.startsWith('data: '))
         .map((line) => JSON.parse(line.slice(6))).filter((event) => event.type === 'mode.updated')

@@ -400,16 +400,16 @@ export class WorkflowService {
     return { workflow, annotation }
   }
 
-  updateAnnotationStatus(
-    workflowId: string,
-    annotationId: string,
-    status: WorkflowAnnotation['status'],
-  ): WorkflowRecord {
+  markAnnotationSent(workflowId: string, annotationId: string): WorkflowRecord {
     const wf = this.requireWorkflow(workflowId)
+    const annotation = wf.annotations.find((a) => a.id === annotationId)
+    if (!annotation) throw new Error('批注不存在')
+    // A fast agent can resolve the annotation before the send promise settles.
+    if (annotation.status !== 'open') return wf
     const now = new Date().toISOString()
     return this.db.upsertWorkflow({
       ...wf,
-      annotations: wf.annotations.map((a) => (a.id === annotationId ? { ...a, status } : a)),
+      annotations: wf.annotations.map((a) => (a.id === annotationId ? { ...a, status: 'sent' } : a)),
       updatedAt: now,
     })
   }

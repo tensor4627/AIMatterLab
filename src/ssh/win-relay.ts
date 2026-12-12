@@ -86,7 +86,7 @@ export interface WinRelaySession {
   isClosed(): boolean
   check(): Promise<void>
   exec(command: string, timeoutMs?: number): Promise<{ stdout: string; stderr: string; exitCode: number }>
-  putStream(source: Readable, remotePath: string, timeoutMs?: number, beforeCommit?: Promise<void>, onProgress?: RelayProgress): Promise<{ readonly bytes: number }>
+  putStream(source: Readable, remotePath: string, timeoutMs?: number, beforeCommit?: Promise<number | void>, onProgress?: RelayProgress): Promise<{ readonly bytes: number }>
   putFile(localPath: string, remotePath: string, timeoutMs?: number, beforeCommit?: () => void, onProgress?: RelayProgress): Promise<{ readonly bytes: number }>
   getFile(remotePath: string, localPath: string, timeoutMs?: number, beforeCommit?: () => void, onProgress?: RelayProgress): Promise<{ readonly bytes: number }>
   openShell(command?: string): Promise<WinRelayChannel>

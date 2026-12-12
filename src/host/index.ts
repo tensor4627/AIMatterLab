@@ -6,7 +6,7 @@ import { isActiveJobStatus, resolveDefaultDataDir, StateDatabase } from '../stor
 import { TerminalPool } from '../ssh/terminal.ts'
 import { SshManager } from '../ssh/transport.ts'
 import { WorkflowService } from '../workflows/service.ts'
-import { resolveHostService, type DshPluginContext, type DshSystemPromptAssembleContext } from './dsh-types.ts'
+import { resolveHostService, type DshPluginContext, type DshSystemPromptAssembleContext, type IsSessionEnabled } from './dsh-types.ts'
 import { registerAimlabHttpApi } from './http-api.ts'
 import { createAimlabSkillProvider } from './skill-provider.ts'
 import { registerAimlabTools } from './tools.ts'
@@ -23,7 +23,10 @@ export function apply(ctx: DshPluginContext): void {
 
   const listeners = new Set<(ev: AimlabEvent) => void>()
   const connectedResources = new Set<string>()
+  let invalidateSkills: (() => void) | undefined
   const emit = (ev: AimlabEvent): void => {
+    // DSH caches the skill catalog by scope and cwd, neither changes when the switch flips.
+    if (ev.type === 'mode.updated') invalidateSkills?.()
     for (const fn of listeners) {
       try { fn(ev) } catch {}
     }
@@ -46,6 +49,10 @@ export function apply(ctx: DshPluginContext): void {
   }
 
   const getDb = (): StateDatabase => (db ??= new StateDatabase())
+  const isEnabled: IsSessionEnabled = (scope) => {
+    const id = scope?.session?.id
+    return typeof id === 'string' && id.length > 0 && getDb().getSessionMode(id)
+  }
   const getWorkflows = (): WorkflowService => (workflows ??= new WorkflowService(getDb()))
   const getSsh = (): SshManager => (ssh ??= new SshManager(getDb(), emit))
   const getTerminals = (): TerminalPool => (terminals ??= new TerminalPool(getSsh(), emit))
@@ -126,16 +133,20 @@ export function apply(ctx: DshPluginContext): void {
     }),
   )
 
-  // 2. Scientific bundled skills
+  // 2. Only the viewing session can opt in to discovery and loading.
+  const mountSkills = (sCtx: DshPluginContext) => resolveHostService(sCtx, 'skills')?.registerProvider((control) => {
+    invalidateSkills = () => control.invalidate()
+    return createAimlabSkillProvider(isEnabled)
+  })
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['skills'], (sCtx) => sCtx.skills?.registerProvider(createAimlabSkillProvider))
+    ctx.inject(['skills'], mountSkills)
   } else {
-    const skills = resolveHostService(ctx, 'skills')
-    if (skills) disposers.push(skills.registerProvider(createAimlabSkillProvider))
+    const disposeSkills = mountSkills(ctx)
+    if (disposeSkills) disposers.push(disposeSkills)
   }
 
   // 3. Three cohesive Agent tools
-  const services = { workflows: getWorkflows, jobs: getJobs, ssh: getSsh, emit }
+  const services = { workflows: getWorkflows, jobs: getJobs, ssh: getSsh, emit, isEnabled, skillsChanged: () => invalidateSkills?.() }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['tools'], (tCtx) => registerAimlabTools(tCtx, services))
   } else if (resolveHostService(ctx, 'tools')) {
@@ -159,11 +170,11 @@ export function apply(ctx: DshPluginContext): void {
       name: 'aimatterlab-context',
       order: 65,
       interpolate: false,
-      text: ({ session, agent }: DshSystemPromptAssembleContext) => {
-        const sessionId = session?.id ?? agent?.session?.id
-        if (!sessionId) return ''
+      text: ({ session, agent, scope }: DshSystemPromptAssembleContext) => {
+        const current = session ?? agent?.session ?? scope?.session
+        if (!current || !isEnabled({ session: current })) return ''
+        const sessionId = current.id
         const database = getDb()
-        if (!database.getSessionMode(sessionId)) return ''
         const resources = database.listResources().map((r) => `${display(r.id)}(${r.scheduler}:${getSsh().getStatus(r.id).state})`).join(', ')
         const latestWf = database.listWorkflows(sessionId)[0]
         const openAnns = latestWf ? latestWf.annotations.filter((a) => a.status !== 'resolved').length : 0

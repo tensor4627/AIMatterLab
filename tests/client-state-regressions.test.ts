@@ -42,6 +42,28 @@ function bootstrap(overrides: Record<string, unknown> = {}): Response {
   })
 }
 
+test('annotation and diagnosis prompts require a confirmed enabled session at dispatch', async (t) => {
+  const { sendPromptToSession } = await loadClient('mode-at-dispatch')
+  const emit = mockEventStream(t)
+  const sent: string[] = []
+  const ctx = {
+    sessions: { scope: (id: string) => ({ get: () => ({ send: async () => { sent.push(id) } }) }) },
+  } as unknown as Parameters<typeof sendPromptToSession>[0]
+  const delayed = deferred<Response>()
+  const responses = [Response.json({ enabled: false }), Response.json({}), delayed.promise, Response.json({ enabled: true })]
+  t.mock.method(globalThis, 'fetch', async () => responses.shift()!)
+  const ask = () => sendPromptToSession(ctx, 'current', 'diagnosis')
+  assert.match((await ask())!, /未发送/)
+  assert.match((await ask())!, /未发送/)
+  const race = ask()
+  emit({ type: 'mode.updated', sessionId: 'current', enabled: false })
+  delayed.resolve(Response.json({ enabled: true }))
+  assert.match((await race)!, /未发送/)
+  assert.deepEqual(sent, [])
+  assert.equal(await ask(), null)
+  assert.deepEqual(sent, ['current'])
+})
+
 test('terminal input preserves order and other terminals are independent', async (t) => {
   const { clientApi } = await loadClient('input-order')
   const firstResponse = deferred<Response>()

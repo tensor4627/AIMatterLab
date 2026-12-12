@@ -56,21 +56,28 @@ export interface DshSkillDefinition extends DshSkillMetadata {
   readonly content: string
 }
 
+// DSH passes the viewing agent as the scope. A preset or global view has no session.
+export interface DshSessionScope {
+  readonly session?: Pick<DshAgentSession, 'id'>
+}
+
+export type IsSessionEnabled = (scope?: DshSessionScope) => boolean
+
 export interface DshSkillProvider {
   readonly name: string
-  list(scope?: unknown): Promise<readonly DshSkillCandidate[]>
-  get(candidate: DshSkillCandidate): Promise<DshSkillDefinition>
+  list(options?: { readonly scope?: DshSessionScope }): Promise<readonly DshSkillCandidate[]>
+  get(candidate: DshSkillCandidate, options?: { readonly scope?: DshSessionScope }): Promise<DshSkillDefinition | undefined>
 }
 
 export interface DshSkillRegistry {
-  registerProvider(factory: () => DshSkillProvider): () => void
+  registerProvider(factory: (control: { invalidate(): void }) => DshSkillProvider): () => void
 }
 
 export interface DshToolExecution {
   readonly callId: string
   readonly name: string
   readonly arguments: unknown
-  readonly agent?: unknown
+  readonly agent?: DshAgentLike
   readonly signal: AbortSignal
 }
 
@@ -87,16 +94,20 @@ export interface DshToolDefinition {
 }
 
 export interface DshToolsService {
-  register(definition: DshToolDefinition): () => void
+  register(definition: DshToolDefinition, options: { when(context: { agent?: DshSessionScope }): boolean }): () => void
+  include?(source: {
+    get(name: string, scope?: DshSessionScope): DshToolDefinition | undefined
+    getAll(scope?: DshSessionScope): readonly DshToolDefinition[]
+  }): () => void
 }
 
 export interface DshWorkingDirectoryService {
   get(session: DshAgentSession): string
 }
 
-export interface DshSystemPromptAssembleContext {
-  readonly session?: Pick<DshAgentSession, 'id'>
+export interface DshSystemPromptAssembleContext extends DshSessionScope {
   readonly agent?: DshAgentLike
+  readonly scope?: DshSessionScope
 }
 
 export interface DshSystemPromptService {

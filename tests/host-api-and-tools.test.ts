@@ -23,7 +23,9 @@ import { DEFAULT_SETTINGS, StateDatabase } from '../src/storage/db.ts'
 function createMockContext() {
   const commands = new Map<string, DshCommandDefinition>()
   const tools = new Map<string, DshToolDefinition>()
-  const skillFactories: Array<() => DshSkillProvider> = []
+  const skillProviders: DshSkillProvider[] = []
+  let catalogRevision = 0
+  const activations = new Map<string, (agent?: { session: { id: string } }) => boolean>()
   const routes: HttpRoute[] = []
   const promptSections: Array<{ name: string; text: unknown }> = []
   const disposeCallbacks: Array<() => void> = []
@@ -38,13 +40,14 @@ function createMockContext() {
     },
     skills: {
       registerProvider(factory) {
-        skillFactories.push(factory)
+        skillProviders.push(factory({ invalidate() { catalogRevision++ } }))
         return () => {}
       },
     },
     tools: {
-      register(def) {
+      register(def, options) {
         tools.set(def.name, def)
+        activations.set(def.name, (agent) => options.when({ agent }))
         return () => tools.delete(def.name)
       },
     },
@@ -77,7 +80,9 @@ function createMockContext() {
     ctx,
     commands,
     tools,
-    skillFactories,
+    skillProviders,
+    catalogRevision: () => catalogRevision,
+    activeTools: (agent?: { session: { id: string } }) => [...tools.keys()].filter((name) => activations.get(name)!(agent)),
     routes,
     promptSections,
     setAuthRejection: (code?: 401 | 403) => { authRejection = code },
@@ -285,6 +290,8 @@ test('SSH tool status checks only the requested resource and does not authentica
     jobs: () => { throw new Error('Unexpected job access') },
     ssh: () => manager,
     emit: () => {},
+    isEnabled: () => true,
+    skillsChanged: () => {},
   })
   t.after(unregister)
   const ssh = mock.tools.get('aimlab_ssh')
@@ -292,6 +299,7 @@ test('SSH tool status checks only the requested resource and does not authentica
   const args = { action: 'status', resourceId: 'right' }
   const result = await ssh.execute(args, {
     callId: 'fixture-call', name: 'aimlab_ssh', arguments: args, signal: new AbortController().signal,
+    agent: { id: 'a', session: { id: 'fixture', header: { id: 'fixture' } } },
   }) as { resources: ResourceRecord[] }
   assert.deepEqual(result.resources.map((entry) => entry.id), ['right'])
   assert.deepEqual(calls, [{ resourceId: 'right', autoConnect: false }])
@@ -310,16 +318,30 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.equal((await invokeHttp(mock.routes, 'POST', '/aimlab/mode', [])).statusCode, 400)
     assert.ok(mock.commands.has('aimlab'))
     assert.deepEqual([...mock.tools.keys()], ['aimlab_workflow', 'aimlab_job', 'aimlab_ssh'])
-    assert.equal(mock.skillFactories.length, 1)
+    assert.equal(mock.skillProviders.length, 1)
     assert.equal(mock.promptSections.length, 1)
 
-    // Verify skills load cleanly
-    const skillProvider = mock.skillFactories[0]()
-    const candidates = await skillProvider.list()
+    const agent = { id: 'a1', session: { id: 'sess-demo', header: { id: 'sess-demo', cwd: wsDir } } }
+    const view = { scope: agent }
+    const promptFn = mock.promptSections[0].text as (ctx: { agent?: unknown; session?: { id: string } }) => string
+    const skillProvider = mock.skillProviders[0]
+    assert.equal(promptFn({ agent }), '')
+    assert.deepEqual(mock.activeTools(agent), [])
+    assert.deepEqual(await skillProvider.list(view), [])
+    const modeRes = await invokeHttp(mock.routes, 'POST', '/aimlab/mode', { sessionId: 'sess-demo', enabled: true })
+    assert.equal(modeRes.statusCode, 200)
+    assert.deepEqual(modeRes.json(), { enabled: true })
+    assert.equal(mock.catalogRevision(), 1)
+    assert.deepEqual(mock.activeTools(agent), [...mock.tools.keys()])
+    assert.deepEqual(mock.activeTools(), [])
+    assert.deepEqual(await skillProvider.list(), [])
+    const candidates = await skillProvider.list(view)
     assert.equal(candidates.length, 7)
-    const gpumdSkill = await skillProvider.get(candidates.find((c) => c.name === 'gpumd')!)
+    const gpumdSkill = await skillProvider.get(candidates.find((c) => c.name === 'gpumd')!, view)
+    assert.ok(gpumdSkill)
     assert.match(gpumdSkill.content, /run\.in/)
-    const onboardingSkill = await skillProvider.get(candidates.find((c) => c.name === 'aimlab-onboarding')!)
+    const onboardingSkill = await skillProvider.get(candidates.find((c) => c.name === 'aimlab-onboarding')!, view)
+    assert.ok(onboardingSkill)
     for (const term of ['工具', '工具组', '计算流程', '作业', '计算资源', '作业面板', '计算流程图', '参数面板', 'SSH 连接', '堡垒机菜单模式', '确认登录（转交连接）']) {
       assert.ok(onboardingSkill.content.includes(term), `Missing spec term in onboarding skill: ${term}`)
     }
@@ -339,7 +361,6 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.match(cmdRes.text!, /AIMatterLab 就绪/)
 
     // Verify Agent workflow upsert -> concrete file -> HTTP bootstrap -> annotation -> params update
-    const agent = { id: 'a1', session: { id: 'sess-demo', header: { id: 'sess-demo', cwd: wsDir } } }
     const invokeTool = (tool: DshToolDefinition, args: unknown) =>
       tool.execute(args, { callId: 'fixture', name: tool.name, arguments: args, agent, signal: new AbortController().signal })
     const wfTool = mock.tools.get('aimlab_workflow')!
@@ -419,6 +440,17 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     })
     assert.equal(annRes.statusCode, 200)
     assert.equal(annRes.json().workflow.annotations.length, 1)
+    assert.equal(annRes.json().annotation.status, 'open')
+    const markSent = (annotationId: string) => invokeHttp(mock.routes, 'POST', '/aimlab/workflows/annotation-sent', {
+      workflowId: 'wf-demo', annotationId,
+    })
+    const sent = (await markSent(annRes.json().annotation.id)).json().workflow
+    assert.equal(sent.annotations[0].status, 'sent')
+    assert.equal(sent.revision, annRes.json().workflow.revision)
+    const resolved = await invokeHttp(mock.routes, 'POST', '/aimlab/workflows/annotate', {
+      workflowId: 'wf-demo', scope: 'workflow', text: 'Already resolved', status: 'resolved',
+    })
+    assert.equal((await markSent(resolved.json().annotation.id)).json().workflow.annotations[1].status, 'resolved')
 
     // External disk edit triggers 409 FILE_CONFLICT, resolved via /aimlab/workflows/sync
     const concretePath = upserted.workflow.nodes[0].concreteFiles[0].absolutePath
@@ -445,11 +477,6 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.equal(readFileSync(concretePath, 'utf8'), 'run 4321\n')
 
     // DSH owns user instructions. Plugin hints only apply to opted-in calculation tasks.
-    const promptFn = mock.promptSections[0].text as (ctx: { agent?: unknown; session?: { id: string } }) => string
-    assert.equal(promptFn({ agent }), '')
-    const modeRes = await invokeHttp(mock.routes, 'POST', '/aimlab/mode', { sessionId: 'sess-demo', enabled: true })
-    assert.equal(modeRes.statusCode, 200)
-    assert.deepEqual(modeRes.json(), { enabled: true })
     const promptText = promptFn({ session: agent.session })
     assert.equal(promptText, promptFn({ agent }))
     assert.match(promptText, /仅适用于本会话的计算任务/)
@@ -620,9 +647,12 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.equal(savedToolSkill.resource.toolEnvs['custom.rdf'].verifiedStatus, 'not_run')
     assert.equal(savedToolSkill.resource.toolEnvs['custom.rdf'].verifiedAt, undefined)
 
-    const refreshedCandidates = await skillProvider.list()
+    assert.equal(mock.catalogRevision(), 3)
+    const refreshedCandidates = await skillProvider.list(view)
     assert.equal(refreshedCandidates.length, 9)
-    const loadedClusterSkill = await skillProvider.get(refreshedCandidates.find((c) => c.name === 'cluster-nju-gpu')!)
+    const clusterCandidate = refreshedCandidates.find((c) => c.name === 'cluster-nju-gpu')!
+    const loadedClusterSkill = await skillProvider.get(clusterCandidate, view)
+    assert.ok(loadedClusterSkill)
     assert.match(loadedClusterSkill.content, /partition `a100`/)
 
     await invokeTool(wfTool, {
@@ -671,6 +701,9 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.match(promptFn({ agent }), /当前会话作业: 运行\/排队=1/)
     const otherSession = { ...agent, session: { ...agent.session, id: 'unrelated-session' } }
     assert.equal(promptFn({ agent: otherSession }), '')
+    assert.deepEqual(mock.activeTools(otherSession), [])
+    assert.deepEqual(await skillProvider.list({ scope: otherSession }), [])
+    assert.equal(await skillProvider.get(clusterCandidate, { scope: otherSession }), undefined)
     assert.equal((await invokeHttp(mock.routes, 'POST', '/aimlab/mode', {
       sessionId: otherSession.session.id, enabled: true,
     })).statusCode, 200)
@@ -709,6 +742,12 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
 
     await invokeHttp(mock.routes, 'POST', '/aimlab/mode', { sessionId: agent.session.id, enabled: false })
     assert.equal(promptFn({ session: agent.session }), '')
+    assert.deepEqual(mock.activeTools(agent), [])
+    assert.deepEqual(mock.activeTools(otherSession), [...mock.tools.keys()])
+    assert.deepEqual(await skillProvider.list(view), [])
+    assert.equal(await skillProvider.get(clusterCandidate, view), undefined)
+    assert.equal(await skillProvider.get(candidates[0], view), undefined)
+    for (const tool of mock.tools.values()) await assert.rejects(invokeTool(tool, {}), /未启用/)
     const bootAfterDel = (await invokeHttp(mock.routes, 'GET', '/aimlab/bootstrap?sessionId=sess-demo')).json()
     assert.ok(!bootAfterDel.jobs.some((j: any) => j.id === submitted2.job.id))
   } finally {
@@ -1100,7 +1139,7 @@ test('Built composer has one mode switch and reacts only to the current session'
     broadcast({ type: 'job.updated', job: failed })
     await assertState('exception', true)
 
-    assert.equal(renderPill('round-two')['data-state'], 'off', 'Switching sessions must not flash the old session color')
+    assert.equal(renderPill('round-two')['data-state'], 'unknown', 'Session switch must wait for a confirmed mode')
     await assertState('off', false, 'round-two')
     assert.ok(reads.includes('round-two'))
     renderPill('round-three')

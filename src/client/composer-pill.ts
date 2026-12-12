@@ -52,7 +52,10 @@ function useMode(sessionId: string) {
         setEnabled(value)
         setFailed(!confirmed)
       }, () => {
-        if (pending === request && !request.receivedEvent) setFailed(true)
+        if (pending !== request || request.receivedEvent) return
+        mode = null
+        setEnabled(null)
+        setFailed(true)
       }).finally(() => {
         if (pending !== request) return
         pending = undefined
@@ -147,13 +150,14 @@ function useActivity(sessionId: string, enabled: boolean): ComposerActivity {
 function SessionComposerPill({ sessionId }: { readonly sessionId: string }) {
   const { enabled, busy, failed, toggle } = useMode(sessionId)
   const activity = useActivity(sessionId, enabled === true)
-  const state = selectComposerPillState(enabled === true, sessionId, activity.workflows, activity.jobs)
+  const state = busy || enabled === null ? 'unknown'
+    : selectComposerPillState(enabled, sessionId, activity.workflows, activity.jobs)
   const description = failed ? (enabled === null ? '读取模式失败，点击重试' : '切换模式失败，点击重试')
-    : busy ? '正在同步模式' : COMPOSER_PILL_STATE_LABELS[state]
+    : state === 'unknown' ? '正在同步模式' : COMPOSER_PILL_STATE_LABELS[state]
 
   return h('button', {
     type: 'button', className: 'aml-mode-pill', 'data-state': state,
-    'aria-pressed': enabled === true, disabled: busy,
+    'aria-pressed': state === 'unknown' ? 'mixed' : enabled, 'aria-busy': busy, disabled: busy,
     'aria-label': `AIMatterLab · ${description}`, title: description,
     onClick: () => toggle.current?.(),
   }, 'AIMatterLab')

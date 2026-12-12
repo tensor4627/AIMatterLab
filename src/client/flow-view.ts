@@ -281,6 +281,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
   const [layoutOverride, setCollapsed] = React.useState<boolean | undefined>(undefined)
   const collapsed = layoutOverride ?? snap.settings?.defaultFlowLayout === 'overview'
   const [submitting, setSubmitting] = React.useState(false)
+  const [savingAnnotation, setSavingAnnotation] = React.useState(false)
   const fileRequest = React.useRef(0)
   const [draftsByNode, setDraftsByNode] = React.useState<Record<string, ParamDraft>>({})
   const [savingNodes, setSavingNodes] = React.useState<ReadonlySet<string>>(() => new Set())
@@ -446,15 +447,16 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
   }
 
   const handleSubmitAnnotation = async () => {
-    if (!activeWf || !annotationDraft || !annotationDraft.text.trim()) return
+    if (!activeWf || !annotationDraft || !annotationDraft.text.trim() || savingAnnotation) return
+    setSavingAnnotation(true)
     const targetText = annotationDraft.text.trim()
-    await clientApi.addAnnotation({
+    const { annotation } = await clientApi.addAnnotation({
       workflowId: activeWf.id,
       scope: annotationDraft.scope,
       nodeId: annotationDraft.nodeId,
       paramKey: annotationDraft.paramKey,
       text: targetText,
-      status: 'sent',
+      status: 'open',
     })
     const nodeLabel = activeWf.nodes.find((n) => n.id === annotationDraft.nodeId)?.label
     const prefix = annotationDraft.scope === 'workflow'
@@ -462,13 +464,22 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
       : annotationDraft.scope === 'node'
         ? `【节点修改意见 · ${activeWf.title} / ${nodeLabel || annotationDraft.nodeId}】`
         : `【参数修改意见 · ${activeWf.title} / ${nodeLabel || annotationDraft.nodeId} / ${annotationDraft.paramKey}】`
-    const sent = await sendPromptToSession(
+    const issue = await sendPromptToSession(
       ctx,
       sessionId,
       `${prefix}\n${targetText}\n\n请先调用 aimlab_workflow(action="get", workflowId="${activeWf.id}") 查看当前配置与批注，再通过 upsert 更新流程与确定形式文件（设置 resolveAnnotations=true）。`,
     )
     setAnnotationDraft((current) => current === annotationDraft ? null : current)
-    setNotice(sent ? '批注已保存并发送给当前会话 Agent 修订' : '批注已保存；请在下方对话栏告知 Agent 处理')
+    if (issue) {
+      setNotice(`批注已保存。${issue}`)
+      return
+    }
+    try {
+      await clientApi.markAnnotationSent(activeWf.id, annotation.id)
+      setNotice('批注已保存并发送给当前会话 Agent 修订')
+    } catch {
+      setNotice('批注已保存并发送给 Agent，但发送状态未能同步，请勿重复发送。')
+    }
   }
 
   const handleSubmitWorkflowJob = async () => {
@@ -733,12 +744,16 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
             h(
               'div',
               { className: 'aml-modal-foot' },
-              h('span', null),
+              h('span', { className: 'aml-muted' }, '启用 AIMatterLab 时会同时发送给 Agent。'),
               h(
                 'div',
                 { className: 'aml-modal-btns' },
                 h('button', { type: 'button', className: 'aml-btn aml-btn-ghost', onClick: () => setAnnotationDraft(null) }, '取消'),
-                h('button', { type: 'button', className: 'aml-btn aml-btn-primary', onClick: () => void handleSubmitAnnotation().catch(showError) }, '发送给 Agent 修正'),
+                h('button', {
+                  type: 'button', className: 'aml-btn aml-btn-primary',
+                  disabled: savingAnnotation || !annotationDraft.text.trim(),
+                  onClick: () => void handleSubmitAnnotation().catch(showError).finally(() => setSavingAnnotation(false)),
+                }, savingAnnotation ? '保存中…' : '保存批注'),
               ),
             ),
           ),

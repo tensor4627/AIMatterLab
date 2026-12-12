@@ -5,8 +5,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os'
 import { Readable } from 'node:stream'
 import { basename, dirname, join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { gunzipSync } from 'node:zlib'
+import { relayFiles } from '../src/ssh/relay-files.ts'
 import {
   buildBatchedDagSubmitCommand,
   buildBatchedPollCommand,
@@ -576,9 +577,14 @@ test('relay directory upload validates both tar completion and archive integrity
   }
 })
 
-test('Windows native relay upload stages and finalizes a 58-file workflow archive once', {
-  skip: process.platform !== 'win32' && 'Requires native Windows tar',
-}, async (t) => {
+for (const kind of ['text', 'binary', 'large'] as const) {
+  test(`Windows native relay preserves 58 ${kind} files when fput is delayed`, {
+    skip: process.platform !== 'win32' && 'Requires native Windows tar',
+  }, (t) => verifyNativeArchive(t, kind))
+}
+
+async function verifyNativeArchive(t: TestContext, kind: 'text' | 'binary' | 'large') {
+  const compressible = kind === 'text'
   const nativeTar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
   assert.ok(existsSync(nativeTar), 'Expected Windows System32 tar.exe')
   const tempRoot = realpathSync(tmpdir())
@@ -591,11 +597,12 @@ test('Windows native relay upload stages and finalizes a 58-file workflow archiv
   const unpacked = join(tmp, 'workflow output')
   const directories = Array.from({ length: 17 }, (_, index) => `node-${index + 1}`)
   for (const directory of directories) mkdirSync(join(stage, directory), { recursive: true })
-  const size = 84 * 1024
+  const size = (kind === 'large' ? 840 : 84) * 1024
   const each = Math.floor(size / 58)
   const files = Array.from({ length: 58 }, (_, index) => {
     const relativePath = join(directories[index % directories.length], `input-${index + 1}.bin`)
-    const bytes = randomBytes(each + (index === 57 ? size - each * 58 : 0))
+    const length = each + (index === 57 ? size - each * 58 : 0)
+    const bytes = compressible ? Buffer.alloc(length, 'run 1000\n') : randomBytes(length)
     writeFileSync(join(stage, relativePath), bytes)
     return { relativePath, bytes }
   })
@@ -618,13 +625,31 @@ test('Windows native relay upload stages and finalizes a 58-file workflow archiv
     isClosed: () => false,
     putStream: async (source, remotePath, _timeout, beforeCommit) => {
       calls.push('upload')
-      const chunks: Buffer[] = []
-      for await (const chunk of source) chunks.push(Buffer.from(chunk))
       assert.ok(beforeCommit, 'The relay must wait for tar completion before committing the archive')
-      await beforeCommit
-      const archive = Buffer.concat(chunks)
-      uploaded = { path: remotePath, archive }
-      return { bytes: archive.length }
+      const chunks: Buffer[] = []
+      let received = 0
+      const peer = relayFiles(async () => {}, () => 1, ([op, id, offset, value]) => {
+        if (op === 'fput') {
+          const ready = () => peer.dispatch(['fok', id, op, 0])
+          // A small archive can finish before the remote file even opens. A
+          // large one needs the reader to start before the producer can exit.
+          if (compressible) void beforeCommit.then(ready, () => {})
+          else setTimeout(ready, 150)
+        } else if (op === 'fdata') {
+          assert.equal(offset, received)
+          const chunk = Buffer.from(String(value), 'base64')
+          chunks.push(chunk)
+          received += chunk.byteLength
+          peer.dispatch(['fok', id, op, received])
+        } else if (op === 'fend') {
+          const archive = Buffer.concat(chunks)
+          assert.equal(offset, archive.length)
+          assert.equal(value, createHash('sha256').update(archive).digest('hex'))
+          uploaded = { path: remotePath, archive }
+          peer.dispatch(['fok', id, op, received])
+        }
+      }, () => {})
+      return peer.putStream(source, remotePath, 5000, beforeCommit)
     },
     exec: async (command) => {
       calls.push('finalize')
@@ -655,7 +680,7 @@ test('Windows native relay upload stages and finalizes a 58-file workflow archiv
     extractedBytes += actual.length
   }
   assert.equal(extractedBytes, size)
-})
+}
 
 test('buildStopJobCommand cancels explicit IDs and sweeps downstream DAG nodes by attemptId', () => {
   const slurmStop = buildStopJobCommand('slurm', {
