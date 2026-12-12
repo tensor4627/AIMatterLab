@@ -24,7 +24,7 @@ const base = realpathSync(tmpdir())
 const rel = relative(source, base)
 assert.ok(isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep), 'Temporary directory inside application')
 const home = mkdtempSync(join(base, 'aimatterlab-installed-'))
-const copy = join(home, '安装测试 AIMatterLab')
+const copy = join(home, '安装测试~1 [AIMatterLab]')
 
 function isolatedEnvironment() {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -121,7 +121,7 @@ async function check(app, page, env) {
   const win = await app.browserWindow(page)
   await win.evaluate(w => w.webContents.setBackgroundThrottling(false))
   try {
-    await page.waitForURL(url => (url.protocol === 'http:' && url.hostname === '127.0.0.1') ||
+    await page.waitForURL(url => url.protocol === 'chrome-error:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1') ||
       (url.protocol === 'file:' && /^#(startup|science|renderer|lost)$/.test(url.hash)),
       { waitUntil: 'commit', timeout: 165000 })
     const current = new URL(page.url())
@@ -130,7 +130,10 @@ async function check(app, page, env) {
     await page.locator('.aml-home h1').waitFor({ timeout: 45000 })
   } catch (error) {
     const current = new URL(page.url())
-    console.log('Desktop navigation', current.protocol, current.protocol === 'file:' ? current.hash : '')
+    const code = await page.evaluate(() => document.body?.innerText.match(/\bERR_[A-Z_]+\b/)?.[0]).catch(() => null)
+    const stage = ['workspace', 'harness', 'science'].filter(name =>
+      lstatSync(join(env.AIMATTERLAB_USER_DATA, name), { throwIfNoEntry: false })?.isDirectory())
+    console.log('Desktop navigation', current.protocol, current.protocol === 'file:' ? current.hash : '', code, stage)
     await diagnoseHost(env)
     throw error
   }

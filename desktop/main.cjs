@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, dialog, Menu, session, shell } = require('electron')
-const { externalLink, localRequest, startHost } = require('./host.cjs')
+const { externalLink, localRequest, shellFile, startHost } = require('./host.cjs')
 
 const { connectUpdates } = require('./desktop-updates.cjs')
 const product = 'AIMatterLab'
@@ -81,7 +81,7 @@ function protect(contents) {
   ses.setPermissionCheckHandler((_wc, permission, url) => allowed(permission, url))
   ses.setPermissionRequestHandler((_wc, permission, respond, details) => respond(allowed(permission, details.requestingUrl)))
   ses.webRequest.onBeforeRequest(({ url }, respond) => {
-    const local = url.split('#')[0] === statusUrl || url === pathToFileURL(icon).href ||
+    const local = shellFile(url, statusPage) || shellFile(url, icon) ||
       url.startsWith('data:') || url === 'about:blank' || localRequest(url, origin)
     respond({ cancel: !local })
   })
@@ -106,13 +106,14 @@ function protect(contents) {
   // Let it commit before starting the service. Starting another navigation
   // inside a cancelled will-navigate can abort the loading page on Windows.
   contents.on('did-navigate-in-page', (_event, url, mainFrame) => {
-    if (mainFrame && !busy && url === statusUrl + '#loading' && contents.getURL() === url) reload()
+    if (mainFrame && !busy && shellFile(url, statusPage) && new URL(url).hash === '#loading' && contents.getURL() === url) reload()
   })
 }
 
 async function status(hash) {
   if (quitting || win.isDestroyed()) return
-  if (win.webContents.getURL() !== statusUrl + '#' + hash) await win.loadFile(statusPage, { hash })
+  const current = win.webContents.getURL()
+  if (!shellFile(current, statusPage) || new URL(current).hash !== '#' + hash) await win.loadURL(statusUrl + '#' + hash)
   if (!hidden && !win.isDestroyed()) win.show()
 }
 

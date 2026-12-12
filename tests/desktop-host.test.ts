@@ -3,8 +3,9 @@ import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
 
-const { externalLink, hostOptions, launchUrl, localRequest, supervise } =
+const { externalLink, hostOptions, launchUrl, localRequest, shellFile, supervise } =
   createRequire(import.meta.url)('../desktop/host.cjs')
 const runtime = resolve('test runtime')
 const userData = resolve('独立用户目录')
@@ -41,6 +42,17 @@ test('host control line requires the authenticated loopback root and one token',
     launch + '&redirect=elsewhere', launch + '#x', origin + '/', origin + '/?token=',
   ]) assert.equal(launchUrl('dsh web: ' + value), null)
   assert.equal(launchUrl('untrusted dsh web: ' + launch), null)
+})
+
+test('only the exact packaged status path survives Windows short-name URL encoding', () => {
+  const file = resolve('RUNNER~1', '安装测试 [Full]', 'resources', 'app.asar', 'desktop', 'status.html')
+  const href = pathToFileURL(file).href
+  assert.ok(shellFile(href + '#startup', file))
+  assert.ok(shellFile(href.replace('%7E', '~').replace('%5B', '[').replace('%5D', ']') + '#loading', file))
+  for (const other of [href + '.bak', href + '?source=other', href.replace('status.html', 'other.html'),
+    'file://remote/share/status.html', 'file:///%2f', 'file:///%zz', 'http://127.0.0.1/status.html']) {
+    assert.equal(shellFile(other, file), false)
+  }
 })
 
 test('local API and websocket authority is distinct from browser link targets', () => {

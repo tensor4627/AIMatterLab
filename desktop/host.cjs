@@ -2,6 +2,7 @@
 
 const path = require('node:path')
 const fs = require('node:fs')
+const { fileURLToPath } = require('node:url')
 const { spawn } = require('node:child_process')
 
 // Windows' child.kill('SIGTERM') skips Node's signal handlers. Closing a private
@@ -47,6 +48,18 @@ function externalLink(raw) {
   if (!['http:', 'https:'].includes(url.protocol) || url.password || url.username) return null
   if (/^(?:127\.|0\.0\.0\.0$|localhost\.?$|\[::(?:1)?\]$)/i.test(url.hostname)) return null
   return url.href
+}
+
+// Electron and Node can spell the same Windows short name as ~1 or %7E1.
+// Compare the decoded path only to a known packaged file, never a directory.
+function shellFile(raw, file) {
+  if (!raw.startsWith('file:')) return false
+  try {
+    const url = new URL(raw)
+    return !url.host && !url.search && fileURLToPath(url) === file
+  } catch {
+    return false
+  }
 }
 
 function localRequest(raw, origin) {
@@ -113,4 +126,4 @@ function startHost(runtime, userData) {
   return supervise(spawn(executable, args, options))
 }
 
-module.exports = { externalLink, hostOptions, launchUrl, localRequest, startHost, supervise }
+module.exports = { externalLink, hostOptions, launchUrl, localRequest, shellFile, startHost, supervise }
