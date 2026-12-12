@@ -1,4 +1,4 @@
-import { isActiveJobStatus } from '../shared/job-sort.ts'
+import { isActiveJobStatus, isException } from '../shared/job-sort.ts'
 import type { JobRecord, JobStatus, WorkflowRecord } from '../shared/types.ts'
 
 type PillWorkflow = Pick<WorkflowRecord, 'id' | 'sessionId' | 'createdAt' | 'updatedAt'>
@@ -16,8 +16,6 @@ export const COMPOSER_PILL_STATE_LABELS: Readonly<Record<ComposerPillState, stri
   exception: '计算流程作业异常',
   completed: '计算流程已完成',
 }
-
-const isException = (status: JobStatus): boolean => status === 'failed' || status === 'unknown'
 
 export function selectComposerPillState(
   enabled: boolean,

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
@@ -241,10 +242,74 @@ test('terminal snapshot contains immediate login output, and duplicate clicks re
   assert.match(first.buffer, /^Password: /)
   assert.equal(first.outputOffset, first.buffer.length)
   assert.equal((await ssh.checkAlive(resource.id)).state, 'authenticating')
+  // ConPTY can take time to deliver an exit after kill. The terminal is already unusable.
+  await ssh.disconnect(resource.id)
+  assert.equal(terminals.list()[0].alive, false)
+  await assert.rejects(terminals.open({ kind: 'ssh-login', resourceId: resource.id }), /退避/)
   terminals.close(first.termId)
   const output = events.find((event) => event.type === 'terminal.data')
   assert.equal(output?.offset, 0)
   assert.equal(output?.data, first.buffer)
+})
+
+test('relay handoff ignores an expired proof, shares startup, and rejects corrupted downloads before replacement', async (t) => {
+  const dir = tempDir(t)
+  const target = join(dir, 'destination.bin')
+  writeFileSync(target, 'original')
+  let receive!: (data: string) => void
+  const writes: string[] = []
+  let nonce = ''
+  let seq = 0
+  let corrupt = true
+  const frame = (...body: unknown[]) => receive(`__AML_R_${nonce}__:${JSON.stringify([++seq, ...body])}:__AML_E__\r\n`)
+  const relay = openWinRelay(() => ({
+    resize() {}, kill() {}, onExit() {}, onData(fn) { receive = fn },
+    write(line) {
+      writes.push(line)
+      const bootstrap = /aimlab-relay ([a-f0-9]{32})/.exec(line)
+      if (bootstrap) nonce = bootstrap[1]
+      const payload = /^\d+:\.:\d+:(.+)\n$/.exec(line)
+      if (!payload) return
+      const [op, id, offset] = JSON.parse(Buffer.from(payload[1], 'base64').toString())
+      if (op === 'ping') queueMicrotask(() => frame('pong', id))
+      if (op === 'fget') frame('fready', id)
+      if (op === 'fnext' && offset === 0) {
+        frame('data', id, Buffer.from('new').toString('base64'))
+        frame('fmore', id, 3)
+      } else if (op === 'fnext') {
+        frame('fdone', id, offset, createHash('sha256').update(corrupt ? 'bad' : 'new').digest('hex'))
+      }
+    },
+  }), keyResource.ssh!, () => {}, () => {})
+  t.after(() => relay.close())
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const proof = (line: string) => line.match(/'(__AML_SH_\w+)' '(\w+__)'/)!.slice(1).join('')
+  const expired = relay.confirmAuthenticated()
+  t.mock.timers.tick(4500)
+  assert.equal(await expired, false)
+  const retry = Promise.all([relay.confirmAuthenticated(), relay.confirmAuthenticated()])
+  assert.equal(writes.length, 2)
+  assert.notEqual(proof(writes[0]), proof(writes[1]))
+  receive(proof(writes[0]))
+  await assert.rejects(relay.startRelay(), /authentication required/)
+  receive(proof(writes[1]))
+  assert.deepEqual(await retry, [true, true])
+  const ready = Promise.all([relay.startRelay(), relay.startRelay()])
+  assert.equal(writes.filter(line => line.includes('aimlab-relay ')).length, 1)
+  frame('ready', nonce)
+  await ready
+  t.mock.timers.reset()
+  const at = performance.now() + 60_000
+  t.mock.method(performance, 'now', () => at)
+  const count = writes.length
+  await Promise.all([relay.check(), relay.check(), relay.check()])
+  assert.equal(writes.length, count + 1)
+  await assert.rejects(relay.getFile('remote', target), /integrity/)
+  assert.equal(readFileSync(target, 'utf8'), 'original')
+  corrupt = false
+  await relay.getFile('remote', target)
+  assert.equal(readFileSync(target, 'utf8'), 'new')
+  assert.deepEqual(readdirSync(dir), ['destination.bin'])
 })
 
 test('Windows SSH without native ConPTY fails before altering the connection status', async (t) => {
@@ -271,7 +336,7 @@ function pauseRelayOperation() {
   return { paused, resume }
 }
 
-function readyRelay(ops: Partial<Pick<WinRelaySession, 'putFile' | 'getFile'>>): WinRelaySession {
+function readyRelay(ops: Partial<WinRelaySession>): WinRelaySession {
   return {
     writeAuth() {},
     resizeAuth() {},
@@ -336,20 +401,26 @@ test('Windows relay limits overlapping logins and backs off failed logins per SS
       await open(independent)
       assert.equal(launches.length, 2)
 
-      launches[0].exit(255)
-      now += 14_999
-      await assert.rejects(open(second), /正在进行或处于退避/)
-      assert.equal(launches.length, 2)
-      now += 1
-      const secondTerminal = await open(second)
-      assert.equal(launches.length, 3)
-      terminals.close(secondTerminal.termId)
+      let login = launches[0]
+      for (const delay of [15, 30, 60, 120, 120]) {
+        login.exit(255)
+        now += delay * 1000 - 1
+        const count: number = launches.length
+        await assert.rejects(open(second), /正在进行或处于退避/)
+        assert.equal(launches.length, count)
+        now += 1
+        await open(second)
+        assert.equal(launches.length, count + 1)
+        login = launches.at(-1)!
+      }
+      terminals.close((await open(second)).termId)
+      const count = launches.length
       now += 2_999
       await assert.rejects(open(first), /正在进行或处于退避/)
-      assert.equal(launches.length, 3)
+      assert.equal(launches.length, count)
       now += 1
       await open(first)
-      assert.equal(launches.length, 4)
+      assert.equal(launches.length, count + 1)
     })
   }
 })
@@ -370,6 +441,71 @@ test('Windows relay status, background commands, and transfers never start a dis
   assert.deepEqual(launches, [])
 })
 
+test('a missing SSH configuration or deleted resource cannot report a connected local machine', async (t) => {
+  const ssh = relayManager(tempDir(t), [{ ...keyResource, ssh: undefined }])
+  assert.notEqual(ssh.getStatus('deleted').state, 'connected')
+  assert.notEqual((await ssh.checkAlive(keyResource.id)).state, 'connected')
+})
+
+test('a failed native liveness check is shared and stops file transfer until the relay responds', async (t) => {
+  const dir = tempDir(t)
+  const resource = relayResource('idle')
+  const ssh = relayManager(dir, [resource])
+  let healthy = false
+  let checks = 0
+  let transfers = 0
+  const relay = readyRelay({
+    async check() { checks++; if (!healthy) throw new Error('ping timeout') },
+    async getFile() { transfers++; return { bytes: 7 } },
+  })
+  t.mock.method(ssh, 'getRelay', () => relay)
+  const statuses = await Promise.all([ssh.checkAlive(resource.id, { autoConnect: false }), ssh.checkAlive(resource.id)])
+  assert.ok(statuses.every(status => status.state === 'disconnected'))
+  assert.equal(checks, 1)
+  const download = () => ssh.transfer(resource.id, { direction: 'download', remotePath: 'result', localPath: dir })
+  await assert.rejects(download(), /ping timeout/)
+  assert.equal(transfers, 0)
+  healthy = true
+  await download()
+  assert.equal(transfers, 1)
+})
+
+test('Windows commands and shells cannot cross a reconnect while queued or checking liveness', async (t) => {
+  const resource = relayResource('commands')
+  const ssh = relayManager(tempDir(t), [resource])
+  const terminals = new TerminalPool(ssh, () => {}, { nativePty: null })
+  const calls: string[] = []
+  const hold = pauseRelayOperation()
+  const result = { exitCode: 0, stdout: 'ok', stderr: '' }
+  let relay = readyRelay({ async exec(command) {
+    calls.push(command)
+    await hold.paused
+    return result
+  } })
+  t.mock.method(ssh, 'getRelay', () => relay)
+  const background = (cmd: string) => ssh.exec(resource.id, cmd, { autoConnect: false })
+  const started = background('running')
+  const queued = background('queued')
+  await setImmediate()
+  assert.deepEqual(calls, ['running'])
+  const pending = Promise.allSettled([
+    queued, ssh.exec(resource.id, 'foreground'), terminals.open({ kind: 'ssh-shell', resourceId: resource.id }),
+  ])
+  const disconnected = ssh.disconnect(resource.id)
+  relay = readyRelay({
+    async exec(command) { calls.push(command); return result },
+    async openShell() { calls.push('shell'); throw new Error('wrong shell') },
+  })
+  hold.resume()
+  await disconnected
+  await started
+  const outcomes = await pending
+  assert.deepEqual(calls, ['running'])
+  assert.ok(outcomes.every(({ status }) => status === 'rejected'))
+  assert.equal((await background('fresh')).stdout, 'ok')
+  assert.deepEqual(calls, ['running', 'fresh'])
+})
+
 test('Windows relay serializes transfers on one authenticated session and forwards the original destination', async (t) => {
   const dir = tempDir(t)
   const localPath = join(dir, 'sample.bin')
@@ -382,6 +518,7 @@ test('Windows relay serializes transfers on one authenticated session and forwar
   const putFile: WinRelaySession['putFile'] = async (_local, remote, _timeout, beforeCommit) => {
     calls.push(remote)
     if (remote === '~/input files') await hold.paused
+    if (remote === '~/failed.bin') throw new Error('rejected upload')
     beforeCommit?.()
     return { bytes: 7 }
   }
@@ -392,17 +529,18 @@ test('Windows relay serializes transfers on one authenticated session and forwar
   t.mock.method(ssh, 'getRelay', (id: string) => relays.get(id))
   const upload = (id: string, remotePath: string) => ssh.transfer(id, { direction: 'upload', localPath, remotePath })
   const started = upload(first.id, '~/input files')
+  const failed = assert.rejects(upload(first.id, '~/failed.bin'), /rejected upload/)
   const queued = upload(first.id, '~/second.bin')
   const independent = upload(second.id, '~/independent.bin')
-  const all = Promise.allSettled([started, queued, independent])
+  const all = Promise.all([started, failed, queued, independent])
   try {
     assert.deepEqual(await independent, { ok: true, bytes: 7, method: 'relay-native-stream' })
     assert.deepEqual(calls, ['~/input files', '~/independent.bin'])
   } finally {
     hold.resume()
   }
-  assert.deepEqual((await all).map(({ status }) => status), ['fulfilled', 'fulfilled', 'fulfilled'])
-  assert.deepEqual(calls, ['~/input files', '~/independent.bin', '~/second.bin'])
+  await all
+  assert.deepEqual(calls, ['~/input files', '~/independent.bin', '~/failed.bin', '~/second.bin'])
 })
 
 test('Windows relay rejects active and queued transfers after disconnect or profile replacement', async (t) => {

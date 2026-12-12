@@ -8,14 +8,18 @@ import type {
   ClusterProbeResult,
   ResourceRecord,
   ResourceStatusSnapshot,
-  SchedulerKind,
   SshConfig,
   SshTransportMode,
+  TransferProgress,
 } from '../shared/types.ts'
 import type { StateDatabase } from '../storage/db.ts'
+import { buildLoginArgs } from './login-args.ts'
+import type { RelayProgress } from './relay-files.ts'
+import { probeBasic, probeEnvironment, probeExecutables, type ProbeOptions, type ProbeSnapshot } from './probe.ts'
 import { remotePathQuote, shellQuote, toWslPath } from './paths.ts'
 import { openWinRelay, type PtySpawner, type WinRelaySession } from './win-relay.ts'
 
+export { parseClusterProbeOutput } from './probe.ts'
 export { remotePathQuote, shellQuote, toWslPath } from './paths.ts'
 
 export function truncateHeadTail(text: string, maxBytes = 8192): string {
@@ -70,34 +74,23 @@ export function getControlSocketPath(
 }
 
 export function buildControlMasterArgs(ssh: SshConfig, socketPath: string, mode?: SshTransportMode): string[] {
-  const isKey = ssh.authMode === 'key'
-  const args = [
+  return [
     '-M',
     '-S', socketPath,
     '-o', 'ControlMaster=yes',
     '-o', 'ControlPersist=yes',
-    '-o', `StrictHostKeyChecking=${isKey ? 'yes' : 'ask'}`,
-    '-o', `BatchMode=${isKey ? 'yes' : 'no'}`,
-    '-o', 'ConnectionAttempts=1',
-    '-o', 'ConnectTimeout=15',
-    '-o', 'ForwardAgent=no',
-    '-o', 'ClearAllForwardings=yes',
-    '-o', 'ServerAliveInterval=15',
-    '-o', 'ServerAliveCountMax=3',
+    ...buildLoginArgs(ssh, mode === 'wsl_controlmaster' ? 'wsl' : 'posix'),
   ]
-  if (!isKey) {
-    args.push('-o', 'PreferredAuthentications=keyboard-interactive,password,publickey')
-  }
-  if (ssh.proxyJump?.trim()) {
-    args.push('-J', ssh.proxyJump.trim())
-  }
-  if (ssh.identityFile?.trim()) {
-    const identity = ssh.identityFile.trim()
-    args.push('-i', mode === 'wsl_controlmaster' ? toWslPath(identity) : identity)
-  }
-  args.push('-l', ssh.username, '-p', String(ssh.port), ssh.host)
-  return args
 }
+
+// A missing master socket must fail locally instead of starting another SSH connection.
+const REUSE_ONLY_OPTIONS = [
+  '-o', 'ProxyCommand=/bin/false',
+  '-o', 'ControlMaster=no',
+  '-o', 'ControlPersist=no',
+  '-o', 'BatchMode=yes',
+  '-o', 'StrictHostKeyChecking=yes',
+]
 
 export function buildMuxExecArgs(
   ssh: SshConfig,
@@ -105,11 +98,7 @@ export function buildMuxExecArgs(
   opts?: { readonly control?: 'check' | 'exit'; readonly tty?: boolean; readonly command?: string },
 ): string[] {
   const args = [
-    '-o', 'ProxyCommand=/bin/false',
-    '-o', 'ControlMaster=no',
-    '-o', 'ControlPersist=no',
-    '-o', 'BatchMode=yes',
-    '-o', 'StrictHostKeyChecking=yes',
+    ...REUSE_ONLY_OPTIONS,
     '-o', 'ForwardAgent=no',
     '-o', 'ClearAllForwardings=yes',
     '-S', socketPath,
@@ -130,11 +119,7 @@ export function buildMuxExecArgs(
 
 export function buildSftpArgs(ssh: SshConfig, socketPath: string): string[] {
   return [
-    '-o', 'ProxyCommand=/bin/false',
-    '-o', 'ControlMaster=no',
-    '-o', 'ControlPersist=no',
-    '-o', 'BatchMode=yes',
-    '-o', 'StrictHostKeyChecking=yes',
+    ...REUSE_ONLY_OPTIONS,
     '-o', `ControlPath=${socketPath}`,
     '-P', String(ssh.port),
     '-b', '-',
@@ -179,6 +164,22 @@ function exitOf(child: ChildProcess): Promise<number> {
   })
 }
 
+async function waitForTransfer(
+  kind: string, timeoutMs: number, abort: AbortController, copy: Promise<void>, ...exits: Promise<number>[]
+): Promise<number[]> {
+  const timer = setTimeout(() => abort.abort(new Error(`SSH ${kind} timed out after ${timeoutMs}ms`)), timeoutMs)
+  try {
+    const [codes] = await Promise.all([Promise.all(exits), copy])
+    return codes
+  } catch (error) {
+    if (!abort.signal.aborted) abort.abort(error)
+    await copy.catch(() => {})
+    throw abort.signal.reason
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function streamFileUploadViaSsh(
   mode: SshTransportMode,
   sshArgs: string[],
@@ -191,18 +192,9 @@ async function streamFileUploadViaSsh(
   const child = spawn(bin, fullArgs, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, signal: abort.signal })
   let stderr = ''
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk })
-  const timer = setTimeout(() => abort.abort(new Error(`SSH stream upload timed out after ${timeoutMs}ms`)), timeoutMs)
   const copy = pipeline(createReadStream(localPath), child.stdin, { signal: abort.signal })
-  try {
-    const [exitCode] = await Promise.all([exitOf(child), copy])
-    return { stderr, exitCode }
-  } catch (error) {
-    if (!abort.signal.aborted) abort.abort(error)
-    await copy.catch(() => {})
-    throw abort.signal.reason
-  } finally {
-    clearTimeout(timer)
-  }
+  const [exitCode] = await waitForTransfer('stream upload', timeoutMs, abort, copy, exitOf(child))
+  return { stderr, exitCode }
 }
 
 async function streamFileDownloadViaSsh(
@@ -223,30 +215,26 @@ async function streamFileDownloadViaSsh(
   child.stdin.on('error', () => {})
   child.stdin.end()
   const file = createWriteStream(localPath, { mode: 0o600 })
-  const timer = setTimeout(() => abort.abort(new Error(`SSH stream download timed out after ${timeoutMs}ms`)), timeoutMs)
   const copy = pipeline(child.stdout, file, { signal: abort.signal })
-  try {
-    const [exitCode] = await Promise.all([exit, copy])
-    return { bytes, stderr, exitCode }
-  } catch (error) {
-    if (!abort.signal.aborted) abort.abort(error)
-    await copy.catch(() => {})
-    throw abort.signal.reason
-  } finally {
-    clearTimeout(timer)
-  }
+  const [exitCode] = await waitForTransfer('stream download', timeoutMs, abort, copy, exit)
+  return { bytes, stderr, exitCode }
+}
+
+// Package the user's working directory and the private launcher in a single stream.
+export function tarUploadArgs(opts: Pick<SshTransferOptions, 'localPath' | 'uploadDir'>): string[] {
+  return ['-czf', '-', ...(opts.uploadDir ? ['-C', opts.uploadDir, '.'] : []), '-C', opts.localPath, '.']
 }
 
 async function streamTarUploadViaSsh(
   mode: SshTransportMode,
   sshArgs: string[],
-  localDir: string,
+  opts: SshTransferOptions,
   timeoutMs = 600_000,
 ): Promise<{ bytes: number; stderr: string; exitCode: number }> {
   const bin = mode === 'wsl_controlmaster' ? 'wsl.exe' : 'ssh'
   const fullArgs = mode === 'wsl_controlmaster' ? ['--', 'ssh', ...sshArgs] : sshArgs
   const abort = new AbortController()
-  const tar = spawn('tar', ['-czf', '-', '-C', localDir, '.'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, signal: abort.signal })
+  const tar = spawn('tar', tarUploadArgs(opts), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, signal: abort.signal })
   const child = spawn(bin, fullArgs, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, signal: abort.signal })
   let localError = ''
   let remoteError = ''
@@ -254,18 +242,9 @@ async function streamTarUploadViaSsh(
   tar.stdout.on('data', (chunk: Buffer) => { bytes += chunk.byteLength })
   tar.stderr.setEncoding('utf8').on('data', (chunk: string) => { localError += chunk })
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => { remoteError += chunk })
-  const timer = setTimeout(() => abort.abort(new Error(`SSH tar stream timed out after ${timeoutMs}ms`)), timeoutMs)
   const copy = pipeline(tar.stdout, child.stdin, { signal: abort.signal })
-  try {
-    const [tarExit, sshExit] = await Promise.all([exitOf(tar), exitOf(child), copy])
-    return { bytes, stderr: [localError, remoteError].filter(Boolean).join('\n'), exitCode: tarExit || sshExit }
-  } catch (error) {
-    if (!abort.signal.aborted) abort.abort(error)
-    await copy.catch(() => {})
-    throw abort.signal.reason
-  } finally {
-    clearTimeout(timer)
-  }
+  const [tarExit, sshExit] = await waitForTransfer('tar stream', timeoutMs, abort, copy, exitOf(tar), exitOf(child))
+  return { bytes, stderr: [localError, remoteError].filter(Boolean).join('\n'), exitCode: tarExit || sshExit }
 }
 
 function runCommandBinary(
@@ -304,79 +283,14 @@ function runCommandBinary(
   })
 }
 
-export const CLUSTER_PROBE_COMMAND = [
-  'echo "===HOST==="; hostname 2>/dev/null || uname -n',
-  'echo "===SCHED==="',
-  'if command -v sbatch >/dev/null 2>&1; then echo "slurm"',
-  'elif command -v bsub >/dev/null 2>&1; then echo "lsf"',
-  'else echo "direct"; fi',
-  'echo "===QUEUES==="',
-  'if command -v sbatch >/dev/null 2>&1; then sinfo -h -o "%P|%a|%D|%G|%l" 2>/dev/null | head -n 40 || true',
-  'elif command -v bsub >/dev/null 2>&1; then bqueues -w 2>/dev/null | head -n 40 || true',
-  'fi',
-  'echo "===GPU==="; (command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L | head -n 8) || true',
-  'echo "===ENV==="',
-  'which gpumd nep lmp lmp_mpi vasp_std python3 mpirun conda mamba 2>/dev/null || true',
-  'conda env list 2>/dev/null | head -n 15 || true',
-  'module -t avail 2>&1 | head -n 25 || true',
-].join('\n')
-
-export function parseClusterProbeOutput(stdout: string): ClusterProbeResult {
-  let section = ''
-  const hostLines: string[] = []
-  const schedLines: string[] = []
-  const queueLines: string[] = []
-  const gpuLines: string[] = []
-  const envLines: string[] = []
-
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trimEnd()
-    if (line === '===HOST===') { section = 'host'; continue }
-    if (line === '===SCHED===') { section = 'sched'; continue }
-    if (line === '===QUEUES===') { section = 'queues'; continue }
-    if (line === '===GPU===') { section = 'gpu'; continue }
-    if (line === '===ENV===') { section = 'env'; continue }
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    if (section === 'host') hostLines.push(trimmed)
-    else if (section === 'sched') schedLines.push(trimmed)
-    else if (section === 'queues') queueLines.push(trimmed)
-    else if (section === 'gpu') gpuLines.push(trimmed)
-    else if (section === 'env') envLines.push(trimmed)
-  }
-
-  const schedRaw = (schedLines[0] || '').toLowerCase()
-  const scheduler: SchedulerKind = schedRaw === 'slurm' ? 'slurm' : schedRaw === 'lsf' ? 'lsf' : 'direct'
-
-  const queuesSet = new Set<string>()
-  if (scheduler === 'slurm') {
-    for (const line of queueLines) {
-      const part = (line.split('|')[0] || '').replace(/\*+$/, '').trim()
-      if (part) queuesSet.add(part)
-    }
-  } else if (scheduler === 'lsf') {
-    for (const line of queueLines) {
-      const col = (line.split(/\s+/)[0] || '').trim()
-      if (!col || col.toUpperCase() === 'QUEUE_NAME') continue
-      queuesSet.add(col)
-    }
-  }
-
-  return {
-    probedAt: new Date().toISOString(),
-    ...(hostLines[0] ? { hostname: hostLines[0] } : {}),
-    scheduler,
-    queues: [...queuesSet],
-    queuesRaw: queueLines.join('\n'),
-    ...(gpuLines.length > 0 ? { gpuSummary: gpuLines.join('\n') } : {}),
-    ...(envLines.length > 0 ? { envSummary: envLines.join('\n') } : {}),
-  }
-}
-
 const CONNECTION_CHECK_TTL_MS = 5_000
 const RECONNECT_DELAY_MS = 15_000
 const MAX_RECONNECT_DELAY_MS = 120_000
 const RELAY_CANCEL_COOLDOWN_MS = 3_000
+
+function reconnectDelay(failures: number): number {
+  return Math.min(MAX_RECONNECT_DELAY_MS, RECONNECT_DELAY_MS * 2 ** Math.min(3, failures - 1))
+}
 
 function relayPeer(ssh: SshConfig): string {
   const address = (host: string, port: number): string =>
@@ -390,10 +304,10 @@ function relayPeer(ssh: SshConfig): string {
       // Let OpenSSH report malformed jump settings.
     }
   }
-  return address(ssh.host.trim(), ssh.port)
+  return address(ssh.host.trim(), Number(ssh.port))
 }
 
-function relayProfile(ssh: SshConfig): string {
+export function sshConnectionProfile(ssh: SshConfig): string {
   return JSON.stringify([
     ssh.host, ssh.port, ssh.username, ssh.authMode, ssh.identityFile?.trim() || '', ssh.proxyJump?.trim() || '',
     ssh.bastionMenu === true, ssh.preferWslControlMaster !== false,
@@ -428,8 +342,30 @@ interface RelayLogin {
 
 interface SshTransferOptions {
   readonly direction: 'upload' | 'download'
+  readonly uploadDir?: string
   readonly localPath: string
   readonly remotePath: string
+  readonly onProgress?: (progress: TransferProgress) => void
+}
+
+// A disconnected viewer must not affect integrity checks or abort a running transfer.
+function relayProgress(opts: SshTransferOptions, uploadSize?: number, archive = false): RelayProgress | undefined {
+  const notify = opts.onProgress
+  if (!notify) return
+  const start = performance.now()
+  let last = -Infinity
+  return (bytes, sourceSize, verifying) => {
+    const elapsedMs = Math.round(performance.now() - start)
+    if (!verifying && elapsedMs - last < 200) return
+    last = elapsedMs
+    const total = uploadSize ?? sourceSize
+    try {
+      notify({
+        stage: verifying ? 'verify' : archive ? 'archive' : 'transfer', bytes, elapsedMs,
+        totalBytes: total !== undefined && bytes <= total ? total : undefined,
+      })
+    } catch {}
+  }
 }
 
 interface SshTransferResult {
@@ -452,6 +388,17 @@ interface SshCommandResult {
   readonly output: string
 }
 
+async function runInResourceQueue<T>(queue: Map<string, Promise<T>>, resourceId: string, run: () => Promise<T>): Promise<T> {
+  const previous = queue.get(resourceId)
+  const pending = previous ? previous.then(run, run) : run()
+  queue.set(resourceId, pending)
+  try {
+    return await pending
+  } finally {
+    if (queue.get(resourceId) === pending) queue.delete(resourceId)
+  }
+}
+
 export class SshManager {
   readonly db: StateDatabase
   private readonly emit: (ev: AimlabEvent) => void
@@ -460,6 +407,12 @@ export class SshManager {
   private readonly connectionChecks = new Map<string, {
     readonly promise: Promise<ResourceStatusSnapshot>
     readonly autoConnect: boolean
+  }>()
+  private readonly probes = new Map<string, {
+    basic: Promise<ProbeSnapshot>
+    full?: Promise<ProbeSnapshot>
+    names: Set<string>
+    started?: boolean
   }>()
   private readonly connectionEpochs = new Map<string, number>()
   private readonly reconnectBackoff = new Map<string, { failures: number; retryAt: number }>()
@@ -490,6 +443,13 @@ export class SshManager {
     return epoch
   }
 
+  // A resource ID survives reconnects and edits. Deferred work belongs to the
+  // connection on which it was requested, even when the next login looks identical.
+  private connectionKey(resource: ResourceRecord): string {
+    return JSON.stringify([resource.id, this.connectionEpoch(resource.id), resource.kind,
+      resource.ssh && sshConnectionProfile(resource.ssh)])
+  }
+
   private beginRelayLogin(resourceId: string, config: SshConfig): void {
     const peer = relayPeer(config)
     const backoff = this.relayBackoff.get(peer)
@@ -509,8 +469,7 @@ export class SshManager {
       return
     }
     const failures = login.failures + (result === 'failed' ? 1 : 0)
-    const delay = result === 'cancelled' ? RELAY_CANCEL_COOLDOWN_MS :
-      Math.min(MAX_RECONNECT_DELAY_MS, RECONNECT_DELAY_MS * 2 ** Math.min(3, failures - 1))
+    const delay = result === 'cancelled' ? RELAY_CANCEL_COOLDOWN_MS : reconnectDelay(failures)
     this.relayBackoff.set(login.peer, { failures, retryAt: Date.now() + delay })
   }
 
@@ -522,13 +481,14 @@ export class SshManager {
 
   getStatus(resourceId: string): ResourceStatusSnapshot {
     const res = this.db.getResource(resourceId)
-    if (!res || res.kind === 'local') {
+    if (res?.kind === 'local') {
       return { resourceId, state: 'connected', lastCheckedAt: new Date().toISOString() }
     }
+    if (!res?.ssh) return { resourceId, state: 'disconnected' }
     return this.statuses.get(resourceId) ?? {
       resourceId,
       state: 'disconnected',
-      transportMode: res.ssh ? resolveTransportMode(res.ssh) : undefined,
+      transportMode: resolveTransportMode(res.ssh),
     }
   }
 
@@ -614,9 +574,7 @@ export class SshManager {
 
   async checkAlive(resourceId: string, opts?: { readonly autoConnect?: boolean }): Promise<ResourceStatusSnapshot> {
     const res = this.getResourceOrThrow(resourceId)
-    if (res.kind === 'local' || !res.ssh) {
-      return { resourceId, state: 'connected', lastCheckedAt: new Date().toISOString() }
-    }
+    if (res.kind === 'local' || !res.ssh) return this.getStatus(resourceId)
     const mode = resolveTransportMode(res.ssh)
     const autoConnect = opts?.autoConnect !== false
     const current = this.getStatus(resourceId)
@@ -628,7 +586,7 @@ export class SshManager {
     const pending = this.connectionChecks.get(resourceId)
     if (pending) {
       const status = await pending.promise
-      if (autoConnect && !pending.autoConnect && (status.state === 'disconnected' || status.state === 'error')) {
+      if (mode !== 'win_relay' && autoConnect && !pending.autoConnect && (status.state === 'disconnected' || status.state === 'error')) {
         return this.checkAlive(resourceId, opts)
       }
       return status
@@ -685,28 +643,21 @@ export class SshManager {
       return status('connected')
     }
     const failures = (backoff?.failures ?? 0) + 1
-    const delay = Math.min(MAX_RECONNECT_DELAY_MS, RECONNECT_DELAY_MS * 2 ** Math.min(3, failures - 1))
-    this.reconnectBackoff.set(resourceId, { failures, retryAt: Date.now() + delay })
+    this.reconnectBackoff.set(resourceId, { failures, retryAt: Date.now() + reconnectDelay(failures) })
     return status('error', connRes.stderr.toString('utf8').trim() || 'Key authentication failed')
   }
 
   async exec(
     resourceId: string, command: string, opts?: SshCommandOptions,
   ): Promise<SshCommandResult> {
-    if (opts?.autoConnect !== false) return this.executeCommand(resourceId, command, opts)
-    const run = (): Promise<SshCommandResult> => this.executeCommand(resourceId, command, opts)
-    const previous = this.backgroundCommands.get(resourceId)
-    const pending = previous ? previous.then(run, run) : run()
-    this.backgroundCommands.set(resourceId, pending)
-    try {
-      return await pending
-    } finally {
-      if (this.backgroundCommands.get(resourceId) === pending) this.backgroundCommands.delete(resourceId)
-    }
+    const res = this.getResourceOrThrow(resourceId)
+    const key = this.connectionKey(res)
+    const run = (): Promise<SshCommandResult> => this.executeCommand(res, key, command, opts)
+    return opts?.autoConnect === false ? runInResourceQueue(this.backgroundCommands, resourceId, run) : run()
   }
 
-  private async executeCommand(resourceId: string, command: string, opts?: SshCommandOptions): Promise<SshCommandResult> {
-    const res = this.getResourceOrThrow(resourceId)
+  private async executeCommand(res: ResourceRecord, key: string, command: string, opts?: SshCommandOptions): Promise<SshCommandResult> {
+    const resourceId = res.id
     const timeoutMs = opts?.timeoutMs ?? 60000
     const fullCmd = res.kind === 'ssh' && opts?.cwd ? `cd ${remotePathQuote(opts.cwd)} && ${command}` : command
 
@@ -732,7 +683,12 @@ export class SshManager {
     }
 
     if (!res.ssh) throw new Error(`SSH config missing on resource ${resourceId}`)
+    const verify = () => {
+      if (this.connectionKey(this.getResourceOrThrow(resourceId)) !== key) throw new Error('SSH 连接已更改，命令未发送。')
+    }
+    if (opts?.autoConnect === false) verify()
     const status = await this.checkAlive(resourceId, opts)
+    verify()
     if (status.state !== 'connected') {
       throw new Error(`SSH connection "${res.name}" (${resourceId}) is not connected (${status.state}). Open the 连接 (Connections) tab to authenticate once.`)
     }
@@ -770,7 +726,7 @@ export class SshManager {
   ): Promise<SshTransferResult> {
     const res = this.getResourceOrThrow(resourceId)
     if (res.kind !== 'ssh' || !res.ssh) throw new Error(`Transfer requires an SSH resource (${resourceId})`)
-    if (resolveTransportMode(res.ssh) === 'win_relay') return this.queueRelayTransfer(res, res.ssh, opts)
+    if (resolveTransportMode(res.ssh) === 'win_relay') return this.queueRelayTransfer(res, opts)
     const status = await this.checkAlive(resourceId)
     if (status.state !== 'connected') {
       throw new Error(`SSH connection "${res.name}" is not connected. Authenticate once in the 连接 tab.`)
@@ -785,7 +741,7 @@ export class SshManager {
         const args = (command: string): string[] => buildMuxExecArgs(res.ssh!, sshSocket, { command })
         let finalized = false
         try {
-          const streamed = await streamTarUploadViaSsh(mode, args(`umask 077; set -C; cat > ${archive}`), opts.localPath)
+          const streamed = await streamTarUploadViaSsh(mode, args(`umask 077; set -C; cat > ${archive}`), opts)
           if (streamed.exitCode !== 0) throw new Error(`SSH directory upload failed: ${streamed.stderr}`)
           const extracted = await runCommandBinary(mode, args(finalize), undefined, 120_000)
           if (extracted.exitCode !== 0) throw new Error(`Remote tar validation or extract failed: ${extracted.stderr.toString('utf8')}`)
@@ -884,32 +840,36 @@ export class SshManager {
     }
   }
 
-  private async queueRelayTransfer(res: ResourceRecord, config: SshConfig, opts: SshTransferOptions): Promise<SshTransferResult> {
+  private async queueRelayTransfer(res: ResourceRecord, opts: SshTransferOptions): Promise<SshTransferResult> {
     const relay = this.getRelay(res.id)
     if (!relay?.isReady()) throw new Error(`SSH connection "${res.name}" is not connected. Authenticate once in the 连接 tab.`)
-    const profile = relayProfile(config)
+    const key = this.connectionKey(res)
     const isCurrent = (): boolean => {
       const current = this.db.getResource(res.id)
-      return this.getRelay(res.id) === relay && relay.isReady() && current?.kind === 'ssh' &&
-        !!current.ssh && relayProfile(current.ssh) === profile
+      return !!current && this.connectionKey(current) === key && this.getRelay(res.id) === relay && relay.isReady()
     }
     const checkConnection = (): void => {
       if (!isCurrent()) throw new Error('SSH 连接已断开或配置已更改，请重新发起文件传输。')
     }
-    const run = async (): Promise<SshTransferResult> => {
+    return runInResourceQueue(this.relayTransfers, res.id, async (): Promise<SshTransferResult> => {
+      checkConnection()
+      const status = await this.checkAlive(res.id, { autoConnect: false })
+      if (status.state !== 'connected') throw new Error(status.error || 'SSH 连接已断开，请重新登录。')
       checkConnection()
       if (opts.direction === 'download') {
         const localDestination = downloadDestination(opts.localPath, opts.remotePath)
-        const result = await relay.getFile(opts.remotePath, localDestination, 600_000, checkConnection)
+        const result = await relay.getFile(opts.remotePath, localDestination, 600_000, checkConnection, relayProgress(opts))
         return { ok: true, bytes: result.bytes, method: 'relay-native-stream' }
       }
-      if (!statSync(opts.localPath).isDirectory()) {
-        const result = await relay.putFile(opts.localPath, opts.remotePath, 600_000, checkConnection)
+      const source = statSync(opts.localPath)
+      if (!source.isDirectory()) {
+        const result = await relay.putFile(opts.localPath, opts.remotePath, 600_000, checkConnection,
+          relayProgress(opts, source.isFile() ? source.size : undefined))
         return { ok: true, bytes: result.bytes, method: 'relay-native-stream' }
       }
 
       const { remoteTmp, cleanup, finalize } = directoryUploadCommands(opts.remotePath)
-      const tarProc = spawn('tar', ['-czf', '-', '-C', opts.localPath, '.'], {
+      const tarProc = spawn('tar', tarUploadArgs(opts), {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       })
@@ -921,7 +881,7 @@ export class SshManager {
       })
       let finalized = false
       try {
-        const streamed = await relay.putStream(tarProc.stdout, remoteTmp, 600_000, tarExit)
+        const streamed = await relay.putStream(tarProc.stdout, remoteTmp, 600_000, tarExit, relayProgress(opts, undefined, true))
         checkConnection()
         const extracted = await relay.exec(finalize, 120_000)
         if (extracted.exitCode !== 0) throw new Error(`Remote tar validation or extract failed: ${extracted.stderr || extracted.stdout}`)
@@ -933,43 +893,55 @@ export class SshManager {
         await tarExit.catch(() => {})
         if (!finalized && isCurrent()) await relay.exec(cleanup, 10_000).catch(() => {})
       }
-    }
-    const previous = this.relayTransfers.get(res.id)
-    const pending = previous ? previous.then(run, run) : run()
-    this.relayTransfers.set(res.id, pending)
-    try {
-      return await pending
-    } finally {
-      if (this.relayTransfers.get(res.id) === pending) this.relayTransfers.delete(res.id)
-    }
+    })
   }
 
-  async probeResource(resourceId: string): Promise<{ readonly resource: ResourceRecord; readonly probe: ClusterProbeResult }> {
-    const res = this.getResourceOrThrow(resourceId)
-    const out = await this.exec(resourceId, CLUSTER_PROBE_COMMAND, { timeoutMs: 20_000 })
-    if (out.exitCode !== 0 || !out.stdout.includes('===SCHED===')) {
-      const detail = (out.output || out.stderr || out.stdout || '').trim()
-      if (/exec request failed|username\/server\/account/i.test(detail)) {
-        throw new Error(
-          `远程命令执行被堡垒机/网关拒绝 (exitCode=${out.exitCode}: ${detail})。请按任一方式处理后重试：` +
-          `① 在「连接 → 编辑」勾选「堡垒机菜单模式」，重新登录后先选定资产再点击「确认登录（转交连接）」；` +
-          `② 或将用户名改为 账号/资产IP/目标账号 直连目标节点。`,
-        )
+  async probeResource(resourceId: string, options: ProbeOptions = {}): Promise<ProbeSnapshot> {
+    const original = this.getResourceOrThrow(resourceId)
+    const names = probeExecutables(original, options.executables)
+    const key = this.connectionKey(original)
+    const current = () => {
+      const resource = this.db.getResource(resourceId)
+      if (!resource || this.connectionKey(resource) !== key) {
+        throw new Error('探测期间连接已更改，请重新探测。')
       }
-      throw new Error(`集群探测命令执行失败 (exitCode=${out.exitCode})${detail ? `: ${detail}` : '，未收到 ===SCHED=== 输出'}`)
+      return resource
     }
-    const parsed = parseClusterProbeOutput(out.stdout)
-    const probe: ClusterProbeResult = {
-      ...parsed,
-      ...(res.clusterProbe?.skillName ? { skillName: res.clusterProbe.skillName } : {}),
+    const run = (command: string) => {
+      const timeoutMs = (current().probeTimeoutSeconds ?? 60) * 1000
+      return this.exec(resourceId, command, { timeoutMs, autoConnect: false })
     }
-    const updated = this.db.upsertResource({
-      ...res,
-      scheduler: probe.scheduler,
-      clusterProbe: probe,
-    })
-    this.emit({ type: 'resource.updated' })
-    return { resource: updated, probe }
+    const save = (result: ClusterProbeResult): ProbeSnapshot => {
+      const latest = current()
+      const probe = { ...result, skillName: latest.clusterProbe?.skillName }
+      const resource = this.db.upsertResource({ ...latest, clusterProbe: probe })
+      this.emit({ type: 'resource.updated' })
+      return { resource, probe }
+    }
+
+    // Publish the queue list before slow modules and Conda, even on a full probe.
+    let task = this.probes.get(key)
+    if (!task) {
+      const basic = Promise.resolve().then(() => probeBasic(original, run)).then(save)
+      task = { basic, names: new Set() }
+      this.probes.set(key, task)
+    }
+    try {
+      if (options.scope === 'basic') return await task.basic
+      if (task.started && names.some((name) => !task.names.has(name))) {
+        await task.full
+        current()
+        return this.probeResource(resourceId, options)
+      }
+      for (const name of names) task.names.add(name)
+      task.full ??= task.basic.then(({ probe }) => {
+        task.started = true
+        return probeEnvironment(original, probe, [...task.names], run)
+      }).then(save)
+      return await task.full
+    } finally {
+      if (this.probes.get(key) === task && (options.scope !== 'basic' || !task.full)) this.probes.delete(key)
+    }
   }
 
   async disconnect(resourceId: string): Promise<void> {

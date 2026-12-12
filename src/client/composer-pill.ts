@@ -62,6 +62,10 @@ function useMode(sessionId: string) {
 
     const unsubscribe = subscribeComposerEvents((event) => {
       if (event.type === 'ready') {
+        if (pending && !pending.isWrite) {
+          pending.controller.abort()
+          pending = undefined
+        }
         operate()
       } else if (event.type === 'mode.updated' && event.sessionId === sessionId) {
         mode = event.enabled

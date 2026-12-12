@@ -1,11 +1,11 @@
 import xtermCss from '@xterm/xterm/css'
-import { dismissAlert, getStoreSnapshot, subscribeStore } from './api.ts'
+import { dismissAlert } from './api.ts'
 import { AimlabComposerPill } from './composer-pill.ts'
 import { ConnectionsView } from './connections-view.ts'
 import { FlowView } from './flow-view.ts'
-import { JobsView } from './jobs-view.ts'
-import { h, React, type ClientContext } from './runtime.ts'
-import { AimlabBundleConfig, AimlabMainPage, AimlabSidebarIcon } from './settings-view.ts'
+import { JobsView, partialFailureSummary } from './jobs-view.ts'
+import { h, React, useClientStore, type ClientContext } from './runtime.ts'
+import { AimlabBundleConfig, AimlabLogoIcon, AimlabMainPage } from './settings-view.ts'
 import { AIMLAB_CSS } from './styles.ts'
 
 export const name = 'aimatterlab-client'
@@ -30,8 +30,7 @@ function injectStylesheet(): () => void {
 }
 
 function AimlabAlertToasts({ sessionId }: { readonly sessionId: string }) {
-  const [snap, setSnap] = React.useState(getStoreSnapshot)
-  React.useEffect(() => subscribeStore(() => setSnap(getStoreSnapshot()), sessionId), [sessionId])
+  const snap = useClientStore(sessionId)
   if (snap.alerts.length === 0) return null
   return h(
     'div',
@@ -39,13 +38,15 @@ function AimlabAlertToasts({ sessionId }: { readonly sessionId: string }) {
     snap.alerts.map((a) =>
       h(
         'div',
-        { key: a.id, className: `aml-toast ${a.status === 'completed' ? 'is-ok' : 'is-err'}` },
+        { key: a.id, className: `aml-toast ${a.status === 'completed' ? 'is-ok' : a.status === 'partial_failed' ? 'is-partial' : 'is-err'}` },
         h(
           'span',
           null,
-          a.status === 'completed' ? `作业已完成：${a.title}` : `作业异常 (${a.status})：${a.title}`,
+          a.status === 'partial_failed'
+            ? `${a.title} · ${partialFailureSummary(snap.jobs.find((j) => j.id === a.jobId && j.status === a.status)?.nodes)}`
+            : a.status === 'completed' ? `作业已完成：${a.title}` : `作业异常 (${a.status})：${a.title}`,
         ),
-        h('button', { type: 'button', className: 'aml-btn-link', onClick: () => dismissAlert(a.id) }, '×'),
+        h('button', { type: 'button', className: 'aml-btn-link', 'aria-label': '关闭通知', onClick: () => dismissAlert(a.id) }, '×'),
       ),
     ),
   )
@@ -67,30 +68,32 @@ function AimlabSessionView(props: {
 }
 
 function AimlabComposerDisclosure({ session }: { readonly session?: { readonly running?: unknown } }) {
-  const [expanded, setExpanded] = React.useState(false)
+  const [state, setState] = React.useState<'collapsed' | 'hover' | 'pinned'>('collapsed')
+  const expanded = state !== 'collapsed'
   const [btn, setBtn] = React.useState<HTMLButtonElement | null>(null)
-  const pinned = React.useRef(false)
 
   React.useEffect(() => {
     if (!btn) return
     const seat = btn.closest('[data-composer-seat]')
     if (!seat) return
 
-    const pickerOpen = () => Boolean(seat.querySelector('[data-composer-card] [aria-expanded="true"]'))
+    const editing = () => seat.querySelector(
+      '[data-composer-card] [aria-expanded="true"], [data-goal-bar] [aria-expanded="true"], ' +
+      'textarea:focus, input:focus, [contenteditable="true"]:focus',
+    )
     let timer: number | undefined
     const collapse = () => {
-      if (timer !== undefined || pinned.current) return
+      if (timer !== undefined) return
       timer = window.setTimeout(() => {
         timer = undefined
-        if (!seat.matches(':hover') && !pickerOpen()) setExpanded(false)
+        if (!seat.matches(':hover') && !editing()) setState((prev) => prev === 'hover' ? 'collapsed' : prev)
       }, 130)
     }
     const enter = (ev: Event) => {
       if ((ev as PointerEvent).pointerType !== 'mouse' || !seat.parentElement?.querySelector('[data-aml-session-view]')) return
       window.clearTimeout(timer)
       timer = undefined
-      pinned.current = false
-      setExpanded(true)
+      setState((prev) => prev === 'collapsed' ? 'hover' : prev)
     }
     const leave = (ev: Event) => {
       if ((ev as PointerEvent).pointerType === 'mouse') collapse()
@@ -120,10 +123,8 @@ function AimlabComposerDisclosure({ session }: { readonly session?: { readonly r
       'data-aml-composer-disclosure': expanded ? 'expanded' : 'collapsed',
       'aria-expanded': expanded,
       'aria-label': expanded ? '收起对话栏' : session?.running ? '展开对话栏 · 运行中' : '展开对话栏',
-      onClick: () => {
-        pinned.current = !expanded
-        setExpanded(!expanded)
-      },
+      'data-pinned': state === 'pinned' ? '' : undefined,
+      onClick: () => setState(expanded ? 'collapsed' : 'pinned'),
     },
     h('span', { className: 'aml-composer-chevron', 'aria-hidden': true }),
   )
@@ -142,7 +143,7 @@ export function apply(ctx: ClientContext): void {
           order: 25,
           label: () => 'AIMatterLab',
         },
-        AimlabSidebarIcon,
+        AimlabLogoIcon,
       ),
     ),
     ctx.slots.inject('main', () =>
@@ -174,44 +175,22 @@ export function apply(ctx: ClientContext): void {
   )
 
   // 3. Session view tabs: 「流程」「作业」「连接」
-  disposers.push(
-    ctx.slots.inject('conversation.view', () =>
-      ctx.slots.register(
-        {
-          name: 'conversation.view',
-          id: 'aimlab-flow',
-          order: 35,
-          label: () => '流程',
-          inject: (sessionId: string) => ({ viewKey: 'flow', ctx, sessionId }),
-        },
-        AimlabSessionView,
-      ),
-    ),
-    ctx.slots.inject('conversation.view', () =>
-      ctx.slots.register(
-        {
-          name: 'conversation.view',
-          id: 'aimlab-jobs',
-          order: 40,
-          label: () => '作业',
-          inject: (sessionId: string) => ({ viewKey: 'jobs', ctx, sessionId }),
-        },
-        AimlabSessionView,
-      ),
-    ),
-    ctx.slots.inject('conversation.view', () =>
-      ctx.slots.register(
-        {
-          name: 'conversation.view',
-          id: 'aimlab-connections',
-          order: 45,
-          label: () => '连接',
-          inject: (sessionId: string) => ({ viewKey: 'connections', ctx, sessionId }),
-        },
-        AimlabSessionView,
-      ),
-    ),
-  )
+  const tabs = [
+    { viewKey: 'flow', label: '流程', order: 35 },
+    { viewKey: 'jobs', label: '作业', order: 40 },
+    { viewKey: 'connections', label: '连接', order: 45 },
+  ] as const
+  for (const { viewKey, label, order } of tabs) {
+    disposers.push(ctx.slots.inject('conversation.view', () =>
+      ctx.slots.register({
+        name: 'conversation.view',
+        id: `aimlab-${viewKey}`,
+        order,
+        label: () => label,
+        inject: (sessionId: string) => ({ viewKey, ctx, sessionId }),
+      }, AimlabSessionView),
+    ))
+  }
 
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {

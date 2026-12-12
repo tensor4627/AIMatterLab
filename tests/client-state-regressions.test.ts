@@ -157,5 +157,8 @@ test('reconnect refreshes the current session and applies only newer SSE updates
   emit({ type: 'workflow.updated', eventSequence: 6, workflow: workflow('after reconnect') })
   reconnect.resolve(bootstrap({ eventSequence: 5, workflows: [workflow('new')] }))
   await setImmediate()
+  emit({ type: 'workflow.updated', eventSequence: 5, workflow: { ...workflow('new'), title: 'delayed' } })
+  emit({ type: 'job.updated', eventSequence: 4, job: { id: 'deleted-before-snapshot', status: 'running' } })
+  assert.equal(getStoreSnapshot().jobs.length, 0)
   assert.deepEqual(getStoreSnapshot().workflows.map((item) => item.title), ['after reconnect', 'new'])
 })

@@ -157,57 +157,16 @@ test('deleteJob on active SSH workflow removes job, persists pending stop, retri
       id: 'job-wf-active',
       attemptId: 'att-wf',
       kind: 'workflow',
-      title: '17-node DAG',
+      title: 'mixed DAG',
       resourceId: 'cluster-slurm',
       scheduler: 'slurm',
       status: 'running',
       submittedAt: now,
-      nodes: [
-        {
-          nodeId: 'n1',
-          label: 'MD Stage',
-          toolId: 'gpumd',
-          resourceId: 'cluster-slurm',
-          scheduler: 'slurm',
-          schedulerJobId: '5001',
-          attemptId: 'att-wf-n1',
-          localDir: join(dir, 'n1'),
-          remoteDir: '/scratch/scientist/n1',
-          status: 'running',
-          paramsSnapshot: [],
-          concreteFiles: [],
-          outputs: [],
-        },
-        {
-          nodeId: 'n2',
-          label: 'Analysis Stage',
-          toolId: 'pygas',
-          resourceId: 'cluster-slurm',
-          scheduler: 'slurm',
-          schedulerJobId: '5002',
-          attemptId: 'att-wf-n2',
-          localDir: join(dir, 'n2'),
-          remoteDir: '/scratch/scientist/n2',
-          status: 'queued',
-          paramsSnapshot: [],
-          concreteFiles: [],
-          outputs: [],
-        },
-        {
-          nodeId: 'n3',
-          label: 'Post Stage',
-          toolId: 'plot',
-          resourceId: 'cluster-slurm',
-          scheduler: 'slurm',
-          attemptId: 'att-wf-n3',
-          localDir: join(dir, 'n3'),
-          remoteDir: '/scratch/scientist/n3',
-          status: 'pending',
-          paramsSnapshot: [],
-          concreteFiles: [],
-          outputs: [],
-        },
-      ],
+      nodes: (['running', 'queued', 'pending', 'completed', 'failed'] as const).map((status, index) => ({
+        nodeId: `n${index + 1}`, label: status, toolId: 'tool', resourceId: 'cluster-slurm', scheduler: 'slurm',
+        schedulerJobId: status === 'pending' ? undefined : String(5001 + index), attemptId: `att-wf-n${index + 1}`,
+        localDir: dir, status, paramsSnapshot: [], concreteFiles: [], outputs: [],
+      })),
     }))
 
     // Delete while SSH is disconnected -> job vanishes immediately, pending stop stays persisted
@@ -219,13 +178,13 @@ test('deleteJob on active SSH workflow removes job, persists pending stop, retri
     assert.ok(events.some((e) => e.type === 'job.deleted' && e.jobId === 'job-wf-active'))
 
     // Wait a tick for async background processPendingStops attempt while disconnected
-    await new Promise((r) => setTimeout(r, 30))
+    await new Promise(setImmediate)
     assert.equal(execCalls.length, 0)
     const pendingBefore = db.listPendingJobStops()
     assert.equal(pendingBefore.length, 1)
     assert.deepEqual(pendingBefore[0].schedulerJobIds, ['5001', '5002'])
     assert.ok(pendingBefore[0].attemptIds.includes('att-wf'))
-    assert.ok(pendingBefore[0].attemptIds.includes('att-wf-n3'))
+    assert.deepEqual([...pendingBefore[0].attemptIds].sort(), ['att-wf', 'att-wf-n1', 'att-wf-n2'])
     assert.match(pendingBefore[0].lastError || '', /断开/)
 
     // Now SSH reconnects -> onResourceReconnected drains pending stop with full scheduler sweep
@@ -234,7 +193,7 @@ test('deleteJob on active SSH workflow removes job, persists pending stop, retri
     assert.equal(execCalls.length, 1)
     assert.match(execCalls[0].command, /scancel 5001 5002/)
     assert.match(execCalls[0].command, /aimlab:att-wf/)
-    assert.match(execCalls[0].command, /aimlab:att-wf-n3/)
+    assert.doesNotMatch(execCalls[0].command, /500[45]|aimlab:att-wf-n[345]/)
     assert.equal(db.listPendingJobStops().length, 0)
 
     jobs.stop()

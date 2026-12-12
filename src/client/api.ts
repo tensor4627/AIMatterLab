@@ -8,20 +8,14 @@ import type {
   PluginSettings,
   ResourceRecord,
   ResourceStatusSnapshot,
+  TerminalSnapshot,
   ToolTemplate,
+  TransferProgress,
   WorkflowRecord,
 } from '../shared/types.ts'
 import type { ClientContext } from './runtime.ts'
 
-export interface TerminalSnapshot {
-  readonly termId: string
-  readonly kind: 'local' | 'ssh-login' | 'ssh-shell'
-  readonly resourceId: string
-  readonly title: string
-  readonly buffer: string
-  readonly alive: boolean
-  readonly outputOffset?: number
-}
+export type { TerminalSnapshot }
 
 export interface ClientSkillSummary {
   readonly name: string
@@ -90,6 +84,7 @@ const earlyTerminalOutput = new Map<string, TerminalOutput>()
 let openingTerminals = 0
 let eventSource: EventSource | null = null
 let activeSessionId: string | undefined
+let snapshotSequence = -1
 let pendingBootstrap: {
   readonly controller: AbortController
   readonly changes: SequencedSnapshotChange[]
@@ -137,7 +132,7 @@ export class ApiError extends Error {
   }
 }
 
-async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+async function apiFetch<T>(url: string, init?: RequestInit, onProgress?: (value: TransferProgress) => void): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...init,
@@ -146,17 +141,49 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
-  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string; fileId?: string }
+  if (onProgress && res.ok && res.body && res.headers.get('content-type')?.startsWith('application/x-ndjson')) {
+    return readTransfer<T>(res.body, onProgress)
+  }
+  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; code?: string; fileId?: string }
   if (!res.ok) {
     throw new ApiError(data.error || `HTTP ${res.status}`, res.status, { code: data.code, fileId: data.fileId })
   }
+  if (onProgress && data?.ok !== true) throw new Error(data?.error || '未收到传输完成回执，请核对目标文件。')
   return data as T
+}
+
+// Network chunks can split both UTF-8 characters and individual progress frames.
+async function readTransfer<T>(body: ReadableStream<Uint8Array>, onProgress: (value: TransferProgress) => void): Promise<T> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let pending = ''
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      const lines = (pending + decoder.decode(value, { stream: !done })).split('\n')
+      pending = done ? '' : lines.pop()!
+      for (const line of lines) {
+        if (!line.trim()) continue
+        const frame = JSON.parse(line)
+        if (frame.error !== undefined) throw new Error(frame.error)
+        if (frame.ok === true) return frame as T
+        if (frame.progress) onProgress(frame.progress)
+      }
+      if (done) throw new Error('未收到传输完成回执，请核对目标文件。')
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+function apiPost<T>(url: string, payload: object, signal?: AbortSignal): Promise<T> {
+  return apiFetch<T>(url, { method: 'POST', body: JSON.stringify(payload), signal })
 }
 
 function sendTerminalInput(termId: string, data: string): Promise<void> {
   const previous = terminalInputQueues.get(termId) ?? Promise.resolve()
   const pending = previous.then(async () => {
-    await apiFetch('/aimlab/terminals/input', { method: 'POST', body: JSON.stringify({ termId, data }) })
+    await apiPost('/aimlab/terminals/input', { termId, data })
   })
   terminalInputQueues.set(termId, pending)
   // The host may have received failed input. Discard already queued keys and Enter without retrying.
@@ -220,6 +247,9 @@ function applySnapshotChange(ev: SnapshotChange): void {
 }
 
 function applyEvent(ev: AimlabEvent & { readonly eventSequence?: number }): void {
+  // A response can overtake SSE frames already reflected in its snapshot.
+  // A reconnected host may have restarted its counter.
+  if (ev.type === 'ready') snapshotSequence = -1
   if (ev.type === 'ready' || ev.type === 'resource.updated') {
     if (listeners.size || pendingBootstrap || store.loaded) void refreshBootstrap()
   } else if (ev.type === 'mode.updated') {
@@ -249,6 +279,7 @@ function applyEvent(ev: AimlabEvent & { readonly eventSequence?: number }): void
       emitStore()
     }
   } else {
+    if (ev.eventSequence !== undefined && ev.eventSequence <= snapshotSequence) return
     pendingBootstrap?.changes.push(ev)
     applySnapshotChange(ev)
     emitStore()
@@ -279,9 +310,7 @@ export function subscribeComposerEvents(listener: (event: ComposerEvent) => void
 export async function requestComposerMode(sessionId: string, signal: AbortSignal, enabled?: boolean): Promise<boolean> {
   const result = enabled === undefined
     ? await apiFetch<{ enabled?: unknown }>(`/aimlab/mode?sessionId=${encodeURIComponent(sessionId)}`, { signal })
-    : await apiFetch<{ enabled?: unknown }>('/aimlab/mode', {
-        method: 'POST', signal, body: JSON.stringify({ sessionId, enabled }),
-      })
+    : await apiPost<{ enabled?: unknown }>('/aimlab/mode', { sessionId, enabled }, signal)
   if (typeof result?.enabled !== 'boolean') throw new Error('Invalid AIMatterLab mode response')
   return result.enabled
 }
@@ -311,8 +340,7 @@ export async function refreshBootstrap(sessionId?: string): Promise<void> {
     const qs = activeSessionId ? `?sessionId=${encodeURIComponent(activeSessionId)}` : ''
     const data = await apiFetch<BootstrapPayload>(`/aimlab/bootstrap${qs}`, { signal: request.controller.signal })
     if (pendingBootstrap !== request) return
-    const statusMap: Record<string, ResourceStatusSnapshot> = {}
-    for (const st of data.sshStatuses) statusMap[st.resourceId] = st
+    const statusMap = Object.fromEntries(data.sshStatuses.map((st) => [st.resourceId, st]))
     const terminals = new Map(data.terminals
       .filter((terminal) => !request.closedTerminals.has(terminal.termId))
       .map((terminal) => [terminal.termId, mergeTerminalSnapshot(terminal, earlyTerminalOutput.get(terminal.termId))]))
@@ -336,12 +364,15 @@ export async function refreshBootstrap(sessionId?: string): Promise<void> {
       terminals: [...terminals.values()],
       alerts: store.alerts,
     }
+    snapshotSequence = data.eventSequence ?? -1
     applySettingsToDom(data.settings)
     for (const event of request.changes) {
-      if (event.eventSequence === undefined || data.eventSequence === undefined || event.eventSequence > data.eventSequence) {
+      if (event.eventSequence === undefined || event.eventSequence > snapshotSequence) {
         applySnapshotChange(event)
       }
     }
+    const alerts = store.settings?.notifyOnJobDone === false ? [] : store.alerts.filter((a) => store.jobs.some((j) => j.id === a.jobId))
+    store = { ...store, alerts }
     for (const terminal of store.terminals) emitTerminalData(terminal)
   } catch (err) {
     if (pendingBootstrap !== request) return
@@ -377,24 +408,17 @@ export function getStoreSnapshot(): ClientStoreState {
 
 export const clientApi = {
   updateSettings: async (patch: Partial<PluginSettings>) => {
-    const res = await apiFetch<{ settings: PluginSettings }>('/aimlab/settings', {
-      method: 'POST',
-      body: JSON.stringify(patch),
-    })
-    store = { ...store, settings: res.settings }
-    applySettingsToDom(res.settings)
+    const res = await apiPost<{ settings: PluginSettings }>('/aimlab/settings', patch)
+    applySnapshotChange({ type: 'settings.updated', settings: res.settings })
     emitStore()
     return res
   },
 
   saveTool: (tool: ToolTemplate) =>
-    apiFetch<{ customTools: ToolTemplate[] }>('/aimlab/tools', { method: 'POST', body: JSON.stringify({ tool }) }),
+    apiPost<{ customTools: ToolTemplate[] }>('/aimlab/tools', { tool }),
 
-  updateParams: (workflowId: string, nodeId: string, updates: Record<string, string | number | boolean>) =>
-    apiFetch<{ workflow: WorkflowRecord }>('/aimlab/workflows/params', {
-      method: 'POST',
-      body: JSON.stringify({ workflowId, nodeId, updates }),
-    }),
+  updateParams: (workflowId: string, nodeId: string, updates: Record<string, string | number | boolean>, expectedValues: typeof updates) =>
+    apiPost<{ workflow: WorkflowRecord }>('/aimlab/workflows/params', { workflowId, nodeId, updates, expectedValues }),
 
   readConcreteFile: (workflowId: string, nodeId: string, fileId: string) =>
     apiFetch<{ file: { id: string; label: string; relativePath: string; sha256: string }; content: string }>(
@@ -402,16 +426,10 @@ export const clientApi = {
     ),
 
   saveConcreteFile: (workflowId: string, nodeId: string, fileId: string, content: string, expectedSha256?: string) =>
-    apiFetch<{ workflow: WorkflowRecord }>('/aimlab/workflows/file', {
-      method: 'POST',
-      body: JSON.stringify({ workflowId, nodeId, fileId, content, expectedSha256 }),
-    }),
+    apiPost<{ workflow: WorkflowRecord }>('/aimlab/workflows/file', { workflowId, nodeId, fileId, content, expectedSha256 }),
 
   syncFromDisk: (workflowId: string, nodeId?: string) =>
-    apiFetch<{ workflow: WorkflowRecord }>('/aimlab/workflows/sync', {
-      method: 'POST',
-      body: JSON.stringify({ workflowId, nodeId }),
-    }),
+    apiPost<{ workflow: WorkflowRecord }>('/aimlab/workflows/sync', { workflowId, nodeId }),
 
   addAnnotation: (payload: {
     workflowId: string
@@ -420,32 +438,28 @@ export const clientApi = {
     paramKey?: string
     text: string
     status?: 'open' | 'sent' | 'resolved'
-  }) => apiFetch<{ workflow: WorkflowRecord }>('/aimlab/workflows/annotate', { method: 'POST', body: JSON.stringify(payload) }),
+  }) => apiPost<{ workflow: WorkflowRecord }>('/aimlab/workflows/annotate', payload),
 
   submitJob: (payload: Record<string, unknown>) =>
-    apiFetch<{ job: JobRecord }>('/aimlab/jobs/submit', { method: 'POST', body: JSON.stringify(payload) }),
+    apiPost<{ job: JobRecord }>('/aimlab/jobs/submit', payload),
 
   markJobViewed: (jobId: string) =>
-    apiFetch<{ job: JobRecord }>('/aimlab/jobs/view', { method: 'POST', body: JSON.stringify({ jobId }) }),
+    apiPost<{ job: JobRecord }>('/aimlab/jobs/view', { jobId }),
 
   controlJob: (jobId: string, action: 'cancel' | 'ack_error' | 'retry' | 'reconcile', nodeId?: string) =>
-    apiFetch<{ job: JobRecord }>('/aimlab/jobs/control', { method: 'POST', body: JSON.stringify({ jobId, action, nodeId }) }),
+    apiPost<{ job: JobRecord }>('/aimlab/jobs/control', { jobId, action, nodeId }),
 
   deleteJob: async (jobId: string) => {
-    const out = await apiFetch<{
+    const out = await apiPost<{
       deleted: boolean
       jobId: string
       wasActive: boolean
       backgroundStopQueued: boolean
       pendingStops: PendingJobStop[]
-    }>('/aimlab/jobs/delete', { method: 'POST', body: JSON.stringify({ jobId }) })
+    }>('/aimlab/jobs/delete', { jobId })
     if (out.deleted) {
-      store = {
-        ...store,
-        jobs: store.jobs.filter((j) => j.id !== jobId),
-        alerts: store.alerts.filter((a) => a.jobId !== jobId),
-        pendingStops: out.pendingStops ?? store.pendingStops,
-      }
+      applySnapshotChange({ type: 'job.deleted', jobId })
+      if (out.pendingStops) applySnapshotChange({ type: 'job.stops.updated', pendingStops: out.pendingStops })
       emitStore()
     }
     return out
@@ -462,25 +476,19 @@ export const clientApi = {
     ),
 
   saveResource: (payload: Record<string, unknown>) =>
-    apiFetch<{ resource: ResourceRecord; status: ResourceStatusSnapshot }>('/aimlab/resources', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    apiPost<{ resource: ResourceRecord; status: ResourceStatusSnapshot }>('/aimlab/resources', payload),
 
   deleteResource: (resourceId: string) =>
-    apiFetch<{ deleted: boolean }>('/aimlab/resources/delete', { method: 'POST', body: JSON.stringify({ resourceId }) }),
+    apiPost<{ deleted: boolean }>('/aimlab/resources/delete', { resourceId }),
 
   probeResource: async (resourceId: string) => {
-    const out = await apiFetch<{ resource: ResourceRecord; probe: ClusterProbeResult }>('/aimlab/resources/probe', {
-      method: 'POST',
-      body: JSON.stringify({ resourceId }),
-    })
+    const out = await apiPost<{ resource: ResourceRecord; probe: ClusterProbeResult }>('/aimlab/resources/probe', { resourceId })
     await refreshBootstrap(activeSessionId)
     return out
   },
 
   checkSsh: (resourceId: string) =>
-    apiFetch<{ status: ResourceStatusSnapshot }>('/aimlab/ssh/check', { method: 'POST', body: JSON.stringify({ resourceId }) }),
+    apiPost<{ status: ResourceStatusSnapshot }>('/aimlab/ssh/check', { resourceId }),
 
   activateRelay: async (resourceId: string) => {
     const input = store.terminals
@@ -491,32 +499,27 @@ export const clientApi = {
     } catch {
       throw new Error('终端输入发送失败，请确认登录状态后再转交连接。')
     }
-    const out = await apiFetch<{ activated: true; status: ResourceStatusSnapshot }>('/aimlab/ssh/activate', {
-      method: 'POST',
-      body: JSON.stringify({ resourceId }),
-    })
+    const out = await apiPost<{ activated: true; status: ResourceStatusSnapshot }>('/aimlab/ssh/activate', { resourceId })
     await refreshBootstrap(activeSessionId)
     return out
   },
 
   disconnectSsh: (resourceId: string) =>
-    apiFetch<{ status: ResourceStatusSnapshot }>('/aimlab/ssh/disconnect', { method: 'POST', body: JSON.stringify({ resourceId }) }),
+    apiPost<{ status: ResourceStatusSnapshot }>('/aimlab/ssh/disconnect', { resourceId }),
 
-  transferFile: (resourceId: string, direction: 'upload' | 'download', localPath: string, remotePath: string) =>
+  transferFile: (resourceId: string, direction: 'upload' | 'download', localPath: string, remotePath: string,
+    onProgress?: (value: TransferProgress) => void) =>
     apiFetch<{ ok: true; bytes?: number; method: string }>('/aimlab/ssh/transfer', {
-      method: 'POST',
+      method: 'POST', headers: onProgress ? { accept: 'application/x-ndjson' } : {},
       body: JSON.stringify({ resourceId, direction, localPath, remotePath }),
-    }),
+    }, onProgress),
 
   openTerminal: async (kind: 'local' | 'ssh-login' | 'ssh-shell', resourceId: string) => {
     ensureSse()
     openingTerminals++
     try {
       const previousStatus = store.sshStatuses[resourceId]
-      const out = await apiFetch<{ terminal: TerminalSnapshot; status?: ResourceStatusSnapshot }>('/aimlab/terminals/open', {
-        method: 'POST',
-        body: JSON.stringify({ kind, resourceId }),
-      })
+      const out = await apiPost<{ terminal: TerminalSnapshot; status?: ResourceStatusSnapshot }>('/aimlab/terminals/open', { kind, resourceId })
       const { termId } = out.terminal
       const current = store.terminals.find((terminal) => terminal.termId === termId)
       const buffered = mergeTerminalSnapshot(out.terminal, earlyTerminalOutput.get(termId))
@@ -540,10 +543,10 @@ export const clientApi = {
   sendTerminalInput,
 
   resizeTerminal: (termId: string, cols: number, rows: number) =>
-    apiFetch('/aimlab/terminals/resize', { method: 'POST', body: JSON.stringify({ termId, cols, rows }) }),
+    apiPost('/aimlab/terminals/resize', { termId, cols, rows }),
 
   closeTerminal: async (termId: string) => {
-    await apiFetch('/aimlab/terminals/close', { method: 'POST', body: JSON.stringify({ termId }) })
+    await apiPost('/aimlab/terminals/close', { termId })
     pendingBootstrap?.openedTerminals.delete(termId)
     pendingBootstrap?.closedTerminals.add(termId)
     store = { ...store, terminals: store.terminals.filter((t) => t.termId !== termId) }

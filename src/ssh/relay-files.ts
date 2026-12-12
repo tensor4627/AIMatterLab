@@ -11,6 +11,7 @@ type UploadOp = 'fput' | 'fdata' | 'fend'
 type UploadAck = { op: UploadOp; offset: number; resolve: () => void; reject: (err: Error) => void }
 type Download = { frame: (msg: unknown[]) => void; fail: (err: Error) => void }
 type Send = (msg: unknown[]) => void
+export type RelayProgress = (bytes: number, totalBytes?: number, verifying?: boolean) => void
 const asError = (err: unknown): Error => err instanceof Error ? err : new Error(String(err))
 
 export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => number, send: Send, sendBestEffort: Send) {
@@ -40,6 +41,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
       for (const download of downloads.values()) download.fail(err)
     },
     async putStream(source: Readable, remotePath: string, timeoutMs = 600_000, beforeCommit?: Promise<void>,
+      onProgress?: RelayProgress,
       target?: { readonly sourceName: string; readonly check?: () => void }) {
       const id = nextId()
       const abort = new AbortController()
@@ -81,6 +83,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
         started = true
         await sendOp('fput', 0, remotePath, ...(target ? [target.sourceName] : []))
         let bytes = 0
+        onProgress?.(bytes)
         const hash = createHash('sha256')
         for await (const chunk of source) {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
@@ -90,11 +93,13 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
             await sendOp('fdata', bytes + piece.length, bytes, piece.toString('base64'))
             hash.update(piece)
             bytes += piece.length
+            onProgress?.(bytes)
           }
         }
         if (beforeCommit) await wait(beforeCommit)
         target?.check?.()
         signal.throwIfAborted()
+        onProgress?.(bytes, undefined, true)
         await sendOp('fend', bytes, bytes, hash.digest('hex'))
         return { bytes }
       } catch (err) {
@@ -110,7 +115,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
         }
       }
     },
-    async getFile(remotePath: string, localPath: string, timeoutMs = 600_000, beforeCommit?: () => void) {
+    async getFile(remotePath: string, localPath: string, timeoutMs = 600_000, beforeCommit?: () => void, onProgress?: RelayProgress) {
       await ensureRelay()
       const parent = dirname(localPath)
       await mkdir(parent, { recursive: true })
@@ -122,6 +127,7 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
       try {
         const result = await new Promise<{ bytes: number }>((resolve, reject) => {
           let phase: 'opening' | 'receiving' | 'writing' | 'closed' = 'opening'
+          let totalBytes: number | undefined
           let bytes = 0
           let received = 0
           let chunks: Buffer[] = []
@@ -145,8 +151,11 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
             fail: finish,
             frame: ([type, , value, hash]) => {
               if (type === 'error') { finish(new Error(String(value))); return }
-              if (type === 'fready' && phase === 'opening') requestNext()
-              else if (type === 'data' && phase === 'receiving' && typeof value === 'string') {
+              if (type === 'fready' && phase === 'opening') {
+                if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) totalBytes = value
+                onProgress?.(bytes, totalBytes)
+                requestNext()
+              } else if (type === 'data' && phase === 'receiving' && typeof value === 'string') {
                 const piece = Buffer.from(value, 'base64')
                 received += piece.length
                 if (received > 16384) { finish(new Error('Remote file download window overflow')); return }
@@ -160,9 +169,11 @@ export function relayFiles(ensureRelay: () => Promise<void>, nextId: () => numbe
                   if (bytesWritten !== block.length) throw new Error('Short local download write')
                   bytes += bytesWritten
                   digest.update(block)
+                  onProgress?.(bytes, totalBytes)
                   requestNext()
                 }).catch((err) => finish(asError(err)))
               } else if (type === 'fdone' && phase === 'receiving' && received === 0 && value === bytes && hash === digest.digest('hex')) {
+                onProgress?.(bytes, totalBytes, true)
                 finish()
               } else finish(new Error('Remote file download integrity or order mismatch'))
             },

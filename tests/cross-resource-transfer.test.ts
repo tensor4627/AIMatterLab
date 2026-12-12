@@ -19,6 +19,7 @@ test('cross-resource artifacts stage on the host before downstream upload and su
       const calls: string[] = []
       let submitted: JobRecord | undefined
       const ssh = {
+        getStatus: () => ({ state: 'connected' }),
         async transfer(resource: string, options: { direction: 'upload' | 'download'; localPath: string; remotePath: string }) {
           calls.push(`${resource} ${options.direction}`)
           if (options.direction === 'download') {
@@ -65,6 +66,8 @@ test('cross-resource artifacts stage on the host before downstream upload and su
       db.upsertWorkflow(workflow)
       submitted = await jobs.submitJob({ sessionId: workflow.sessionId, workflowId: workflow.id, kind: 'workflow' })
       assert.deepEqual(calls, ['source upload', 'source submit'])
+      // Edits to the template cannot remove the artifact requirement of an existing job.
+      db.upsertWorkflow({ ...workflow, revision: 2, edges: [] })
       await jobs.pollOnce()
 
       assert.deepEqual(calls, downloadSucceeds
@@ -73,6 +76,11 @@ test('cross-resource artifacts stage on the host before downstream upload and su
       const downstream = db.getJob(submitted.id)?.nodes.find((node) => node.nodeId === 'downstream')
       assert.equal(downstream?.status, downloadSucceeds ? 'queued' : 'failed')
       if (!downloadSucceeds) assert.match(downstream?.errorSummary ?? '', /artifact is unavailable/)
+      else {
+        const failed = { ...submitted.nodes[1], status: 'failed' as const }
+        db.upsertJob({ ...submitted, status: 'partial_failed', nodes: [submitted.nodes[0], failed] })
+        await assert.rejects(jobs.controlJob(submitted.id, 'retry', failed.nodeId), /上游/)
+      }
     })
   }
 })

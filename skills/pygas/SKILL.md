@@ -7,6 +7,7 @@ description: pyGAS 集体变量 (CV)、偏置势 (Bias) 构建与验证、WTMeta
 
 ## 核心路线
 - `pygas.build`: 构建并序列化 CV / Bias 计算图（输出 `.pt` / AOTI 产物与 `GAScfg`）。
+- 在需要偏置验证的执行节点中设置 `biasValidation.required=true`，并提供 `biasValidation.command`。命令须在实际计算环境中加载目标产物，验证失败时返回非零状态。指定 AOTI 时检查实际加载的后端并禁止回退。核对验证日志后再报告兼容性。
 - `bias.validate`: 在**真实目标计算环境**重载序列化偏置，校验原子数 `n_atoms`、物种顺序、周期边界、邻居截断 `neighbor_rc`、`max_neighbors`、力与位力。
 - `pygas.reweight` / `pygas.opes-reweight`: WTMetaD 与 OPES 自由能面重加权。
 

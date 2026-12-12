@@ -11,12 +11,14 @@ import {
   buildBatchedDagSubmitCommand,
   buildBatchedPollCommand,
   buildRunWrapperScript,
+  buildSlurmHeader,
   buildStopJobCommand,
   parseBatchedPollOutput,
   parseReconcileOutput,
   resolveSchedulerDefaults,
 } from '../src/jobs/scripts.ts'
-import type { JobNodeState, PluginSettings, ResourceRecord, SshConfig } from '../src/shared/types.ts'
+import { normalizeSlurmOptions } from '../src/shared/slurm.ts'
+import type { JobNodeState, ResourceRecord, SshConfig } from '../src/shared/types.ts'
 import { buildWslPtyArgs, spawnWslPty } from '../src/ssh/terminal.ts'
 import {
   buildControlMasterArgs,
@@ -86,28 +88,69 @@ test('SSH transport resolves ControlMaster on POSIX/WSL and win_relay on pure Wi
   assert.equal(wslPtyArgs[7], 'ssh')
 })
 
+test('Slurm options reject extra arguments, reserved fields and malformed values', () => {
+  for (const name of [
+    'comment', 'comm', 'dependency', 'output', 'error', 'job-name', 'job_name', 'chdir',
+    'parsable', 'quiet', 'wait', 'wrap', 'array', 'test-only', 'version', 'qos', 'clusters',
+    'reservation --wait', 'bad\nkey', '--constraint', 'constraint=x', 'A',
+  ]) {
+    assert.throws(() => normalizeSlurmOptions({ slurmOptions: { [name]: 'x' } }), /slurmOptions/)
+  }
+  for (const value of ['a\n#SBATCH --wait', 'a\r', 'a\t--quiet', 'a --wrap=x', '--quiet', 'x#', 'a\\', '"', '', false, null, 12]) {
+    assert.throws(() => normalizeSlurmOptions({ qos: value }), /Slurm/)
+    assert.throws(() => normalizeSlurmOptions({ slurmOptions: { constraint: value } }), /Slurm/)
+  }
+  for (const slurmOptions of [[], 'text', false, null, { time: true }]) {
+    assert.throws(() => normalizeSlurmOptions({ slurmOptions }), /Slurm/)
+  }
+  assert.throws(() => normalizeSlurmOptions({ slurmOptions: { partition: 'p' } }, { defaults: true }), /专属字段/)
+})
+
+test('Slurm defaults and per-job options merge without changing resource settings', () => {
+  const resource: ResourceRecord = {
+    id: 'c1', name: 'Cluster', kind: 'ssh', scheduler: 'slurm', toolEnvs: {},
+    schedulerDefaults: {
+      partition: 'gpu', account: 'science', cpus: 2, gpus: 1, qos: 'normal',
+      slurmOptions: { constraint: 'a100', exclusive: true, 'site-tag': 'lab' },
+    },
+    createdAt: '', updatedAt: '',
+  }
+  const options = { jobName: 'sample', attemptId: 'att-1', workDir: '~/run' }
+  const defaults = resolveSchedulerDefaults(resource, {
+    qos: 'high',
+    slurmOptions: { partition: 'special', constraint: '[h100|a100]&gpu', reservation: 'team-1' },
+  })
+  const script = buildSlurmHeader({ ...options, defaults })
+  assert.deepEqual(script.split('\n').filter((line) => line.startsWith('#SBATCH')).slice(5), [
+    '#SBATCH --qos=high', '#SBATCH --partition=special', '#SBATCH --account=science',
+    '#SBATCH --cpus-per-task=2', '#SBATCH --gres=gpu:1', '#SBATCH --constraint=[h100|a100]&gpu',
+    '#SBATCH --exclusive', '#SBATCH --site-tag=lab', '#SBATCH --reservation=team-1',
+  ])
+  const original = buildSlurmHeader({ ...options, defaults: resolveSchedulerDefaults(resource) })
+  assert.match(original, /--qos=normal\n#SBATCH --partition=gpu/)
+  assert.match(original, /--constraint=a100/)
+  assert.doesNotMatch(original, /--reservation/)
+  const lsf = resolveSchedulerDefaults({ ...resource, scheduler: 'lsf' })
+  assert.equal(lsf?.qos, undefined)
+  assert.equal(lsf?.slurmOptions, undefined)
+})
+
 test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit trap + AOTI gate', () => {
   const wrapper = buildRunWrapperScript({
     attemptId: 'att-123',
     command: 'gpu-sampling',
     envActivate: 'conda activate pygas',
     preCommands: ["if [ -e '../n1/restart.xyz' ]; then ln -sf '../n1/restart.xyz' 'restart.xyz'; fi"],
-    biasValidation: { required: true, explicitAoti: true },
+    biasValidation: { required: true, explicitAoti: true, command: 'check-engine --load bias.pt --aoti' },
   })
   assert.match(wrapper, /trap aimlab_write_exit EXIT/)
   assert.match(wrapper, /\.aimlab-exit\.json/)
   assert.match(wrapper, /ln -sf '\.\.\/n1\/restart\.xyz'/)
-  assert.match(wrapper, /no fallback allowed/i)
+  assert.match(wrapper, /check-engine --load bias\.pt --aoti[\s\S]*exit "\$validation_status"[\s\S]*gpu-sampling/)
+  assert.throws(() => buildRunWrapperScript({
+    attemptId: 'missing', command: 'compute', biasValidation: { required: true },
+  }), /biasValidation.command/)
 
-  const settings: PluginSettings = {
-    defaultResourceId: 'local',
-    pollIntervalSec: 15,
-    notifyOnJobDone: true,
-    uiFontSize: 13,
-    terminalFontSize: 13,
-    defaultFlowLayout: 'graph',
-    logTailLines: 200,
-  }
   const resWithDefaults: ResourceRecord = {
     id: 'c1',
     name: 'Cluster',
@@ -121,7 +164,7 @@ test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit
     createdAt: '2026-12-11T00:00:00Z',
     updatedAt: '2026-12-11T00:00:00Z',
   }
-  const resolved = resolveSchedulerDefaults(resWithDefaults, settings)
+  const resolved = resolveSchedulerDefaults(resWithDefaults)
   assert.equal(resolved?.partition, 'a100-gpu')
   assert.equal(resolved?.queue, 'gpu_normal')
 
@@ -129,8 +172,8 @@ test('Slurm & LSF batched DAG submit scripts chain dependencies and include exit
     ...resWithDefaults,
     schedulerDefaults: undefined,
   }
-  assert.equal(resolveSchedulerDefaults(resWithoutDefaults, settings)?.partition, undefined)
-  assert.equal(resolveSchedulerDefaults(resWithoutDefaults, settings)?.queue, undefined)
+  assert.equal(resolveSchedulerDefaults(resWithoutDefaults)?.partition, undefined)
+  assert.equal(resolveSchedulerDefaults(resWithoutDefaults)?.queue, undefined)
 
   const slurmCmd = buildBatchedDagSubmitCommand('slurm', [
     { nodeId: 'n1', workDir: '/work/n1', scriptName: 'job.slurm', parentNodeIds: [] },
@@ -495,7 +538,8 @@ test('relay directory upload validates both tar completion and archive integrity
     const single = await manager.exec(resource.id, 'wc -c < single.bin', { cwd: '~' })
     assert.equal(Number(single.stdout), payload.length)
 
-    manager.getRelay = () => ({
+    // Keep one relay identity throughout each transfer, including pre-commit checks.
+    const staged = {
       ...relay,
       async putStream(source, archive, timeout, beforeCommit) {
         const up = await relay.putStream(source, archive, timeout, beforeCommit)
@@ -504,16 +548,13 @@ test('relay directory upload validates both tar completion and archive integrity
         assert.equal(truncate.exitCode, 0)
         return up
       },
-    })
+    } satisfies WinRelaySession
+    manager.getRelay = () => staged
     await assert.rejects(manager.transfer(resource.id, { direction: 'upload', localPath: local, remotePath: '~/broken-destination' }), /tar validation or extract failed/)
     assert.equal(existsSync(broken), false)
 
-    manager.getRelay = () => ({
-      ...relay,
-      putStream(source, archive, timeout, beforeCommit) {
-        return relay.putStream(source, archive, timeout, beforeCommit!.then(() => { throw new Error('tar failed (2): fixture') }))
-      },
-    })
+    staged.putStream = (source, archive, timeout, beforeCommit) =>
+      relay.putStream(source, archive, timeout, beforeCommit!.then(() => { throw new Error('tar failed (2): fixture') }))
     await assert.rejects(manager.transfer(resource.id, { direction: 'upload', localPath: local, remotePath: '~/failed-producer-destination' }), /tar failed \(2\)/)
     assert.equal(existsSync(failed), false)
   } finally {

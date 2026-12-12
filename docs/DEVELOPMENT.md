@@ -1,76 +1,92 @@
 # AIMatterLab 开发与架构文档 (DEVELOPMENT)
 
-本文档记录 AIMatterLab 作为 DeepSeek Harness（DSH）插件的具体工程实现架构，与纯产品视角的 [SPEC.md](../SPEC.md) 分离维护。
+本文档记录 AIMatterLab 作为 DeepSeek Harness（DSH）插件的具体工程实现架构，与纯产品视角的 [SPEC.md](../SPEC.md) 分离维护。[不变量和回归检查](INVARIANTS.md) 按产品要求列出反例、修复依据和验证范围。
 
 ## 1. DSH 插件形态与 UI 插槽架构
 
-- **插件分发形态**：单一跨平台（Windows / macOS / Linux）Node ESM + Browser 客户端 `.tgz` 包（对标 DSH 原生插件范式如 CodeRuler，零生产期原生编译依赖）。
+- **插件包** 同一份 `.tgz` 包含 Node ESM 宿主、浏览器客户端、插件清单和手册。原生 Windows SSH 登录依赖可用的 ConPTY 终端组件，详见第 5 节。
 - **Cordis 宿主挂载**：[cordis.patch.yml](../cordis.patch.yml) 注入 `aimatterlab-host`，[src/host/index.ts](../src/host/index.ts) 懒初始化核心服务并在 `dispose` 时清理定时器、终端与数据库连接。
 - **客户端单文件打包**：[tools/build-client.mjs](../tools/build-client.mjs) 通过 `tsconfig.client.json` 编译 `src/client/`，并将模块与内联的 `@xterm/xterm`、`@xterm/addon-fit`、`xterm.css` 一起打包为 `dist/client/client.js`，通过 `window.__ModuleLoader__.load({ id: 'aimatterlab', ... })` 挂载。
 - **DSH UI Slots 映射**：
   - `sidebar.panellist`（`id: 'aimatterlab'`）与 `main`（`key: 'aimatterlab'`）：侧边栏插件区专门条目及控制中心。
   - `plugins.bundle.config`（`key: 'aimatterlab'`）：DSH 插件管理页内嵌配置卡。
   - `conversation.view`：注册 `流程`（`aimlab-flow`）、`作业`（`aimlab-jobs`）、`连接`（`aimlab-connections`）三个可切换页签。
+  - `conversation.input.left` 只注册一个 AIMatterLab 开关。按 `sessionId` 挂载组件，关闭时显示白底，启用时按当前会话的流程和作业显示状态。状态优先级见 [SPEC 第 4 节](../SPEC.md) 和 [composer-pill-state.ts](../src/client/composer-pill-state.ts)。
   - `conversation.input.dock` + `:has([data-aml-session-view])` CSS 规则（[src/client/styles.ts](../src/client/styles.ts)）：自动收起宿主左侧会话栏，并将底部对话输入区保持为默认缩进的悬停展开条。
-- **轻量零重型前端策略**：不引入 Monaco、ECharts、React Flow 等重型库；使用纯 SVG + DOM 实现可缩放/可收起小图的 [dag-canvas.ts](../src/client/dag-canvas.ts)（编辑态/小图态/作业状态三合一）、原生等宽源文件直编器、轻量 SVG 折线图、完成/异常 Toast 通知条（响应 `job.alert` 与 `notifyOnJobDone`），以及按需实例化的 `xterm.js` 终端。
+- **会话同步** [composer-pill.ts](../src/client/composer-pill.ts) 通过 `GET/POST /aimlab/mode` 读写模式，启用后从 `GET /aimlab/activity` 读取该会话的流程和流程作业。这两个接口要求宿主确认访问者为所有者。写入回执不明时先回读模式。
+- **事件与快照** 所有视图共用 `/aimlab/events` 事件流，`mode.updated` 只发给所有者。切换会话时取消旧请求。连接恢复时重新取快照，按 `eventSequence` 补入快照之后的变更。全局作业列表独立于底栏的会话筛选。
+- **可视化** [dag-canvas.ts](../src/client/dag-canvas.ts) 使用 SVG 和 DOM 渲染流程编辑、折叠小图和作业状态。源文件使用等宽文本编辑器，曲线使用 SVG，内置终端按需实例化 `xterm.js`。
 
 ## 2. 持久化存储模型 (`node:sqlite`)
 
 [src/storage/db.ts](../src/storage/db.ts) 使用 Node >= 24.9 内置 `node:sqlite`（WAL 模式），数据目录默认为 `~/.dsh/plugin-data/aimatterlab`（支持 `AIMLAB_DATA_DIR` 覆盖）：
 
-1. **`resources` 表**：本机及 SSH 计算资源配置与工具环境绑定（`toolEnvs`），支持单资源调度默认参数（分区/队列/GPU）并回退至全局设置。
+1. **`resources` 表** 保存本机及 SSH 资源配置、工具环境绑定（`toolEnvs`）、探测超时（`probeTimeoutSeconds`）和调度默认值（`schedulerDefaults`）。分区、队列、账户等由对应资源提供，`defaultResourceId` 只指定默认资源。
 2. **`workflows` 表**：按会话索引的计算流程图、节点、边、参数分层、确定形式文件索引与批注（单行 JSON 原子读写）。
 3. **`jobs` 表**：全局作业记录、提交标识 `attemptId`、节点状态快照、未查看/异常处理状态及提交时间。
-4. **`settings.json` / `tools.json`**：插件全局设置与用户/Agent 保存的可复用工具模板。
+4. **`pending_job_stops` 表** 按资源保存待停止的作业号、提交标识、未确认的尝试及最近一次错误。删除面板记录后仍可继续处理。
+5. **`session_modes` 表** 以 `session_id` 为主键，启用时写入，关闭时移除记录。无记录的会话默认关闭。
+6. **`settings.json` 和 `tools.json`** 分别保存全局设置与自定义工具模板。
 
-作业面板三级排序（共享于 [src/shared/job-sort.ts](../src/shared/job-sort.ts)，服务端与客户端共用单一实现）：
+[job-sort.ts](../src/shared/job-sort.ts) 统一前后端的作业排序与删除判断。删除时检查作业及其所有节点，任一节点仍可能执行（含 `unknown`）就需要处理停止请求。
+
 - **Tier 0（置顶）**：未查看的已完成作业（`completed && needsAttention && !lastViewedAt`）或未处理的异常作业（`(failed | unknown) && !errorHandled`），异常优先于完成。
-- **Tier 1（中段）**：`pending` / `submitting` / `queued` / `running`。
+- **Tier 1（中段）**：`pending` / `submitting` / `queued` / `running` / `partial_failed`。
 - **Tier 2（底部）**：已查看的已完成作业、已处理的异常作业（`errorHandled === true`）及 `cancelled`。
-- 同级内按 `submittedAt` 倒序（最新提交在前）。
+- 置顶层内先区分异常与完成，再按 `submittedAt` 倒序排列。其余层内按 `submittedAt` 倒序排列。`notifyOnJobDone` 控制 `job.alert` 弹窗，关闭后仍保存作业状态和待处理标记。
 
 ## 3. 确定形式落盘与双向同步引擎
 
 - **工作区落盘约定**：每个计算流程的确定形式文件落盘在 `<workspaceRoot>/.aimatterlab/workflows/<workflowId>/nodes/<nodeId>/` 下，含路径逃逸校验（`safeResolveContained`）。
-- **双规则解析器**（[src/workflows/concrete-sync.ts](../src/workflows/concrete-sync.ts)）：
+- **流程图** [dag-layout.ts](../src/client/dag-layout.ts) 只计算显示位置。紫色工具、黄色用户输入、蓝色中间产物和绿色目标输出独立于状态点。端口 `role` 可取 `user_input`、`intermediate`、`target`、`auxiliary`。无显式标记时，从未连接的非可选输入、具名交接和终态节点声明的输出推断。每个新作业在 `nodes[].ports` 保留提交时的端口，旧作业沿用其输出名和已有依赖。聚合连线与筛选异常分支不改变执行依赖。
+- **差异预览** [param-review.ts](../src/client/param-review.ts) 与写盘共用绑定函数。在同一份草稿中按绑定文件版本读取一次，显示修改前后的值和行号。冲突、过大文件或截断都应明确提示。
+- **双规则解析器** [src/shared/param-bindings.ts](../src/shared/param-bindings.ts)
   - `json_path`：原生 `JSON.parse` / `JSON.stringify` 按点分及下标路径定向读写。
   - `line_regex`：按行正则精准替换或读取标量指令（如 GPUMD `run.in` / `nep.in`）；自动跳过以 `#` 开头的注释行（除非规则本身以 `#` 开头匹配 `#SBATCH` / `#BSUB` 调度指令），保留所有用户注释与未映射指令。
-- **SHA-256 乐观并发保护**：每次从表单保存或直接编辑确定形式源文件时校验磁盘文件 `sha256`；若磁盘已被外部或 Agent 修改则抛出 `FileConflictError`（HTTP `409 FILE_CONFLICT`），前端展示冲突提示与「重新加载磁盘最新内容」入口（调用 `POST /aimlab/workflows/sync`）。
+- **保存与冲突** 参数草稿按流程和节点隔离。保存时用 `expectedValues` 比较用户开始编辑时的参数值，防止旧草稿覆盖新值。点击「保存并同步文件」后，[WorkflowService](../src/workflows/service.ts) 按文件路径合并改动，检查 SHA-256，暂存并逐个替换。持久化失败时还原已经替换的文件。若还原期间发现再次修改，保留可用备份并报告错误。
+- **源文件反向同步** 直接编辑文件时，客户端提交读取时的 `expectedSha256`。保存成功后重新解析参数。遇到 `409 FILE_CONFLICT` 时，用户可通过「重新加载磁盘最新内容」调用 `POST /aimlab/workflows/sync`，核对后再保存。
 
-## 4. 零远端 Worker 的作业提交、依赖链与监视
+## 4. 作业提交、依赖与恢复
 
-不部署或升级任何远端常驻守护进程，全部由本地宿主与原生调度机制协作完成：
+[JobService](../src/jobs/service.ts) 在本机维护作业与停止请求。远程调度器或独立进程负责执行已经提交的任务。尚未交给调度器的跨资源后续节点依赖宿主推进。
 
-- **同集群 DAG 一次批量提交**（[src/jobs/scripts.ts](../src/jobs/scripts.ts)）：
+- **同集群 DAG 批量提交** [scripts.ts](../src/jobs/scripts.ts) 按拓扑顺序组装提交命令，保留调度器的原生依赖。
   - **Slurm**：生成带 `#SBATCH --comment=aimlab:<attemptId>` 的脚本，通过单条复合 SSH 命令按拓扑序提交并使用 `--dependency=afterok:<parentIds>` 串联。
   - **LSF**：生成带 `#BSUB -J aimlab_<attemptId>` 的脚本，使用 `bsub -w "done(<id1>) && done(<id2>)"` 串联。
-  - **本机 / 普通 SSH**：使用脱离进程（`detached: true` / `nohup ... &`）执行。
-- **退出自证与产物交接**：每个包装脚本内置 5 行 `trap` 尾钩，退出时向作业目录写入 `.aimlab-exit.json`；若节点声明偏置校验或显式 AOTI，则在主命令前注入目标环境验证步骤并在不兼容时以非零退出码直接失败。DAG 边声明了 `artifactName` 时，同资源下游节点自动在运行前软链上游产物，跨资源由本地宿主自动复制或流式传输接力。
-- **防重提、离线恢复与断线补齐**（[src/jobs/service.ts](../src/jobs/service.ts)）：
-  - 提交前先持久化唯一 `attemptId` 与 `submitting` 状态；回执丢失记为 `unknown`，通过 `parseReconcileOutput` 查询调度器中的 `aimlab:<attemptId>` 记录与 `.aimlab-exit.json` 退出文件以查明真实状态，严禁自动重提。
-  - 插件启动后恢复本地作业和已连通资源的巡检。后台监视和待停止作业重试仅使用现有 SSH 连接；重连后同步该资源并继续待停止作业。回执不明的提交仍可手动核对。
-- **单连接合并轮询与远端抽样**：每个资源每轮合并查询活跃作业，Slurm 仅对 `squeue` 中未出现的 ID 查询 `sacct`。自动轮询对运行中作业至少间隔 15 秒，对仅排队的作业至少间隔 30 秒，并错开各资源的请求。断开或查询失败后退避。大日志只读 `tail -n`，曲线在远端抽样至最多 500 点。
+- **Slurm 选项** `schedulerDefaults.qos` 和 `schedulerDefaults.slurmOptions` 保存资源默认配置。`aimlab_job(action="submit")` 和 `POST /aimlab/jobs/submit` 支持顶层 `qos` 与 `slurmOptions`，按键覆盖资源默认值，随作业记录保存。示例 `{"qos":"high","slurmOptions":{"constraint":"a100","exclusive":true}}`。生成的 `#SBATCH` 指令位于首条脚本命令之前。[slurm.ts](../src/shared/slurm.ts) 校验长选项名、单个参数值和无值开关，拒绝覆盖提交回执、身份、依赖和日志等保留项。只有 Slurm 节点使用这些参数。具体 QoS 名称与授权以集群配置为准。
+- **部分失败** 在作业节点中保留提交时的 `parentNodeIds`，同时保存 `flowEdges`、节点命令和验证配置。旧记录只能从同会话的关联流程补全依赖。作业图以提交时的边为准。已有失败节点时，仍在运行或提交的分支、所有上游均完成的等待或排队节点，均可让作业保持 `partial_failed`。被失败上游阻塞的排队节点仍要跟踪，不能单凭其存在判定可推进。有未核实回执且无可推进分支时保留 `unknown`，否则归为 `failed`。出现新异常或最终转为失败后重新标记待处理。
+- **直接执行与退出记录** 本机启动独立进程，普通 SSH 使用 `nohup`。Bash 包装脚本通过退出钩子写入 `.aimlab-exit.json`，Windows 由独立的 [Node 进程](../src/jobs/windows-runner.ts) 等待 PowerShell 结束，并通过临时文件改名写入退出记录。自定义工作目录与插件脚本、日志、回执分开。SSH 自定义任务在同一条 tar 流中打包工作目录与启动脚本，不向源目录写脚本。读取时按节点的 `attemptId` 匹配，避免误用上次重试的回执。
+- **输入与工具环境** 提交前核对每个确定形式文件的位置和 SHA-256，直接把已核对的字节写到作业目录，磁盘内容有变动时提示重新加载。执行时加载资源工具绑定中的 `variables` 和 `envActivate`。可执行文件路径用于记录与探测，节点的 `command` 决定实际执行内容。
+- **产物交接** 对声明 `artifactName` 的边，同一远端资源在下游命令运行前检查并链接上游文件。本机上游复制到下游本地目录。跨远程资源时，先经上游连接下载到下游的本地暂存目录，再经下游连接上传。准备失败的节点停止派发。
+- **科学验证边界** 设置 `biasValidation.required=true` 时，须同时提供 `biasValidation.command`。Bash 子进程或 Windows PowerShell 独立验证脚本在目标环境中先执行该命令。缺少命令会阻止派发，非零退出会阻止主计算。验证程序负责实际加载产物并核对指定后端，插件只能确认命令退出状态。
+- **提交回执与重试** 在调用提交命令前持久化 `attemptId` 和提交状态。准备或上传失败记为 `failed`，提示未调用调度提交。已发出提交命令但缺少可靠回执，或重启后发现未确认的提交，记为 `unknown`。重试要求节点明确失败、上游完成，且没有并发提交、待确认的取消请求或仍引用旧作业号的活跃下游。调度器输出中的提示可以出现在最终 JSON 回执之前。多份回执或无有效作业号时先核对。
+- **取消与删除** 取消保留面板记录，等待停止确认时显示「取消待确认」。删除会移除面板记录，可能仍在执行的作业另存停止请求。后台按资源处理这些请求，断线后等待重连，收到停止确认后移除待办。两种操作都会阻止后续节点继续派发。
+- **恢复与核对** 插件启动或 SSH 重连时恢复巡检，重连时只刷新对应资源。`/aimlab recover` 调用 `pollOnce()`，处理待停止请求并刷新 `queued` 和 `running` 节点。仅对已保存依赖且从未提交的 `pending` 节点恢复派发，要求上游完成、所需连接就绪。跳过正在批量上传或提交的作业。普通的 `unknown` 提交需在「作业」中点击「查询队列与退出记录 (不重提)」，或调用 `aimlab_job(action="control", controlAction="reconcile", jobId=…)`。取消待确认时使用「查询停止状态」。
+- **轮询与抽样** 后台查询只使用已建立的 SSH 连接，按资源合并并避免重叠。运行中至少间隔 15 秒，仅排队时至少 30 秒，均尊重更长的用户设置。请求加入随机延迟，失败后退避。Slurm 仅对 `squeue` 缺失的作业号查询 `sacct`。远端日志读取尾部，曲线默认以 500 个点为抽样目标。
 
 ## 5. 跨平台 SSH 复用与内置终端
 
 - **自动传输路由**（[src/ssh/transport.ts](../src/ssh/transport.ts)）：
   - **Linux / macOS**：原生 OpenSSH `ControlMaster=yes` + `0700` 私有 socket 目录。
-  - **Windows（已安装 WSL2）**：通过 `wsl.exe -- ssh` 调用 WSL 内原生 Linux `ControlMaster`（socket 置于 WSL `/tmp`）。
-  - **原生 Windows Relay**。在「连接 → 编辑」可以选择「在 Windows 上使用原生 OpenSSH」，通过 ConPTY 启动 Windows OpenSSH。在内置终端登录并确认后，命令、作业轮询、终端标签和文件传输共享这条 SSH 连接。
-- **原生 Windows 登录限流**。同一已配置直连地址或首跳跳板机同时只接受一个待登录请求。连接失败后按 15、30、60、120 秒退避。取消登录后等待 3 秒，后台轮询只检查已建立的连接。
-- **文件传输**。同一 Relay 资源的传输串行发送。远端在接收单文件时确定目标路径，校验完成后原子替换目标。目录上传暂存一份归档，校验通过后解包。跨远端资源的作业产物先经本机暂存，再通过下游资源的连接上传。
+  - **Windows 的可选 ControlMaster 路径** 在支持的 WSL2 环境中，可通过 `wsl.exe -- ssh` 使用 Linux OpenSSH，套接字位于 WSL 的 `/tmp`。WSL1 不在支持范围内。
+  - **原生 Windows** 无需安装 WSL。在「连接 → 编辑」勾选「在 Windows 上使用原生 OpenSSH」或开启「堡垒机菜单模式」即可使用 `win_relay`。原生终端组件通过 ConPTY 启动 `ssh.exe`。进入目标 Shell 后点击「确认登录（转交连接）」，在已认证通道上启动远程 Python 中继。命令、轮询、终端和传输共享这条连接。
+- **登录和保活** 同一宿主进程内，原生 Relay 按已配置的直连地址或首跳跳板机的主机名和端口限制并发登录。失败后按 15、30、60、120 秒退避，手动取消登录后等待 3 秒。近 30 秒收到有效响应时复用存活结果，并发检查合并为一次。中继每 45 秒检查空闲情况，保活使用现有连接。
+- **集群探测** [probe.ts](../src/ssh/probe.ts) 在首次连接或迁移旧版探测缓存时执行 `basic`，先查主机名、调度器及全部队列。手动探测和 `aimlab_ssh(action="probe")` 默认执行 `full`，额外查询 GPU、PATH、模块和 Conda。通过 `executables` 追加命令名。每项独立计时，默认 60 秒，可按资源设置为 1 到 600 秒。查询复用已有会话，同一资源的并发请求共用基础结果。先发布队列，再更新环境。失败项写入 `warnings` 并标明缓存来源。连接身份变化或资源删除后丢弃旧结果。探测结果不覆盖用户选择的作业系统。未加载到当前非交互 Shell 的模块或命令可能不会出现。
+- **文件传输** 同一 Relay 资源的传输依次执行。队列绑定发起时的会话和连接配置，断开或切换身份后拒绝旧请求。单文件双向传输检查偏移和摘要，校验通过后替换目标。上传目录时本机 `tar` 生成归档，确认打包完成并收到传输回执后，在远端校验压缩流和归档目录再解包。下载接口按单文件处理。
+  - **Windows 传输进度** `POST /aimlab/ssh/transfer` 的 `Accept: application/x-ndjson` 在同一响应内返回进度与最终回执，默认接口仍返回单份 JSON。上传按远端确认偏移计数，下载按本地成功写入计数。目录上传显示压缩流累计字节和速度。只在收到最终成功回执后显示完成。缺回执时核对目标，客户端不会自动补发请求。
 - **内置终端**：Windows 原生 SSH 登录使用 ConPTY。终端输出按 16 毫秒合帧，通过 `/aimlab/events` 推送至前端。
 
 ## 6. Agent 工具、运行时准则与常用命令
 
-- **运行时准则**：[AGENTS.md](../AGENTS.md) 随包分发并作为静态前缀注入 `systemPrompt`，约束 Agent 严格基于 `SPEC.md`、`docs/DEVELOPMENT.md` 与工具手册交流，禁止生造词汇或臆造参数/功能。
-- **3 个高内聚工具**（[src/host/tools.ts](../src/host/tools.ts)）：
+- **会话指引** [宿主入口](../src/host/index.ts) 按会话读取开关，启用时通过 `systemPrompt.context`（兼容 `section`）添加简短的计算任务指引和运行态摘要。用户与项目的指令文件由 DSH 发现和加载。插件不扫描、不改写这些文件，发布包不携带仓库的 `AGENTS.md`。详细流程规则放在 [aimlab-core](../skills/aimlab-core/SKILL.md) 等按需读取的手册中。工具注册、页签与作业监视独立于该开关。
+- **Agent 工具** 由 [tools.ts](../src/host/tools.ts) 注册。
   - `aimlab_workflow`（`get` / `upsert` / `sync_file` / `list_tools` / `save_tool`）
-  - `aimlab_job`（`submit` / `list` / `inspect` / `control`）
-  - `aimlab_ssh`（`status` / `exec` / `transfer` / `bind_env`）
-- **内置科学技能**（`skills/`）：`aimlab-core`、`gpumd`、`pygas`、`pydyn`、`mlip-training`、`hpc-schedulers`。
-- **人类斜杠命令**：`/aimlab [status | resources | jobs | recover | help]`。
-- **构建与打包**：
+  - `aimlab_job`（`submit` / `list` / `inspect` / `control` / `delete`），其中 `control` 支持 `cancel`、`ack_error`、`retry` 和 `reconcile`。
+  - `aimlab_ssh`（`status` / `exec` / `transfer` / `bind_env` / `probe` / `save_skill`）。
+- **内置手册** `skills/` 提供 `aimlab-core`、`aimlab-onboarding`、`gpumd`、`pygas`、`pydyn`、`mlip-training` 和 `hpc-schedulers`。用户保存的手册位于数据目录的 `skills/` 下。
+- **斜杠命令** `/aimlab [status | resources | jobs | recover | help]`。`recover` 的范围见第 4 节。
+- **构建与打包** 在独立插件项目根目录运行以下命令。
+
   ```sh
   pnpm install
   pnpm run typecheck

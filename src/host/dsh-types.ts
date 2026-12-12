@@ -38,24 +38,21 @@ export interface DshCommandsService {
   register(definition: DshCommandDefinition): () => void
 }
 
-export interface DshSkillCandidate {
+interface DshSkillMetadata {
   readonly name: string
   readonly description: string
   readonly invocation: { readonly modelInvocable: boolean; readonly userInvocable: boolean }
   readonly provider: string
   readonly source: string
   readonly resourceBase?: { readonly kind: 'directory'; readonly path: string }
+}
+
+export interface DshSkillCandidate extends DshSkillMetadata {
   readonly rank: number
   readonly locator?: URL | string
 }
 
-export interface DshSkillDefinition {
-  readonly name: string
-  readonly description: string
-  readonly invocation: { readonly modelInvocable: boolean; readonly userInvocable: boolean }
-  readonly provider: string
-  readonly source: string
-  readonly resourceBase?: { readonly kind: 'directory'; readonly path: string }
+export interface DshSkillDefinition extends DshSkillMetadata {
   readonly content: string
 }
 
@@ -127,6 +124,8 @@ export interface DshHttpIncomingRequest {
 
 export interface DshHttpServerResponse {
   statusCode: number
+  readonly writableNeedDrain?: boolean
+  readonly destroyed?: boolean
   setHeader(name: string, value: string): void
   write?(chunk: string | Uint8Array): boolean
   flushHeaders?(): void

@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
-import type { AimlabEvent, ResourceStatusSnapshot } from '../shared/types.ts'
+import type { AimlabEvent, ResourceStatusSnapshot, TerminalSnapshot } from '../shared/types.ts'
 import {
   buildControlMasterArgs,
   buildMuxExecArgs,
@@ -12,7 +12,7 @@ import {
   resolveTransportMode,
   type SshManager,
 } from './transport.ts'
-import type { PtyHandle, PtySpawner, WinRelayChannel, WinRelaySession } from './win-relay.ts'
+import type { PtyHandle, PtySpawner, WinRelaySession } from './win-relay.ts'
 
 const require = createRequire(import.meta.url)
 
@@ -160,15 +160,7 @@ function createFallbackPtySpawner(): PtySpawner {
   }
 }
 
-export interface TerminalInfo {
-  readonly termId: string
-  readonly kind: 'local' | 'ssh-login' | 'ssh-shell'
-  readonly resourceId: string
-  readonly title: string
-  readonly buffer: string
-  readonly alive: boolean
-  readonly outputOffset: number
-}
+export type TerminalInfo = Required<TerminalSnapshot>
 
 interface ActiveTerminal {
   readonly info: Omit<TerminalInfo, 'buffer' | 'alive' | 'outputOffset'>
@@ -253,6 +245,28 @@ export class TerminalPool {
     this.emit({ type: 'terminal.exit', termId: entry.info.termId, code })
   }
 
+  private registerPty(info: ActiveTerminal['info'], pty: PtyHandle): ActiveTerminal {
+    const entry: ActiveTerminal = {
+      info,
+      buffer: '',
+      alive: true,
+      outputOffset: 0,
+      pendingChunk: '',
+      write: (data) => pty.write(data),
+      resize: (cols, rows) => pty.resize(cols, rows),
+      kill: () => pty.kill(),
+    }
+    this.terminals.set(info.termId, entry)
+    pty.onData((data) => this.pushOutput(entry, data))
+    return entry
+  }
+
+  private attachShell(info: ActiveTerminal['info'], pty: PtyHandle): TerminalInfo {
+    const entry = this.registerPty(info, pty)
+    pty.onExit((event) => this.finishTerminal(entry, event.exitCode))
+    return this.snapshot(entry)
+  }
+
   async open(opts: {
     readonly kind: 'local' | 'ssh-login' | 'ssh-shell'
     readonly resourceId: string
@@ -268,20 +282,7 @@ export class TerminalPool {
     if (opts.kind === 'local' || res.kind === 'local') {
       const shell = process.platform === 'win32' ? 'powershell.exe' : (process.env.SHELL || '/bin/bash')
       const pty = this.spawnPty(shell, [], { cols, rows, cwd: opts.cwd })
-      const entry: ActiveTerminal = {
-        info: { termId, kind: 'local', resourceId: 'local', title: '本机终端' },
-        buffer: '',
-        alive: true,
-        outputOffset: 0,
-        pendingChunk: '',
-        write: (d) => pty.write(d),
-        resize: (c, r) => pty.resize(c, r),
-        kill: () => pty.kill(),
-      }
-      this.terminals.set(termId, entry)
-      pty.onData((d) => this.pushOutput(entry, d))
-      pty.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
-      return this.snapshot(entry)
+      return this.attachShell({ termId, kind: 'local', resourceId: 'local', title: '本机终端' }, pty)
     }
 
     if (!res.ssh) throw new Error(`SSH config missing on resource ${res.id}`)
@@ -346,18 +347,7 @@ export class TerminalPool {
         this.ssh.finishAuthentication(res.id, epoch)
         throw error
       }
-      const entry: ActiveTerminal = {
-        info: { termId, kind: 'ssh-login', resourceId: res.id, title: `登录 · ${res.name}` },
-        buffer: '',
-        alive: true,
-        outputOffset: 0,
-        pendingChunk: '',
-        write: (d) => pty.write(d),
-        resize: (c, r) => pty.resize(c, r),
-        kill: () => pty.kill(),
-      }
-      this.terminals.set(termId, entry)
-      pty.onData((d) => this.pushOutput(entry, d))
+      const entry = this.registerPty({ termId, kind: 'ssh-login', resourceId: res.id, title: `登录 · ${res.name}` }, pty)
       entry.pollTimer = setInterval(async () => {
         if (!entry.alive) return
         const snap = await this.ssh.checkAlive(res.id, { autoConnect: false }).catch(() => null)
@@ -375,28 +365,15 @@ export class TerminalPool {
     }
 
     // ssh-shell (reuses already authenticated channel)
+    const relay = mode === 'win_relay' ? this.ssh.getRelay(res.id) : undefined
     const status = await this.ssh.checkAlive(res.id, { autoConnect: false })
     if (status.state !== 'connected') {
       throw new Error(`请先点击「终端登录」完成 ${res.name} 的认证后再打开复用终端`)
     }
+    const info = { termId, kind: 'ssh-shell', resourceId: res.id, title: `终端 · ${res.name}` } as const
     if (mode === 'win_relay') {
-      const relay = this.ssh.getRelay(res.id)
-      if (!relay) throw new Error('Win SSH relay session missing')
-      const ch: WinRelayChannel = await relay.openShell()
-      const entry: ActiveTerminal = {
-        info: { termId, kind: 'ssh-shell', resourceId: res.id, title: `终端 · ${res.name}` },
-        buffer: '',
-        alive: true,
-        outputOffset: 0,
-        pendingChunk: '',
-        write: (d) => ch.write(d),
-        resize: (c, r) => ch.resize(c, r),
-        kill: () => ch.kill(),
-      }
-      this.terminals.set(termId, entry)
-      ch.onData((d) => this.pushOutput(entry, d))
-      ch.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
-      return this.snapshot(entry)
+      if (!relay?.isReady() || this.ssh.getRelay(res.id) !== relay) throw new Error('SSH 连接已更改，请重新打开终端。')
+      return this.attachShell(info, await relay.openShell())
     }
 
     const { sshSocket } = getControlSocketPath(this.ssh.db.dataDir, res.id, mode)
@@ -404,20 +381,7 @@ export class TerminalPool {
     const pty = mode === 'wsl_controlmaster'
       ? spawnWslPty(cols, rows, ['ssh', ...muxArgs])
       : this.spawnPty('ssh', muxArgs, { cols, rows })
-    const entry: ActiveTerminal = {
-      info: { termId, kind: 'ssh-shell', resourceId: res.id, title: `终端 · ${res.name}` },
-      buffer: '',
-      alive: true,
-      outputOffset: 0,
-      pendingChunk: '',
-      write: (d) => pty.write(d),
-      resize: (c, r) => pty.resize(c, r),
-      kill: () => pty.kill(),
-    }
-    this.terminals.set(termId, entry)
-    pty.onData((d) => this.pushOutput(entry, d))
-    pty.onExit((ev) => this.finishTerminal(entry, ev.exitCode))
-    return this.snapshot(entry)
+    return this.attachShell(info, pty)
   }
 
   async activateRelay(resourceId: string): Promise<{ readonly activated: true; readonly status: ResourceStatusSnapshot }> {

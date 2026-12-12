@@ -2,30 +2,29 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { Readable } from 'node:stream'
+import { invokeHttp, type HttpRoute } from './host-http.ts'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import vm from 'node:vm'
 import type {
   DshCommandDefinition,
-  DshHttpIncomingRequest,
-  DshHttpServerResponse,
   DshPluginContext,
   DshSkillProvider,
   DshToolDefinition,
 } from '../src/host/dsh-types.ts'
 import { apply as applyHost } from '../src/host/index.ts'
 import { registerAimlabTools } from '../src/host/tools.ts'
-import { JobService } from '../src/jobs/service.ts'
+import { JobService, type SubmitJobInput } from '../src/jobs/service.ts'
 import type { ResourceRecord } from '../src/shared/types.ts'
 import { SshManager } from '../src/ssh/transport.ts'
-import type { StateDatabase } from '../src/storage/db.ts'
+import { AIMLAB_CSS } from '../src/client/styles.ts'
+import { StateDatabase } from '../src/storage/db.ts'
 
 function createMockContext() {
   const commands = new Map<string, DshCommandDefinition>()
   const tools = new Map<string, DshToolDefinition>()
   const skillFactories: Array<() => DshSkillProvider> = []
-  const routes: Array<{ kind: string; path: string; handler: (req: any, res: any) => Promise<void> | void }> = []
+  const routes: HttpRoute[] = []
   const promptSections: Array<{ name: string; text: unknown }> = []
   const disposeCallbacks: Array<() => void> = []
   let authRejection: 401 | 403 | undefined
@@ -86,32 +85,6 @@ function createMockContext() {
   }
 }
 
-async function invokeHttp(
-  routes: Array<{ path: string; handler: (req: any, res: any) => Promise<void> | void }>,
-  method: string,
-  url: string,
-  body?: unknown,
-) {
-  const prefixRoute = routes.find((r) => url.startsWith(r.path))
-  assert.ok(prefixRoute, `No route mounted for ${url}`)
-  const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : Buffer.alloc(0)
-  const req = Readable.from(payload.length > 0 ? [payload] : []) as unknown as DshHttpIncomingRequest & AsyncIterable<Buffer>
-  Object.assign(req, { method, url, headers: { 'content-type': 'application/json' } })
-
-  let statusCode = 200
-  let outText = ''
-  const headers: Record<string, string> = {}
-  const res: DshHttpServerResponse = {
-    get statusCode() { return statusCode },
-    set statusCode(v: number) { statusCode = v },
-    setHeader(k, v) { headers[k.toLowerCase()] = v },
-    write(chunk) { outText += String(chunk); return true },
-    end(chunk) { if (chunk) outText += String(chunk) },
-  }
-  await prefixRoute.handler(req, res)
-  return { statusCode, headers, body: outText, json: () => JSON.parse(outText) as Record<string, any> }
-}
-
 test('Host does not mount HTTP endpoints without the connection service', () => {
   const mock = createMockContext()
   try {
@@ -120,6 +93,97 @@ test('Host does not mount HTTP endpoints without the connection service', () => 
   } finally {
     mock.dispose()
   }
+})
+
+test('Curve preview skips gaps for keyboard and pointer readouts and reports only observed spacing', async (t) => {
+  let chart: any[] = []
+  const { sandbox, renderView, render, unmount } = loadClientFixture((...args) => {
+    if (args[1]?.points) chart = args
+    return args
+  })
+  t.after(unmount)
+  const job = { id: 'job', status: 'completed', nodes: [{ nodeId: 'n', label: 'Test', status: 'completed' }] }
+  sandbox.fetch = async (url: string) => {
+    if (url.startsWith('/aimlab/bootstrap')) return bootstrapView({ jobs: [job] })
+    if (url.startsWith('/aimlab/jobs/plot')) return Response.json({
+      fileName: 'data.csv', columns: ['step', 'K'], points: [[1, 300], [2], [3, 301]],
+    })
+    return Response.json({ files: ['data.csv'] })
+  }
+  const view = () => renderView('jobs')
+  view()
+  await setImmediate()
+  view()
+  await setImmediate()
+  button(view(), '预览曲线').onClick()
+  await setImmediate()
+  view()
+  const preview = render(chart)
+  assert.match(JSON.stringify(preview), /1 个缺失点/)
+  assert.equal(findProps(preview, (type) => type === 'path')!.d.match(/M/g).length, 2)
+  const slider = () => findProps(render(chart), (_, p) => p.role === 'slider')!
+  assert.equal(slider()['aria-valuemax'], 2)
+  for (const [key, reading] of [
+    ['Home', 'step 1，K 300'], ['ArrowRight', 'step 3，K 301'],
+    ['ArrowLeft', 'step 1，K 300'], ['End', 'step 3，K 301'],
+  ]) {
+    slider().onKeyDown({ key, preventDefault() {}, stopPropagation() {} })
+    assert.equal(slider()['aria-valuetext'], reading)
+  }
+  slider().onPointerMove({
+    currentTarget: { getBoundingClientRect: () => ({ left: 100, top: 50, width: 260, height: 120 }) },
+    clientX: 104, clientY: 164,
+  })
+  assert.equal(slider()['aria-valuetext'], 'step 1，K 300')
+  const spacing = (xs: number[]) => JSON.stringify(render([chart[0], { ...chart[1], points: xs.map((x) => [x, 300]) }]))
+  assert.match(spacing([0, 0.1, 0.2, 0.3]), /预览点间隔 Δstep = 0\.1/)
+  assert.match(spacing([1, 4, 5]), /间隔不等/)
+  const single = render([chart[0], { ...chart[1], columns: ['K'], points: [[300], [300]] }])
+  assert.match(JSON.stringify(single), /采样序号\s+1 – 2/)
+  assert.match(JSON.stringify(single), /原始间隔未知/)
+  assert.doesNotMatch(JSON.stringify(single), /NaN/)
+})
+
+test('Control center filters skill and template cards by normalized terms and category, then resets', async (t) => {
+  let catalog: any[] = []
+  const { sandbox, registeredSlots, render, unmount } = loadClientFixture((...args) => {
+    if (args[1]?.skills && args[1]?.customTools) catalog = args
+    return args
+  })
+  t.after(unmount)
+  sandbox.fetch = async () => bootstrapView({
+    skills: [
+      { name: 'GPUMD', description: '分子动力学' },
+      { name: 'HPC', description: 'GPU 队列', source: 'user', kind: 'cluster' },
+    ],
+    customTools: [{ id: 'md-device', name: 'MD Device', description: 'GPU 模拟', category: 'md' }],
+  })
+  const main = registeredSlots.find((s) => s.name === 'main' && s.key === 'aimatterlab')!
+  const center = () => render([main.component, { ctx: {} }])
+  center()
+  await setImmediate()
+  assert.ok(findProps(center(), (_, p) => p.className === 'aml-font-preview'))
+  button(center(), '科学手册与工具模板').onClick()
+  center()
+  unmount() // The hook fixture models one mounted component at a time.
+  const view = () => render(catalog)
+  const change = (type: string, value: string) => findProps(view(), (tag) => tag === type)!.onChange({ target: { value } })
+  const names = () => {
+    const cards = view()
+    return ['GPUMD', 'HPC', 'MD Device'].filter((name) =>
+      findProps(cards, (_, p, title) => p.className === 'aml-card-head' && title?.[2] === name))
+  }
+  assert.deepEqual(names(), ['GPUMD', 'HPC', 'MD Device'])
+  change('input', ' ＧＰＵ  md ')
+  assert.deepEqual(names(), ['GPUMD', 'MD Device'])
+  change('select', '分子动力学模板')
+  assert.deepEqual(names(), ['MD Device'])
+  change('select', '集群手册')
+  assert.match(JSON.stringify(view()), /没有匹配项/)
+  change('input', '队列')
+  assert.deepEqual(names(), ['HPC'])
+  button(view(), '重置筛选').onClick()
+  assert.deepEqual(names(), ['GPUMD', 'HPC', 'MD Device'])
 })
 
 test('SSH tool status checks only the requested resource and does not authenticate', async (t) => {
@@ -161,7 +225,8 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
   const mock = createMockContext()
   try {
     applyHost(mock.ctx)
-
+    assert.equal((await invokeHttp(mock.routes, 'POST', '/aimlab/missing', [])).statusCode, 404)
+    assert.equal((await invokeHttp(mock.routes, 'POST', '/aimlab/mode', [])).statusCode, 400)
     assert.ok(mock.commands.has('aimlab'))
     assert.deepEqual([...mock.tools.keys()], ['aimlab_workflow', 'aimlab_job', 'aimlab_ssh'])
     assert.equal(mock.skillFactories.length, 1)
@@ -179,19 +244,25 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     }
 
     // Verify /aimlab command
-    const cmdRes = await mock.commands.get('aimlab')!.handler({
+    const runCommand = (rawInput: string) => mock.commands.get('aimlab')!.handler({
       commandId: 'c1',
       agent: undefined,
-      rawInput: 'status',
+      rawInput,
       signal: new AbortController().signal,
     })
+    const help = await runCommand('help')
+    assert.match(help.text!, /\/aimlab recover .*排队和运行.*待停止.*「作业」.*查询队列与退出记录/)
+    assert.equal((await runCommand('recover')).kind, 'success')
+    const cmdRes = await runCommand('status')
     assert.equal(cmdRes.kind, 'success')
     assert.match(cmdRes.text!, /AIMatterLab 就绪/)
 
     // Verify Agent workflow upsert -> concrete file -> HTTP bootstrap -> annotation -> params update
     const agent = { id: 'a1', session: { id: 'sess-demo', header: { id: 'sess-demo', cwd: wsDir } } }
+    const invokeTool = (tool: DshToolDefinition, args: unknown) =>
+      tool.execute(args, { callId: 'fixture', name: tool.name, arguments: args, agent, signal: new AbortController().signal })
     const wfTool = mock.tools.get('aimlab_workflow')!
-    const upserted = (await wfTool.execute({
+    const upserted = (await invokeTool(wfTool, {
       action: 'upsert',
       workflowId: 'wf-demo',
       title: 'Test MD',
@@ -218,7 +289,7 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
           ],
         },
       ],
-    }, { callId: 'call1', name: 'aimlab_workflow', arguments: {}, agent, signal: new AbortController().signal })) as { workflow: any }
+    })) as { workflow: any }
 
     assert.equal(upserted.workflow.id, 'wf-demo')
 
@@ -285,25 +356,30 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     })
     assert.equal(syncRes.statusCode, 200)
     assert.equal(syncRes.json().workflow.nodes[0].params[0].value, 4321)
+    const staleDraft = await invokeHttp(mock.routes, 'POST', '/aimlab/workflows/params', {
+      workflowId: 'wf-demo', nodeId: 'md1', updates: { steps: 9999 }, expectedValues: { steps: 1000 },
+    })
+    assert.equal(staleDraft.statusCode, 409)
+    assert.equal(staleDraft.json().code, 'FILE_CONFLICT')
+    assert.equal(readFileSync(concretePath, 'utf8'), 'run 4321\n')
 
-    // Verify runtime AGENTS.md prompt injection (strict spec/docs grounding, zero legacy terms)
-    const promptFn = mock.promptSections[0].text as (ctx: { agent: unknown }) => string
+    // DSH owns user instructions. Plugin hints only apply to opted-in calculation tasks.
+    const promptFn = mock.promptSections[0].text as (ctx: { agent?: unknown; session?: { id: string } }) => string
     assert.equal(promptFn({ agent }), '')
     const modeRes = await invokeHttp(mock.routes, 'POST', '/aimlab/mode', { sessionId: 'sess-demo', enabled: true })
     assert.equal(modeRes.statusCode, 200)
     assert.deepEqual(modeRes.json(), { enabled: true })
-    const promptText = promptFn({ agent })
-    assert.match(promptText, /SPEC\.md/)
-    assert.match(promptText, /docs\/DEVELOPMENT\.md/)
-    assert.match(promptText, /严禁生造/)
-    assert.match(promptText, /不输出防御性声明/)
-    assert.doesNotMatch(promptText, /preset_overlay|workflow-plan|studio-worker|scientific_skill_catalog/)
+    const promptText = promptFn({ session: agent.session })
+    assert.equal(promptText, promptFn({ agent }))
+    assert.match(promptText, /仅适用于本会话的计算任务/)
+    assert.match(promptText, /沿用用户与项目已提供的路径、集群、队列、账户/)
+    assert.match(promptText, /aimlab-core.*hpc-schedulers/)
+    assert.match(promptText, /未知提交先核对/)
+    assert.doesNotMatch(promptText, /唯一术语与知识来源|不输出防御性声明|AGENTS\.md|运行时 Agent 准则/)
 
     // Verify aimlab_ssh bind_env & aimlab_workflow save_tool/list_tools
     const sshTool = mock.tools.get('aimlab_ssh')!
-    const statusOut = (await sshTool.execute({ action: 'status' }, {
-      callId: 'call_status', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal,
-    })) as { resources: Array<Record<string, unknown>> }
+    const statusOut = (await invokeTool(sshTool, { action: 'status' })) as { resources: Array<Record<string, unknown>> }
     assert.ok(Array.isArray(statusOut.resources))
     for (const [k, v] of Object.entries(statusOut.resources[0])) {
       assert.notEqual(v, undefined, `Expected JSON-clean resource key without undefined: ${k}`)
@@ -329,9 +405,7 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
           output: 'exec request failed, try username/server/account as login name.',
         })
         try {
-          await sshTool.execute({ action: 'probe', resourceId: 'ssh-bastion-test' }, {
-            callId: 'call_probe_fail', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal,
-          })
+          await invokeTool(sshTool, { action: 'probe', resourceId: 'ssh-bastion-test' })
         } finally {
           sshMgr.prototype.exec = origExec
         }
@@ -358,6 +432,7 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
       }
       assert.equal(reconnects.mock.callCount(), 1)
       assert.equal(probes.mock.callCount(), 1)
+      assert.deepEqual(probes.mock.calls[0].arguments[1], { scope: 'basic' })
       reconnect = true
       await invokeHttp(mock.routes, 'POST', '/aimlab/ssh/check', { resourceId: failingRes.id })
       assert.equal(reconnects.mock.callCount(), 2)
@@ -376,8 +451,36 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
       const workspaceOnly = { ...failingRes.ssh, remoteWorkspaceRoot: '~/alternate', preferWslControlMaster: true }
       assert.equal((await patchResource(workspaceOnly)).statusCode, 200)
       assert.equal(disconnect.mock.callCount(), 0)
+      const setTimeoutSeconds = (probeTimeoutSeconds: unknown) => invokeHttp(mock.routes, 'POST', '/aimlab/resources', {
+        id: failingRes.id, probeTimeoutSeconds,
+      })
+      for (const invalid of [0, 601, 1.5, '60']) assert.equal((await setTimeoutSeconds(invalid)).statusCode, 400)
+      const edited = (await setTimeoutSeconds(75)).json().resource
+      assert.equal(edited.probeTimeoutSeconds, 75)
+      assert.equal(edited.scheduler, 'slurm')
+      assert.equal(edited.schedulerDefaults.partition, 'fixture')
+      assert.equal((await setTimeoutSeconds(null)).json().resource.probeTimeoutSeconds, undefined)
+      assert.equal(disconnect.mock.callCount(), 0)
+      const setDefaults = (schedulerDefaults: object) => invokeHttp(mock.routes, 'POST', '/aimlab/resources', {
+        id: failingRes.id, schedulerDefaults,
+      })
+      const custom = { qos: 'high', slurmOptions: { exclusive: true, 'site-option': 'a=b' } }
+      assert.deepEqual((await setDefaults(custom)).json().resource.schedulerDefaults, custom)
+      assert.equal((await setDefaults({ slurmOptions: { comment: 'bad' } })).statusCode, 400)
+      assert.equal((await setDefaults({ qos: 'high\n#SBATCH --quiet' })).statusCode, 400)
+      assert.equal(disconnect.mock.callCount(), 0)
       const newIdentity = { ...workspaceOnly, identityFile: '/fixture-key' }
       const newJump = { ...newIdentity, proxyJump: 'fixture-jump' }
+      const block = t.mock.method(StateDatabase.prototype, 'listPendingJobStops', () => [{ resourceId: failingRes.id }])
+      try {
+        const remove = () => invokeHttp(mock.routes, 'POST', '/aimlab/resources/delete', { resourceId: failingRes.id })
+        assert.match((await remove()).json().error, /停止请求/)
+        assert.match((await patchResource(newJump)).json().error, /停止请求/)
+        assert.equal((await setTimeoutSeconds(45)).statusCode, 200)
+        assert.equal(disconnect.mock.callCount(), 0)
+      } finally {
+        block.mock.restore()
+      }
       assert.equal((await patchResource(newIdentity)).statusCode, 200)
       assert.equal((await patchResource(newJump)).statusCode, 200)
       assert.equal((await patchResource({ ...newJump, preferWslControlMaster: false })).statusCode, 200)
@@ -386,34 +489,41 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
       disconnect.mock.restore()
     }
 
-    const bound = (await sshTool.execute({
+    const bound = (await invokeTool(sshTool, {
       action: 'bind_env',
       resourceId: 'local',
       toolId: 'gpumd.md',
       executable: '/opt/gpumd/gpumd',
       envActivate: 'module load gpumd',
       verifiedStatus: 'passed',
-    }, { callId: 'call_env', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal })) as { resource: any }
+    })) as { resource: any }
     assert.equal(bound.resource.toolEnvs['gpumd.md'].executable, '/opt/gpumd/gpumd')
     assert.equal(bound.resource.toolEnvs['gpumd.md'].verifiedStatus, 'passed')
 
     // Verify aimlab_ssh save_skill for cluster & tool persists reusable skills dynamically
-    const savedClusterSkill = (await sshTool.execute({
+    const savedClusterSkill = (await invokeTool(sshTool, {
       action: 'save_skill',
       kind: 'cluster',
       resourceId: 'local',
       skillName: 'cluster-nju-gpu',
       defaultPartition: 'a100',
+      qos: 'high',
+      slurmOptions: { constraint: 'a100' },
       account: 'chem-proj',
+      cpus: 8, walltime: '02:00:00',
       gpus: 2,
       description: 'NJU GPU Slurm cluster defaults and queues',
       content: '# NJU GPU Cluster\nUse partition `a100` for GPU jobs.',
-    }, { callId: 'call_cluster_skill', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal })) as { skill: any; resource: any }
+    })) as { skill: any; resource: any }
     assert.equal(savedClusterSkill.skill.name, 'cluster-nju-gpu')
     assert.equal(savedClusterSkill.resource.schedulerDefaults.partition, 'a100')
+    assert.equal(savedClusterSkill.resource.schedulerDefaults.qos, 'high')
+    assert.equal(savedClusterSkill.resource.schedulerDefaults.cpus, 8)
+    assert.equal(savedClusterSkill.resource.schedulerDefaults.walltime, '02:00:00')
+    assert.deepEqual(savedClusterSkill.resource.schedulerDefaults.slurmOptions, { constraint: 'a100' })
     assert.equal(savedClusterSkill.resource.clusterProbe.skillName, 'cluster-nju-gpu')
 
-    const savedToolSkill = (await sshTool.execute({
+    const savedToolSkill = (await invokeTool(sshTool, {
       action: 'save_skill',
       kind: 'tool',
       resourceId: 'local',
@@ -423,16 +533,18 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
       envActivate: 'conda activate analysis',
       description: 'RDF analyzer env and usage on local machine',
       content: '# RDF Analyzer\nActivate `analysis` conda env before running `/opt/tools/rdf.py`.',
-    }, { callId: 'call_tool_skill', name: 'aimlab_ssh', arguments: {}, agent, signal: new AbortController().signal })) as { skill: any; resource: any }
+    })) as { skill: any; resource: any }
     assert.equal(savedToolSkill.skill.name, 'tool-custom-rdf-local')
     assert.equal(savedToolSkill.resource.toolEnvs['custom.rdf'].executable, '/opt/tools/rdf.py')
+    assert.equal(savedToolSkill.resource.toolEnvs['custom.rdf'].verifiedStatus, 'not_run')
+    assert.equal(savedToolSkill.resource.toolEnvs['custom.rdf'].verifiedAt, undefined)
 
     const refreshedCandidates = await skillProvider.list()
     assert.equal(refreshedCandidates.length, 9)
     const loadedClusterSkill = await skillProvider.get(refreshedCandidates.find((c) => c.name === 'cluster-nju-gpu')!)
     assert.match(loadedClusterSkill.content, /partition `a100`/)
 
-    await wfTool.execute({
+    await invokeTool(wfTool, {
       action: 'save_tool',
       tool: {
         id: 'custom.rdf',
@@ -445,22 +557,35 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
         outputs: [{ name: 'rdf.dat' }],
         params: [],
       },
-    }, { callId: 'call_save_tool', name: 'aimlab_workflow', arguments: {}, agent, signal: new AbortController().signal })
-    const toolList = (await wfTool.execute({ action: 'list_tools' }, {
-      callId: 'call_list_tools', name: 'aimlab_workflow', arguments: {}, agent, signal: new AbortController().signal,
-    })) as { skills: any[]; customTools: any[] }
+    })
+    const toolList = (await invokeTool(wfTool, { action: 'list_tools' })) as { skills: any[]; customTools: any[] }
     assert.equal(toolList.skills.length, 9)
     assert.ok(toolList.customTools.some((t) => t.id === 'custom.rdf'))
 
     // Submit custom local job via aimlab_job tool
     const jobTool = mock.tools.get('aimlab_job')!
-    const submitted = (await jobTool.execute({
+    const intercept = t.mock.method(JobService.prototype, 'submitJob', async (_input: SubmitJobInput) => { throw new Error('stop before dispatch') })
+    try {
+      const payload = { kind: 'custom', command: 'echo fixture', qos: 'high', slurmOptions: { exclusive: true }, sessionId: 'http' }
+      const response = await invokeHttp(mock.routes, 'POST', '/aimlab/jobs/submit', payload)
+      assert.match(response.json().error, /stop before dispatch/)
+      await assert.rejects(invokeTool(jobTool, { ...payload, action: 'submit' }), /stop before dispatch/)
+      const [http, tool] = intercept.mock.calls.map((call) => call.arguments[0])
+      assert.ok(http && tool)
+      assert.equal(http.sessionId, 'http')
+      assert.equal(http.qos, 'high')
+      assert.deepEqual(http.slurmOptions, payload.slurmOptions)
+      assert.deepEqual(tool, { ...http, sessionId: agent.session.id })
+    } finally {
+      intercept.mock.restore()
+    }
+    const submitted = (await invokeTool(jobTool, {
       action: 'submit',
       kind: 'custom',
       title: 'Echo Smoke',
       resourceId: 'local',
       command: 'echo AIMLAB_SMOKE_OK',
-    }, { callId: 'call2', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })) as { job: any }
+    })) as { job: any }
     assert.equal(submitted.job.status, 'running')
     assert.match(promptFn({ agent }), /当前会话作业: 运行\/排队=1/)
     const otherSession = { ...agent, session: { ...agent.session, id: 'unrelated-session' } }
@@ -471,11 +596,11 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.match(promptFn({ agent: otherSession }), /当前会话作业: 运行\/排队=0/)
     const globalJobs = (await invokeHttp(mock.routes, 'GET', '/aimlab/jobs')).json().jobs as { id: string }[]
     assert.ok(globalJobs.some((job) => job.id === submitted.job.id))
-    await jobTool.execute({
+    await invokeTool(jobTool, {
       action: 'control',
       jobId: submitted.job.id,
       controlAction: 'cancel',
-    }, { callId: 'call3', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })
+    })
 
     // Delete terminal job via HTTP POST /aimlab/jobs/delete -> cleanly removed, 0 pending stops
     const delTerminal = await invokeHttp(mock.routes, 'POST', '/aimlab/jobs/delete', { jobId: submitted.job.id })
@@ -486,21 +611,23 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
     assert.equal(delTerminalJson.backgroundStopQueued, false)
 
     // Submit a second job and delete it while active via aimlab_job(action="delete") tool
-    const submitted2 = (await jobTool.execute({
+    const submitted2 = (await invokeTool(jobTool, {
       action: 'submit',
       kind: 'custom',
       title: 'Sleep Job To Delete',
       resourceId: 'local',
       command: 'echo AIMLAB_DEL_TEST',
-    }, { callId: 'call4', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })) as { job: any }
-    const toolDel = (await jobTool.execute({
+    })) as { job: any }
+    const toolDel = (await invokeTool(jobTool, {
       action: 'delete',
       jobId: submitted2.job.id,
-    }, { callId: 'call5', name: 'aimlab_job', arguments: {}, agent, signal: new AbortController().signal })) as { deleted: boolean; wasActive: boolean; backgroundStopQueued: boolean }
+    })) as { deleted: boolean; wasActive: boolean; backgroundStopQueued: boolean }
     assert.equal(toolDel.deleted, true)
     assert.equal(toolDel.wasActive, true)
     assert.equal(toolDel.backgroundStopQueued, true)
 
+    await invokeHttp(mock.routes, 'POST', '/aimlab/mode', { sessionId: agent.session.id, enabled: false })
+    assert.equal(promptFn({ session: agent.session }), '')
     const bootAfterDel = (await invokeHttp(mock.routes, 'GET', '/aimlab/bootstrap?sessionId=sess-demo')).json()
     assert.ok(!bootAfterDel.jobs.some((j: any) => j.id === submitted2.job.id))
   } finally {
@@ -511,7 +638,81 @@ test('Host plugin registers /aimlab, 7 scientific skills, 3 tools, and authentic
   }
 })
 
-function loadClientFixture(mockReact: unknown) {
+function findProps(tree: unknown, matches: (type: unknown, props: Record<string, any>, label: any) => boolean): Record<string, any> | undefined {
+  if (!Array.isArray(tree)) return undefined
+  const [type, props, ...children] = tree
+  if (props && typeof props === 'object' && matches(type, props, children[0])) return props
+  for (const child of ['function', 'string', 'symbol'].includes(typeof type) ? children : tree) {
+    const found = findProps(child, matches)
+    if (found) return found
+  }
+  return undefined
+}
+
+function button(tree: unknown, text: string) {
+  const props = findProps(tree, (type, _, label) => type === 'button' && label === text)
+  assert.ok(props, text)
+  return props
+}
+
+function bootstrapView(data: Record<string, unknown>) {
+  return Response.json({ settings: {}, skills: [], customTools: [], resources: [], sshStatuses: [], workflows: [], jobs: [], terminals: [], ...data })
+}
+
+function loadClientFixture(createElement = (...args: any[]) => args) {
+  type FixtureEffect = { deps?: readonly unknown[]; dispose?: () => void }
+  const values: unknown[] = []
+  const effects = new Map<number, FixtureEffect>()
+  const pendingEffects: Array<() => void> = []
+  let hookIndex = 0
+  let componentKey: unknown
+
+  const useFixtureValue = (initial: () => unknown) => {
+    const index = hookIndex++
+    if (!(index in values)) values[index] = initial()
+    return index
+  }
+  const unmount = () => {
+    for (const { dispose } of effects.values()) dispose?.()
+    values.length = 0
+    effects.clear()
+    pendingEffects.length = 0
+  }
+  const mockReact = {
+    Fragment: Symbol('Fragment'),
+    createElement,
+    useState: (initial: unknown) => {
+      const index = useFixtureValue(() => typeof initial === 'function' ? initial() : initial)
+      return [values[index], (next: unknown) => {
+        values[index] = typeof next === 'function' ? next(values[index]) : next
+      }]
+    },
+    useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
+      const index = hookIndex++
+      const previous = effects.get(index)
+      if (deps && previous?.deps?.length === deps.length && deps.every((dep, i) => Object.is(dep, previous.deps![i]))) return
+      pendingEffects.push(() => {
+        previous?.dispose?.()
+        effects.set(index, { deps, dispose: effect() || undefined })
+      })
+    },
+    useMemo: (read: () => unknown) => read(),
+    useRef: (initial: unknown) => values[useFixtureValue(() => ({ current: initial }))],
+    useCallback: (callback: unknown) => callback,
+    useId: () => `fixture-control-${useFixtureValue(() => undefined)}`,
+  }
+  let stream: FixtureEventSource | undefined
+  class FixtureEventSource {
+    static readonly OPEN = 1
+    readonly readyState = FixtureEventSource.OPEN
+    onmessage?: (message: { data: string }) => void
+    onerror?: () => void
+    constructor(url: string) {
+      assert.equal(url, '/aimlab/events')
+      stream = this
+    }
+    close() {}
+  }
   const clientPath = resolve('dist/client/client.js')
   const code = readFileSync(clientPath, 'utf8')
 
@@ -520,6 +721,7 @@ function loadClientFixture(mockReact: unknown) {
     factory: (hostRequire: (id: string) => unknown) => { apply: (ctx: unknown) => void }
   }> = []
   const sandbox: Record<string, unknown> = {
+    AbortController, AbortSignal, EventSource: FixtureEventSource, setTimeout, clearTimeout,
     window: {
       __ModuleLoader__: {
         load(entry: typeof plugins[number]) { plugins.push(entry) },
@@ -560,96 +762,128 @@ function loadClientFixture(mockReact: unknown) {
       },
     },
   })
-  return { code, sandbox, registeredSlots }
+  function render([component, props]: any) {
+    if (props?.key !== componentKey) {
+      unmount()
+      componentKey = props?.key
+    }
+    hookIndex = 0
+    const tree = component(props)
+    for (const run of pendingEffects.splice(0)) run()
+    return tree
+  }
+  const renderView = (viewKey: string) => {
+    const slot = registeredSlots.find((s) => s.id === `aimlab-${viewKey}`)!
+    return render(slot.component({ ctx: {}, sessionId: 'draft-session', viewKey })[2])
+  }
+  const emit = (event: object) => {
+    assert.ok(stream?.onmessage)
+    stream.onmessage({ data: JSON.stringify(event) })
+  }
+  return { code, sandbox, registeredSlots, render, renderView, unmount, emit }
 }
 
-test('Built client bundle registers DSH UI slots and scopes parameter drafts to their workflow', async () => {
-
-  const hookStates: unknown[] = []
-  let hookIndex = 0
-  const startupEffects: Array<() => void> = []
-  const mockReact = {
-    Fragment: Symbol('Fragment'),
-    createElement: (...args: unknown[]) => args,
-    useState: (v: unknown) => {
-      const index = hookIndex++
-      if (!(index in hookStates)) hookStates[index] = typeof v === 'function' ? (v as () => unknown)() : v
-      return [hookStates[index], (next: unknown) => {
-        hookStates[index] = typeof next === 'function' ? next(hookStates[index]) : next
-      }]
-    },
-    useEffect: (fn: () => void) => { startupEffects.push(fn) },
-    useMemo: (f: () => unknown) => f(),
-    useRef: (v: unknown) => ({ current: v }),
-    useCallback: (f: unknown) => f,
+test('Plugin composer collapses the goal bar with the input and stays open while editing', () => {
+  const rule = AIMLAB_CSS.split('}').find((part) =>
+    part.includes('[data-aml-composer-disclosure="collapsed"]') && part.includes('visibility: hidden'))
+  assert.ok(rule)
+  for (const token of ['[data-aml-session-view]', '[data-goal-bar]', '[data-composer-card]', '[data-queue-dock]', 'pointer-events: none']) {
+    assert.ok(rule.includes(token), token)
   }
-  const { code, sandbox, registeredSlots } = loadClientFixture(mockReact)
 
+  const { registeredSlots, sandbox, render, unmount } = loadClientFixture()
+  const { component } = registeredSlots.find((slot) => slot.id === 'aimlab-composer-disclosure')!
+  const read = () => render([component, {}])[1]
+  const handlers = new Map<string, (event: { pointerType: string }) => void>()
+  let editing = false
+  let plugin = true
+  let timeout: (() => void) | undefined
+  Object.assign(sandbox.window as object, {
+    setTimeout(fn: () => void) { timeout = fn; return 1 },
+    clearTimeout() { timeout = undefined },
+  })
+  const seat = {
+    parentElement: { querySelector: () => plugin ? {} : null },
+    matches: () => false,
+    querySelector: (selector: string) => editing && selector.includes('textarea:focus') ? {} : null,
+    addEventListener: handlers.set.bind(handlers),
+    removeEventListener: handlers.delete.bind(handlers),
+  }
+  const mouse = (type: string) => handlers.get(type)!({ pointerType: 'mouse' })
+  read().ref({ closest: () => seat })
+  assert.equal(read()['aria-expanded'], false)
+  mouse('pointerenter')
+  assert.equal(read()['aria-expanded'], true)
+  editing = true
+  mouse('pointerleave')
+  timeout!()
+  assert.equal(read()['aria-expanded'], true)
+  editing = false
+  mouse('pointerleave')
+  timeout!()
+  assert.equal(read()['aria-expanded'], false)
+  read().onClick()
+  assert.equal(read()['data-pinned'], '')
+  mouse('pointerenter')
+  mouse('pointerleave')
+  timeout!()
+  assert.equal(read()['aria-expanded'], true)
+  read().onClick()
+  assert.equal(read()['aria-expanded'], false)
+  plugin = false
+  mouse('pointerenter')
+  assert.equal(read()['aria-expanded'], false)
+  unmount()
+  assert.equal(handlers.size, 0)
+})
+
+test('Built client bundle registers DSH UI slots and scopes parameter drafts to their workflow', async () => {
+  const { code, sandbox, registeredSlots, renderView, emit } = loadClientFixture()
+  const renderFlow = () => renderView('flow')
   const sidebarSlot = registeredSlots.find((s) => s.name === 'sidebar.panellist' && s.id === 'aimatterlab' && s.label === 'AIMatterLab')
   assert.ok(sidebarSlot)
   const iconTree = sidebarSlot.component({ size: 16 })
-  // AimlabSidebarIcon renders AimlabLogoIcon -> ['svg', { width: 16, ... }, ...]
   const renderedSvg = typeof iconTree[0] === 'function' ? iconTree[0](iconTree[1]) : iconTree
   assert.equal(renderedSvg[0], 'svg')
   assert.match(JSON.stringify(renderedSvg), /#8468BE/)
   assert.doesNotMatch(JSON.stringify(renderedSvg), /AIMatterLab/)
 
-  assert.match(code, /:root/)
-  assert.match(code, /--dsw-alias-border-l2/)
-  assert.match(code, /--aml-font-size/)
-  assert.match(code, /--aml-mono-font-size/)
-  assert.match(code, /\.aml-center-page/)
+  for (const selector of [':root', '--dsw-alias-border-l2', '--aml-font-size', '--aml-mono-font-size', '.aml-center-page']) {
+    assert.ok(code.includes(selector), selector)
+  }
   assert.match(code, /\.aml-composer-disclosure\s*\{\s*display:\s*none;/)
 
-  assert.ok(registeredSlots.some((s) => s.name === 'main' && s.key === 'aimatterlab'))
-  assert.ok(registeredSlots.some((s) => s.name === 'plugins.bundle.config' && s.key === 'aimatterlab'))
-  assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.left' && s.id === 'aimlab-quick-pill'))
+  for (const name of ['main', 'plugins.bundle.config']) assert.ok(registeredSlots.some((s) => s.name === name && s.key === 'aimatterlab'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.dock' && s.id === 'aimlab-composer-disclosure'))
-  const flowSlot = registeredSlots.find((s) => s.name === 'conversation.view' && s.id === 'aimlab-flow')
-  assert.equal(flowSlot?.label, '流程')
-  assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-jobs' && s.label === '作业'))
-  assert.ok(registeredSlots.some((s) => s.name === 'conversation.view' && s.id === 'aimlab-connections' && s.label === '连接'))
+  assert.deepEqual(registeredSlots.filter((s) => s.name === 'conversation.view').map((s) => [s.id, s.label]), [
+    ['aimlab-flow', '流程'], ['aimlab-jobs', '作业'], ['aimlab-connections', '连接'],
+  ])
 
   const workflows = ['one', 'two'].map((id) => ({
     id, title: id, sessionId: 'draft-session', revision: 1, updatedAt: '2026-12-11', edges: [], annotations: [],
     nodes: [{ id: 'shared', label: id, params: [{ key: 'steps', label: 'Steps', type: 'number', value: 1, tier: 1 }], concreteFiles: [] }],
   }))
   const saved: unknown[] = []
-  sandbox.AbortController = AbortController
   sandbox.fetch = async (url: string, init: RequestInit) => {
     if (url === '/aimlab/workflows/params') {
       saved.push(JSON.parse(String(init.body)))
-      return Response.json({})
+      return Response.json({ error: 'parameter changed' }, { status: 409 })
     }
     assert.equal(url, '/aimlab/bootstrap?sessionId=draft-session')
-    return Response.json({ settings: {}, skills: [], customTools: [], resources: [], sshStatuses: [], workflows, jobs: [], terminals: [] })
+    return bootstrapView({ workflows, settings: { defaultFlowLayout: 'overview' } })
   }
-  const renderFlow = () => {
-    hookIndex = 0
-    const wrapped = flowSlot!.component({ ctx: {}, sessionId: 'draft-session', viewKey: 'flow' })
-    const flow = wrapped[2] as [(props: unknown) => unknown, unknown]
-    return flow[0](flow[1])
-  }
-  function findProps(tree: unknown, matches: (type: unknown, props: Record<string, any>) => boolean): Record<string, any> | undefined {
-    if (!Array.isArray(tree)) return undefined
-    const [type, props, ...children] = tree
-    if (props && typeof props === 'object' && matches(type, props)) return props
-    for (const child of typeof type === 'function' || typeof type === 'string' || typeof type === 'symbol' ? children : tree) {
-      const found = findProps(child, matches)
-      if (found) return found
-    }
-    return undefined
-  }
+
   const nodePanel = (tree: unknown) => {
     const panel = findProps(tree, (_type, props) => typeof props.onDraftChange === 'function')
     assert.ok(panel)
     return panel
   }
   renderFlow()
-  for (const effect of startupEffects.splice(0)) effect()
   await setImmediate()
   const firstWorkflow = renderFlow()
-  nodePanel(firstWorkflow).onDraftChange('steps', 99)
+  assert.equal(nodePanel(firstWorkflow).layout, 'horizontal')
+  const param = workflows[0].nodes[0].params[0]
+  nodePanel(firstWorkflow).onDraftChange(param, 99)
   const selector = findProps(firstWorkflow, (type, props) => type === 'select' && props.value === 'one')
   assert.ok(selector)
   selector.onChange({ target: { value: 'two' } })
@@ -657,75 +891,24 @@ test('Built client bundle registers DSH UI slots and scopes parameter drafts to 
   assert.equal(nodePanel(otherWorkflow).drafts.steps, undefined)
   nodePanel(otherWorkflow).onSaveParams()
   assert.deepEqual(saved, [])
-  nodePanel(otherWorkflow).onDraftChange('steps', 2)
+  nodePanel(otherWorkflow).onDraftChange(param, 2)
+  emit({ type: 'workflow.updated', workflow: { ...workflows[1], revision: 2,
+    nodes: [{ ...workflows[1].nodes[0], params: [{ ...param, value: 4 }] }] } })
   nodePanel(renderFlow()).onSaveParams()
   await setImmediate()
-  assert.deepEqual(saved, [{ workflowId: 'two', nodeId: 'shared', updates: { steps: 2 } }])
+  assert.deepEqual(saved, [{ workflowId: 'two', nodeId: 'shared', updates: { steps: 2 }, expectedValues: { steps: 1 } }])
+  assert.equal(nodePanel(renderFlow()).drafts.steps, 2)
+  assert.match(JSON.stringify(renderFlow()), /parameter changed/)
   selector.onChange({ target: { value: 'one' } })
   assert.equal(nodePanel(renderFlow()).drafts.steps, 99)
 })
 
 test('Built composer has one mode switch and reacts only to the current session', async () => {
-  type FixtureEffect = { deps?: readonly unknown[]; dispose?: () => void }
-  const values: unknown[] = []
-  const effects = new Map<number, FixtureEffect>()
-  const pendingEffects: Array<() => void> = []
-  let hookIndex = 0
-  let componentKey: unknown
-
-  const useFixtureValue = (initial: () => unknown) => {
-    const index = hookIndex++
-    if (!(index in values)) values[index] = initial()
-    return index
-  }
-  const unmount = () => {
-    for (const { dispose } of effects.values()) dispose?.()
-    values.length = 0
-    effects.clear()
-    pendingEffects.length = 0
-  }
-  const mockReact = {
-    Fragment: Symbol('Fragment'),
-    createElement: (...args: unknown[]) => args,
-    useState: (initial: unknown) => {
-      const index = useFixtureValue(() => typeof initial === 'function' ? initial() : initial)
-      return [values[index], (next: unknown) => {
-        values[index] = typeof next === 'function' ? next(values[index]) : next
-      }]
-    },
-    useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
-      const index = hookIndex++
-      const previous = effects.get(index)
-      if (deps && previous?.deps?.length === deps.length && deps.every((dep, i) => Object.is(dep, previous.deps![i]))) return
-      pendingEffects.push(() => {
-        previous?.dispose?.()
-        effects.set(index, { deps, dispose: effect() || undefined })
-      })
-    },
-    useMemo: (read: () => unknown) => read(),
-    useRef: (initial: unknown) => values[useFixtureValue(() => ({ current: initial }))],
-    useCallback: (callback: unknown) => callback,
-    useId: () => `fixture-control-${useFixtureValue(() => undefined)}`,
-  }
-  const { sandbox, registeredSlots } = loadClientFixture(mockReact)
+  const { sandbox, registeredSlots, render, unmount, emit } = loadClientFixture()
   const leftSlots = registeredSlots.filter(({ name }) => name === 'conversation.input.left')
   assert.deepEqual(leftSlots.map(({ id }) => id), ['aimlab-quick-pill'])
-  assert.ok(registeredSlots.some(({ name, id }) => name === 'conversation.view' && id === 'aimlab-jobs'))
-  assert.ok(registeredSlots.some(({ name, id }) => name === 'conversation.view' && id === 'aimlab-connections'))
   const [pillSlot] = leftSlots
 
-  let stream: FixtureEventSource | undefined
-  class FixtureEventSource {
-    static readonly OPEN = 1
-    readonly readyState = FixtureEventSource.OPEN
-    onmessage?: (message: { data: string }) => void
-    onerror?: () => void
-    constructor(url: string) {
-      assert.equal(url, '/aimlab/events')
-      stream = this
-    }
-    close() {}
-  }
   const modes = new Map<string, boolean>()
   const writes: Array<{ sessionId: string; enabled: boolean }> = []
   const reads: string[] = []
@@ -740,12 +923,8 @@ test('Built composer has one mode switch and reacts only to the current session'
       nodes: [{ status, resourceId: 'local' }],
     }
   }
-  const broadcast = (event: Record<string, unknown>) => {
-    assert.ok(stream?.onmessage, 'The composer must listen to the normal event stream')
-    stream.onmessage({ data: JSON.stringify({ ...event, eventSequence: ++eventSequence }) })
-  }
+  const broadcast = (event: Record<string, unknown>) => emit({ ...event, eventSequence: ++eventSequence })
   Object.assign(sandbox, {
-    AbortController, AbortSignal, EventSource: FixtureEventSource, setTimeout, clearTimeout,
     fetch: async (url: string, init: RequestInit = {}) => {
       const endpoint = new URL(url, 'https://fixture.invalid')
       if (endpoint.pathname === '/aimlab/mode' && init.method === 'POST') {
@@ -753,7 +932,7 @@ test('Built composer has one mode switch and reacts only to the current session'
         writes.push(write)
         modes.set(write.sessionId, write.enabled)
         if (!write.enabled) throw new Error('Fixture write committed but response was lost')
-        if (stream?.onmessage) broadcast({ type: 'mode.updated', ...write })
+        broadcast({ type: 'mode.updated', ...write })
         return Response.json({ enabled: write.enabled })
       }
       const sessionId = endpoint.searchParams.get('sessionId')
@@ -776,18 +955,7 @@ test('Built composer has one mode switch and reacts only to the current session'
   })
 
   function renderPill(sessionId: string) {
-    hookIndex = 0
-    let tree = pillSlot.component({ sessionId })
-    while (Array.isArray(tree) && typeof tree[0] === 'function') {
-      const [Component, props] = tree
-      if (props?.key !== componentKey) {
-        unmount()
-        componentKey = props?.key
-        hookIndex = 0
-      }
-      tree = Component(props)
-    }
-    for (const run of pendingEffects.splice(0)) run()
+    const tree = render(pillSlot.component({ sessionId }))
     const buttons: Array<[Record<string, any>, ...unknown[]]> = []
     function collect(node: unknown) {
       if (!Array.isArray(node)) return
@@ -844,6 +1012,10 @@ test('Built composer has one mode switch and reacts only to the current session'
     assert.equal(renderPill('round-two')['data-state'], 'off', 'Switching sessions must not flash the old session color')
     await assertState('off', false, 'round-two')
     assert.ok(reads.includes('round-two'))
+    renderPill('round-three')
+    modes.set('round-three', true)
+    broadcast({ type: 'ready' })
+    await assertState('enabled', true, 'round-three')
     await assertState('exception', true)
     jobs.delete(failed.id)
     broadcast({ type: 'job.deleted', jobId: failed.id })
@@ -860,4 +1032,138 @@ test('Built composer has one mode switch and reacts only to the current session'
     releaseFirstSnapshot?.()
     unmount()
   }
+})
+
+test('SSH editor preserves scheduler defaults and reports duplicate lines and host errors', async () => {
+  const defaults = { account: 'acct', cpus: 6, gpus: 0, walltime: '1:00', partition: 'gpu', queue: 'cpu' }
+  const queues = Array.from({ length: 150 }, (_, i) => 'partition-' + i)
+  const modules = Array.from({ length: 1000 }, (_, i) => 'module-' + i).join('\n')
+  const resource = {
+    id: 'ssh', kind: 'ssh', scheduler: 'slurm', ssh: { host: 'cluster', username: 'test' }, probeTimeoutSeconds: 90,
+    clusterProbe: { scheduler: 'slurm', scope: 'full', queues, modules, warnings: ['cached modules'] },
+    schedulerDefaults: { ...defaults, qos: 'old', slurmOptions: { exclusive: true } },
+  }
+  const controls = new Map<string, any>()
+  const { sandbox, renderView, render: renderChild } = loadClientFixture((type: unknown, props: any, ...children: any[]) => {
+    if (props?.probe) controls.set('probe', [type, { ...props, key: 'probe' }])
+    if (type === 'label' && typeof children[0] === 'string') controls.set(children[0].split('（')[0], children[1][1])
+    if (type === 'form') controls.set('submit', props.onSubmit)
+    if (props?.role === 'alert') controls.set('error', children[0])
+    return [type, props, ...children]
+  })
+  const writes: any[] = []
+  sandbox.fetch = async (url: string, init: RequestInit) => {
+    if (url.startsWith('/aimlab/bootstrap')) return bootstrapView({ resources: [resource] })
+    if (url === '/aimlab/resources/delete') return Response.json({ error: '仍有作业' }, { status: 409 })
+    assert.equal(url, '/aimlab/resources')
+    writes.push(JSON.parse(String(init.body)))
+    return Response.json({ error: '站点选项不可用' }, { status: 400 })
+  }
+  const render = () => { controls.clear(); return renderView('connections') }
+  const change = (key: string, value: string) => { controls.get(key).onChange({ target: { value } }); render() }
+  const save = async () => { controls.get('submit')({ preventDefault() {} }); await setImmediate(); render() }
+  render()
+  await setImmediate()
+  button(render(), '编辑').onClick()
+  render()
+  assert.equal(controls.get('附加选项').value, '--exclusive')
+  assert.equal(controls.get('默认 CPU 数').value, '6')
+  assert.equal(controls.get('默认时限').value, '1:00')
+  assert.equal(controls.get('默认账户').value, 'acct')
+  change('默认 CPU 数', '1.5')
+  await save()
+  assert.match(controls.get('error'), /正整数/)
+  change('默认 CPU 数', '8')
+  change('默认时限', '02:00:00')
+  change('默认账户', 'team')
+  change('默认分区 / 队列 (可选)', 'custom')
+  change('每项探测超时', '')
+  change('QoS', 'new')
+  change('附加选项', '--exclusive\n--exclusive')
+  await save()
+  assert.match(controls.get('error'), /重复/)
+  assert.equal(writes.length, 0)
+  change('附加选项', '--exclusive\n--site-name=a=b')
+  await save()
+  assert.equal(writes[0].probeTimeoutSeconds, null)
+  assert.deepEqual(writes[0].schedulerDefaults, {
+    ...defaults, account: 'team', cpus: 8, walltime: '02:00:00', partition: 'custom', qos: 'new',
+    slurmOptions: { exclusive: true, 'site-name': 'a=b' },
+  })
+  assert.equal(controls.get('error'), '站点选项不可用')
+  assert.equal(controls.get('QoS').value, 'new')
+  button(render(), '删除连接').onClick()
+  await setImmediate()
+  render()
+  assert.equal(controls.get('error'), '仍有作业')
+  const probe = controls.get('probe')
+  renderChild(probe)[1].onToggle({ currentTarget: { open: true } })
+  const detail = renderChild(probe)
+  for (const text of [queues.join('、'), modules, 'cached modules']) assert.ok(JSON.stringify(detail).includes(JSON.stringify(text)))
+})
+
+test('Workflow editor keeps conflicts and reload errors inside the open file dialog', async () => {
+  const { sandbox, renderView } = loadClientFixture()
+  const file = { id: 'in', relativePath: 'in.txt', sha256: 'initial' }
+  const workflow = { id: 'flow', sessionId: 'draft-session', annotations: [], edges: [], nodes: [{ id: 'node', params: [], concreteFiles: [file] }] }
+  let reload = 0
+  sandbox.fetch = async (url: string, init: RequestInit) => {
+    if (url.startsWith('/aimlab/bootstrap')) return bootstrapView({ workflows: [workflow] })
+    if (url.startsWith('/aimlab/workflows/file?')) return Response.json({ file, content: reload ? 'reloaded' : 'original' })
+    if (url === '/aimlab/workflows/sync') return ++reload === 1 ? Response.json({ error: 'disk unavailable' }, { status: 500 }) : Response.json({ workflow })
+    assert.equal(JSON.parse(String(init.body)).expectedSha256, 'initial')
+    return Response.json({ code: 'FILE_CONFLICT', error: 'changed' }, { status: 409 })
+  }
+  const view = () => renderView('flow')
+  view()
+  await setImmediate()
+  findProps(view(), (_, p) => p.onOpenFile)?.onOpenFile('in')
+  await setImmediate()
+  const dialog = () => view().find((item: any) => item?.[1]?.className === 'aml-modal-backdrop')
+  const editor = () => findProps(dialog(), (t) => t === 'textarea')!
+  editor().onChange({ target: { value: 'edited' } })
+  for (const [label, expected] of [['确认保存并同步', 'changed'], ['重新加载磁盘最新内容', 'disk unavailable'], ['重新加载磁盘最新内容', 'reloaded']]) {
+    button(dialog(), label).onClick()
+    await setImmediate()
+    assert.ok(JSON.stringify(dialog()).includes(expected))
+    assert.equal(editor().value, expected === 'reloaded' ? expected : 'edited')
+  }
+})
+
+test('Global jobs show submitted edges and only the current attempt’s logs and plot', async () => {
+  const { sandbox, renderView, emit } = loadClientFixture()
+  const nodes = ['a', 'b', 'c'].map((nodeId) => ({
+    nodeId, attemptId: 'one', status: nodeId === 'c' ? 'failed' : 'running', parentNodeIds: nodeId === 'c' ? ['a', 'b'] : [],
+    label: nodeId, toolId: nodeId, paramsSnapshot: [], concreteFiles: [], resourceId: 'local',
+  }))
+  const job = { id: 'job', kind: 'workflow', status: 'partial_failed', nodes, workflowId: 'other-session' }
+  let resolveFirst!: (value: Response) => void
+  let resolvePlot!: (value: Response) => void
+  sandbox.fetch = async (url: string) => {
+    if (url.startsWith('/aimlab/bootstrap')) return bootstrapView({ jobs: [job] })
+    if (url.startsWith('/aimlab/jobs/plot')) return new Promise<Response>((resolve) => { resolvePlot = resolve })
+    if (url.includes('nodeId=a')) return new Promise<Response>((resolve) => { resolveFirst = resolve })
+    return Response.json({ stdout: url.includes('nodeId=b') ? 'stdout-b' : 'stdout-c', files: ['data.csv'] })
+  }
+  const view = () => renderView('jobs')
+  const graph = () => findProps(view(), (_, p) => p.mode === 'job')!
+  view()
+  await setImmediate()
+  assert.equal(JSON.stringify(graph().edges.map((e: any) => [e.fromNodeId, e.toNodeId])), '[["a","c"],["b","c"]]')
+  graph().onSelectNode('b')
+  view()
+  await setImmediate()
+  resolveFirst(Response.json({ stdout: 'stdout-a', files: [] }))
+  await setImmediate()
+  assert.match(JSON.stringify(view()), /stdout-b/)
+  button(view(), '预览曲线').onClick()
+  graph().onSelectNode('c')
+  assert.doesNotMatch(JSON.stringify(view()), /stdout-b|重试该节点/)
+  resolvePlot(Response.json({ fileName: 'stale.csv', columns: ['x'], points: [[1]] }))
+  await setImmediate()
+  assert.doesNotMatch(JSON.stringify(view()), /stale.csv/)
+  assert.match(JSON.stringify(view()), /stdout-c/)
+  emit({ type: 'job.updated', job: { ...job, flowEdges: [], nodes: nodes.map((n) => ({ ...n, attemptId: 'two' })) } })
+  assert.equal(graph().edges.length, 0)
+  assert.doesNotMatch(JSON.stringify(view()), /stdout-c/)
 })

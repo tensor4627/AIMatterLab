@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { JobService } from '../src/jobs/service.ts'
+import type { SshManager } from '../src/ssh/transport.ts'
 import type { ParamSpec } from '../src/shared/types.ts'
 import { StateDatabase } from '../src/storage/db.ts'
-import { applyParamsToFile, parseParamsFromFile, topoSortNodes } from '../src/workflows/concrete-sync.ts'
+import { applyParamsToFile, parseParamsFromFile, safeResolveContained, sha256Text, topoSortNodes } from '../src/workflows/concrete-sync.ts'
 import { FileConflictError, WorkflowService } from '../src/workflows/service.ts'
 
 test('line_regex bidirectional sync preserves comments and unmapped directives for GPUMD run.in', () => {
@@ -185,7 +187,7 @@ test('WorkflowService materializes concrete files, detects cycles, and enforces 
   }
 })
 
-test('multi-file parameter saves leave files and revision intact on conflict or persistence failure', (t) => {
+test('multi-file parameter saves leave files and revision intact on conflict or persistence failure', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aml-wf-multi-'))
   const db = new StateDatabase(join(dir, 'data'))
   t.after(() => {
@@ -207,6 +209,19 @@ test('multi-file parameter saves leave files and revision intact on conflict or 
   })
   const [first, second] = initial.nodes[0].concreteFiles.map((file) => file.absolutePath)
   const firstOriginal = readFileSync(first, 'utf8')
+  const node = initial.nodes[0]
+  const changed = { ...node, params: node.params.map((p) => ({ ...p, value: 99 })) }
+  for (const invalid of [
+    { ...initial, nodes: [changed, changed] },
+    ...(process.platform === 'win32' ? [{ ...initial, nodes: [changed, { ...changed, id: 'NODE' }] }] : []),
+    { ...initial, nodes: [changed], edges: [{ id: 'edge', fromNodeId: node.id, fromPort: '', toNodeId: node.id, toPort: '' }] },
+    { ...initial, nodes: [{ ...changed, id: '../other' }] },
+    { ...initial, nodes: [changed], sessionId: 'other' },
+  ]) {
+    assert.throws(() => service.upsertWorkflow(invalid))
+    assert.equal(readFileSync(first, 'utf8'), firstOriginal)
+    assert.equal(db.getWorkflow(initial.id)?.revision, initial.revision)
+  }
   const externalEdit = '{"steps":7,"comment":"external edit"}\n'
   writeFileSync(second, externalEdit, 'utf8')
 
@@ -217,16 +232,51 @@ test('multi-file parameter saves leave files and revision intact on conflict or 
   assert.equal(readFileSync(second, 'utf8'), externalEdit)
   assert.equal(db.getWorkflow('fixture')?.revision, initial.revision)
 
+  assert.equal(service.readConcreteFile(initial.id, 'node', 'beta').file.sha256, sha256Text(externalEdit))
+  assert.throws(() => service.upsertWorkflow({ ...initial, nodes: [changed] }), FileConflictError)
+  const jobs = new JobService(db, {} as SshManager, () => {})
+  try {
+    await assert.rejects(jobs.submitJob({ sessionId: initial.sessionId, workflowId: initial.id, kind: 'workflow' }), /beta.json.*磁盘/)
+    assert.deepEqual(db.listJobs(), [])
+  } finally { jobs.stop() }
   const synced = service.syncNodeFilesFromDisk('fixture', 'node')
   const fail = t.mock.method(db, 'upsertWorkflow', () => { throw new Error('fixture database write failure') })
-  assert.throws(() => service.updateNodeParams('fixture', 'node', { alpha: 2, beta: 2 }), /fixture database write failure/)
+  for (const write of [
+    () => service.updateNodeParams('fixture', 'node', { alpha: 2, beta: 2 }),
+    () => service.saveConcreteFile(initial.id, 'node', 'beta', '{"steps":3}'),
+    () => service.upsertWorkflow({ ...initial, nodes: [changed] }),
+  ]) assert.throws(write, /fixture database write failure/)
   assert.equal(readFileSync(first, 'utf8'), firstOriginal)
   assert.equal(readFileSync(second, 'utf8'), externalEdit)
   assert.equal(db.getWorkflow('fixture')?.revision, synced.revision)
   fail.mock.restore()
 
-  const saved = service.updateNodeParams('fixture', 'node', { alpha: 2, beta: 2 })
+  const saved = service.updateNodeParams('fixture', 'node', { alpha: 2, beta: 2 }, 'user', { expectedValues: { alpha: 1, beta: 7 } })
   assert.equal(saved.revision, synced.revision + 1)
   assert.equal(JSON.parse(readFileSync(first, 'utf8')).steps, 2)
   assert.deepEqual(JSON.parse(readFileSync(second, 'utf8')), { steps: 2, comment: 'external edit' })
+})
+
+test('workspace paths reject aliases outside the node and JSON editing never silently replaces invalid input', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'aml-path-'))
+  const db = new StateDatabase(join(root, 'db'))
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }) })
+  mkdirSync(join(root, 'node'))
+  symlinkSync(join(root, 'db'), join(root, 'node', 'link'), 'junction')
+  for (const path of ['../file', '/file', 'C:\\file', 'link/file']) {
+    assert.throws(() => safeResolveContained(join(root, 'node'), path))
+  }
+  const param: ParamSpec = {
+    key: 'n', type: 'number', label: 'n', tier: 1, value: 3, binding: { kind: 'json_path', path: 'data[0].n' },
+  }
+  for (const invalid of ['{', '[]', '{"data":"external"}']) assert.throws(() => applyParamsToFile(invalid, [param], 'json'))
+  assert.throws(() => applyParamsToFile('{}', [{ ...param, binding: { kind: 'json_path', path: '__proto__.n' } }], 'json'))
+  const item: ParamSpec = { ...param, type: 'string', value: '$&', binding: { kind: 'line_regex', pattern: '^arg ', format: 'arg {{value}}' } }
+  assert.equal(applyParamsToFile('arg before\r\n', [item], 'text'), 'arg $&\r\n')
+  const empty = new WorkflowService(db).upsertWorkflow({
+    id: 'empty', sessionId: 'fixture', workspaceRoot: root, title: 'Empty',
+    nodes: [{ id: 'n', toolId: 't', toolName: 'tool', command: 'true', label: 'node',
+      concreteFiles: [{ id: 'empty', label: 'empty', relativePath: 'empty', format: 'text', content: '' }] }],
+  })
+  assert.ok(existsSync(empty.nodes[0].concreteFiles[0].absolutePath))
 })

@@ -1,9 +1,20 @@
 import type { JobService } from '../jobs/service.ts'
-import type { AimlabEvent, ParamSpec, ResourceRecord, ToolEnvBinding, ToolTemplate, WorkflowEdge } from '../shared/types.ts'
+import { normalizeSlurmOptions } from '../shared/slurm.ts'
+import type { AimlabEvent, ResourceRecord, ToolEnvBinding, ToolTemplate } from '../shared/types.ts'
 import type { SshManager } from '../ssh/transport.ts'
-import type { WorkflowService } from '../workflows/service.ts'
+import type { UpsertWorkflowInput, WorkflowService } from '../workflows/service.ts'
 import { resolveHostService, type DshAgentLike, type DshPluginContext, type DshToolDefinition } from './dsh-types.ts'
+import { optionalString, submitJobInput } from './inputs.ts'
 import { getAllSkillList, saveUserSkill, type SavedSkillKind } from './skill-provider.ts'
+
+const slurmParameters = {
+  qos: { type: 'string', description: 'Slurm --qos value, e.g. high. submit overrides only this job. save_skill sets the resource default.' },
+  slurmOptions: {
+    type: 'object',
+    description: 'Additional Slurm long options without leading dashes, e.g. {"constraint":"a100","exclusive":true}. No shell syntax or job tracking directives.',
+    additionalProperties: { anyOf: [{ type: 'string' }, { const: true }] },
+  },
+} as const
 
 export interface HostServicesAccessor {
   readonly workflows: () => WorkflowService
@@ -21,6 +32,23 @@ function resolveSessionContext(ctx: DshPluginContext, agentRaw: unknown): {
   const cwd = (agent?.session && wd?.get(agent.session)) || agent?.session?.header?.cwd || process.cwd()
   const sessionId = agent?.session?.id || 'default-session'
   return { sessionId, workspaceRoot: cwd }
+}
+
+function bindTool(resource: ResourceRecord, toolId: string, args: Record<string, unknown>, note?: string) {
+  const previous = resource.toolEnvs[toolId]
+  const status = args.verifiedStatus
+  const verifiedStatus = status === 'passed' || status === 'failed' ? status : 'not_run'
+  const binding: ToolEnvBinding = {
+    ...previous,
+    toolId,
+    executable: optionalString(args.executable) ?? previous?.executable,
+    envActivate: optionalString(args.envActivate) ?? previous?.envActivate,
+    variables: args.variables && typeof args.variables === 'object' ? args.variables as Record<string, string> : previous?.variables,
+    verifiedStatus,
+    verifiedAt: verifiedStatus === 'not_run' ? undefined : new Date().toISOString(),
+    note: optionalString(args.note) ?? note ?? previous?.note,
+  }
+  return { ...resource.toolEnvs, [toolId]: binding }
 }
 
 function renderJson(_args: unknown, value: unknown): Array<{ readonly type: 'text'; readonly text: string }> {
@@ -49,7 +77,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           summary: { type: 'string', description: 'Short workflow description.' },
           nodes: {
             type: 'array',
-            description: 'Workflow DAG nodes with Tier 1/2 params and concreteFiles.',
+            description: 'Workflow DAG nodes with Tier 1/2 params and concreteFiles. Give inputs and outputs named ports. Set inputs[].role=user_input for user-supplied files, outputs[].role=intermediate for key artifacts or target for requested deliverables (even when consumed downstream). Use auxiliary for incidental ports. These roles only label the graph. For biasValidation.required=true provide biasValidation.command that loads and checks the artifact in the target engine. Nonzero exit stops the node.',
             items: { type: 'object' },
           },
           edges: {
@@ -109,7 +137,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           }
           const updated = wfSvc.syncNodeFilesFromDisk(
             args.workflowId,
-            typeof args.nodeId === 'string' ? args.nodeId : undefined,
+            optionalString(args.nodeId),
           )
           services.emit({ type: 'workflow.updated', workflow: updated })
           return toJsonSafe({ workflow: updated })
@@ -119,33 +147,13 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           const nodesRaw = Array.isArray(args.nodes) ? args.nodes : []
           if (nodesRaw.length === 0) throw new Error('nodes array is required for upsert')
           const saved = wfSvc.upsertWorkflow({
-            id: typeof args.workflowId === 'string' ? args.workflowId : undefined,
+            id: optionalString(args.workflowId),
             sessionId,
             workspaceRoot,
             title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : '科学计算流程',
-            summary: typeof args.summary === 'string' ? args.summary : undefined,
-            nodes: nodesRaw as ReadonlyArray<{
-              id: string
-              label: string
-              toolId: string
-              toolName: string
-              resourceId?: string
-              command: string
-              inputs?: Array<{ name: string; required?: boolean; format?: string; description?: string }>
-              outputs?: Array<{ name: string; required?: boolean; format?: string; description?: string }>
-              params?: ParamSpec[]
-              concreteFiles?: Array<{
-                id: string
-                label: string
-                relativePath: string
-                format: 'json' | 'key_value' | 'script' | 'text'
-                content?: string
-              }>
-              status?: 'ready' | 'missing_input' | 'needs_env'
-              biasValidation?: { required: boolean; explicitAoti?: boolean }
-              position?: { x: number; y: number }
-            }>,
-            edges: (Array.isArray(args.edges) ? args.edges : []) as WorkflowEdge[],
+            summary: optionalString(args.summary),
+            nodes: nodesRaw as UpsertWorkflowInput['nodes'],
+            edges: Array.isArray(args.edges) ? args.edges as UpsertWorkflowInput['edges'] : undefined,
             resolveAnnotations: args.resolveAnnotations === true,
           })
           services.emit({ type: 'workflow.updated', workflow: saved })
@@ -170,6 +178,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           title: { type: 'string' },
           command: { type: 'string' },
           workDir: { type: 'string' },
+          ...slurmParameters,
           tailLines: { type: 'integer' },
           controlAction: { type: 'string', enum: ['cancel', 'ack_error', 'retry', 'reconcile'] },
         },
@@ -191,22 +200,14 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           return toJsonSafe({ jobs: jobSvc.listJobs() })
         }
         if (action === 'submit') {
-          const job = await jobSvc.submitJob({
-            sessionId,
-            kind: (args.kind as 'workflow' | 'single' | 'custom') || (args.workflowId ? 'workflow' : 'single'),
-            workflowId: typeof args.workflowId === 'string' ? args.workflowId : undefined,
-            resourceId: typeof args.resourceId === 'string' ? args.resourceId : undefined,
-            title: typeof args.title === 'string' ? args.title : undefined,
-            command: typeof args.command === 'string' ? args.command : undefined,
-            workDir: typeof args.workDir === 'string' ? args.workDir : undefined,
-          })
+          const job = await jobSvc.submitJob(submitJobInput(sessionId, args))
           return toJsonSafe({ job })
         }
         if (action === 'inspect') {
           if (typeof args.jobId !== 'string' || !args.jobId) throw new Error('jobId is required for inspect')
           return toJsonSafe(await jobSvc.inspectLogs(
             args.jobId,
-            typeof args.nodeId === 'string' ? args.nodeId : undefined,
+            optionalString(args.nodeId),
             typeof args.tailLines === 'number' ? args.tailLines : 200,
           ))
         }
@@ -216,7 +217,7 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           const job = await jobSvc.controlJob(
             args.jobId,
             ca,
-            typeof args.nodeId === 'string' ? args.nodeId : undefined,
+            optionalString(args.nodeId),
           )
           return toJsonSafe({ job })
         }
@@ -236,6 +237,8 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           action: { type: 'string', enum: ['status', 'exec', 'transfer', 'bind_env', 'probe', 'save_skill'] },
           resourceId: { type: 'string', description: 'Target resource ID (e.g. "local" or SSH resource ID).' },
           command: { type: 'string', description: 'Shell command for action=exec.' },
+          scope: { type: 'string', enum: ['basic', 'full'], description: 'Probe scheduler and queues only (basic), or also GPU, executables, modules and Conda environments (full, default).' },
+          executables: { type: 'array', items: { type: 'string' }, description: 'Additional executable names to look up on PATH in a full probe. No arguments or shell commands.' },
           cwd: { type: 'string', description: 'Working directory for action=exec.' },
           direction: { type: 'string', enum: ['upload', 'download'] },
           localPath: { type: 'string' },
@@ -250,10 +253,13 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           skillName: { type: 'string', description: 'Unique skill identifier (for action=save_skill).' },
           description: { type: 'string', description: 'Short summary for skill trigger (for action=save_skill).' },
           content: { type: 'string', description: 'Markdown body of the reusable skill (for action=save_skill).' },
+          ...slurmParameters,
           defaultPartition: { type: 'string', description: 'Confirmed Slurm default partition for resource.' },
           defaultQueue: { type: 'string', description: 'Confirmed LSF default queue for resource.' },
           account: { type: 'string', description: 'Confirmed billing/allocation account for resource.' },
-          gpus: { type: 'number', description: 'Confirmed default GPU count for resource.' },
+          walltime: { type: 'string', description: 'Scheduler time limit for this resource.' },
+          cpus: { type: 'integer', minimum: 1, description: 'Default CPU count for this resource.' },
+          gpus: { type: 'integer', minimum: 0, description: 'Confirmed default GPU count for resource.' },
         },
         required: ['action'],
         additionalProperties: false,
@@ -284,29 +290,18 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
           const toolId = typeof args.toolId === 'string' ? args.toolId.trim() : ''
           if (!toolId) throw new Error('toolId is required for bind_env')
           const resRec = sshMgr.getResourceOrThrow(resourceId)
-          const now = new Date().toISOString()
-          const verifiedStatus = (args.verifiedStatus as ToolEnvBinding['verifiedStatus']) || 'not_run'
-          const binding: ToolEnvBinding = {
-            toolId,
-            executable: typeof args.executable === 'string' ? args.executable : undefined,
-            envActivate: typeof args.envActivate === 'string' ? args.envActivate : undefined,
-            variables: args.variables && typeof args.variables === 'object' ? (args.variables as Record<string, string>) : undefined,
-            verifiedStatus,
-            verifiedAt: verifiedStatus === 'not_run' ? undefined : now,
-            note: typeof args.note === 'string' ? args.note : undefined,
-          }
-          const updated = sshMgr.db.upsertResource({
-            ...resRec,
-            toolEnvs: { ...resRec.toolEnvs, [toolId]: binding },
-          })
+          const updated = sshMgr.db.upsertResource({ ...resRec, toolEnvs: bindTool(resRec, toolId, args) })
           services.emit({ type: 'resource.updated' })
           return toJsonSafe({ resource: updated })
         }
         if (action === 'probe') {
-          const out = await sshMgr.probeResource(resourceId)
+          const out = await sshMgr.probeResource(resourceId, {
+            scope: args.scope === 'basic' ? 'basic' : 'full',
+            executables: args.executables as string[] | undefined,
+          })
           return toJsonSafe({
             ...out,
-            nextStep: '请结合探测到的作业系统、队列/分区和已有软件环境，与用户确认常用队列或工具安装路径后，用 action="save_skill" 沉淀为可复用 Skill。',
+            nextStep: '已有的项目约定可以继续使用。注意探测警告，仅在信息缺失或冲突时确认，按用户要求保存可复用配置。',
           })
         }
         if (action === 'save_skill') {
@@ -327,65 +322,50 @@ export function registerAimlabTools(ctx: DshPluginContext, services: HostService
             : kind === 'cluster'
               ? `集群 ${resourceId} 作业系统、常用队列与环境配置规范。`
               : `工具 ${toolId || skillName} 在 ${resourceId} 的安装、环境激活与运行规范。`
-          const savedSkill = saveUserSkill({ name: skillName, description, content, kind })
-
-          let updatedResource: ResourceRecord | null = sshMgr.db.getResource(resourceId)
-          if (updatedResource) {
-            const hasSchedUpdates =
-              typeof args.defaultPartition === 'string'
-              || typeof args.defaultQueue === 'string'
-              || typeof args.account === 'string'
-              || typeof args.gpus === 'number'
-            const nextDefaults = hasSchedUpdates
-              ? {
-                  ...updatedResource.schedulerDefaults,
-                  ...(typeof args.defaultPartition === 'string' ? { partition: args.defaultPartition.trim() || undefined } : {}),
-                  ...(typeof args.defaultQueue === 'string' ? { queue: args.defaultQueue.trim() || undefined } : {}),
-                  ...(typeof args.account === 'string' ? { account: args.account.trim() || undefined } : {}),
-                  ...(typeof args.gpus === 'number' && Number.isFinite(args.gpus) ? { gpus: args.gpus } : {}),
-                }
-              : updatedResource.schedulerDefaults
-
-            const nextToolEnvs = toolId && (typeof args.executable === 'string' || typeof args.envActivate === 'string')
-              ? {
-                  ...updatedResource.toolEnvs,
-                  [toolId]: {
-                    toolId,
-                    executable: typeof args.executable === 'string' ? args.executable : updatedResource.toolEnvs[toolId]?.executable,
-                    envActivate: typeof args.envActivate === 'string' ? args.envActivate : updatedResource.toolEnvs[toolId]?.envActivate,
-                    verifiedStatus: (args.verifiedStatus as ToolEnvBinding['verifiedStatus']) || 'passed',
-                    verifiedAt: new Date().toISOString(),
-                    note: typeof args.note === 'string' ? args.note : `Skill: ${savedSkill.name}`,
-                  },
-                }
-              : updatedResource.toolEnvs
-
-            const nextProbe = kind === 'cluster'
-              ? {
-                  ...(updatedResource.clusterProbe ?? {
-                    probedAt: new Date().toISOString(),
-                    scheduler: updatedResource.scheduler,
-                    queues: [],
-                    queuesRaw: '',
-                  }),
-                  skillName: savedSkill.name,
-                }
-              : updatedResource.clusterProbe
-
-            updatedResource = sshMgr.db.upsertResource({
-              ...updatedResource,
-              schedulerDefaults: nextDefaults,
-              toolEnvs: nextToolEnvs,
-              clusterProbe: nextProbe,
-            })
+          const slurm = normalizeSlurmOptions(args, { defaults: true })
+          const target = sshMgr.getResourceOrThrow(resourceId)
+          const defaults = { ...slurm } as Record<string, unknown>
+          for (const [arg, field] of Object.entries({ defaultPartition: 'partition', defaultQueue: 'queue', account: 'account', walltime: 'walltime' })) {
+            const raw = args[arg]
+            if (typeof raw === 'string') defaults[field] = raw.trim() || undefined
           }
+          for (const field of ['cpus', 'gpus']) {
+            const count = args[field]
+            if (count === undefined) continue
+            if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < (field === 'cpus' ? 1 : 0)) throw new Error('Invalid ' + field)
+            defaults[field] = count
+          }
+          const nextDefaults = Object.keys(defaults).length ? { ...target.schedulerDefaults, ...defaults } : target.schedulerDefaults
+          const savedSkill = saveUserSkill({ name: skillName, description, content, kind })
+          const nextToolEnvs = toolId && (typeof args.executable === 'string' || typeof args.envActivate === 'string')
+            ? bindTool(target, toolId, args, `Skill: ${savedSkill.name}`)
+            : target.toolEnvs
+
+          const nextProbe = kind === 'cluster'
+            ? {
+                ...(target.clusterProbe ?? {
+                  probedAt: new Date().toISOString(),
+                  scheduler: target.scheduler,
+                  queues: [],
+                  queuesRaw: '',
+                }),
+                skillName: savedSkill.name,
+              }
+            : target.clusterProbe
+
+          const updatedResource = sshMgr.db.upsertResource({
+            ...target,
+            schedulerDefaults: nextDefaults,
+            toolEnvs: nextToolEnvs,
+            clusterProbe: nextProbe,
+          })
           services.emit({ type: 'resource.updated' })
           return toJsonSafe({ skill: savedSkill, resource: updatedResource })
         }
         if (action === 'exec') {
           if (typeof args.command !== 'string' || !args.command) throw new Error('command is required for exec')
           return toJsonSafe(await sshMgr.exec(resourceId, args.command, {
-            cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+            cwd: optionalString(args.cwd),
             maxOutputBytes: 8192,
           }))
         }

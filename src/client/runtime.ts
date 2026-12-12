@@ -1,8 +1,19 @@
 import * as ReactModule from 'react'
+import { getStoreSnapshot, subscribeStore } from './api.ts'
 
 export const React = ReactModule
 export const h = ReactModule.createElement
-export const Fragment = ReactModule.Fragment
+
+export function useClientStore(sessionId?: string) {
+  const [snapshot, setSnapshot] = React.useState(getStoreSnapshot)
+  React.useEffect(() => {
+    const update = () => setSnapshot(getStoreSnapshot())
+    const unsubscribe = subscribeStore(update, sessionId)
+    update()
+    return unsubscribe
+  }, [sessionId])
+  return snapshot
+}
 
 export interface SlotRegistrationOptions {
   readonly name: string
@@ -27,11 +38,7 @@ export interface ClientSessionsService {
 export interface ClientContext {
   readonly slots: ClientSlotsService
   readonly sessions?: ClientSessionsService
-  readonly layout?: {
-    selectPanel?(panelId: string): void
-  }
   readonly effect?: (callback: () => void | (() => void), label?: string) => () => void
-  readonly get?: <T = unknown>(name: string) => T | undefined
 }
 
 export function formatShortTime(iso?: string | null): string {

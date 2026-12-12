@@ -1,7 +1,7 @@
 // The worker runs on the already authenticated POSIX SSH terminal. Each
 // upstream PTY can impose a canonical line limit, even when this one is raw.
 export const RELAY_PY = `
-import base64,fcntl,hashlib,json,os,pty,selectors,signal,struct,sys,tempfile,termios,tty
+import base64,fcntl,hashlib,json,os,pty,selectors,signal,stat,struct,sys,tempfile,termios,tty
 
 def serve(nonce):
   sel=selectors.DefaultSelector();chs={};kids={};uploads={};downloads={}
@@ -107,7 +107,10 @@ def serve(nonce):
     elif op=='fabort': cancel_upload(ch)
     elif op=='fget':
       p=path(args[0])
-      f=open(p,'rb');downloads[ch]=(f,0,hashlib.sha256());send('fready',ch)
+      f=open(p,'rb');downloads[ch]=(f,0,hashlib.sha256())
+      try: info=os.fstat(f.fileno())
+      except OSError: info=None
+      send('fready',ch,info.st_size if info and stat.S_ISREG(info.st_mode) else None)
     elif op=='fnext':
       f,count,digest=downloads[ch]
       if args[0]!=count: raise ValueError('download_offset_mismatch')

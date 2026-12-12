@@ -59,6 +59,14 @@ test('requested and confirmed cancellation stop the pulse even with stale node s
   assert.equal(select([job('cancelled', { nodes: [{ status: 'failed' }, { status: 'running' }] })]), 'ready')
 })
 
+test('partial failure takes priority until acknowledged, then only running nodes pulse', () => {
+  const partial = job('partial_failed', { nodes: [{ status: 'failed' }, { status: 'running' }] })
+  assert.equal(select([partial]), 'exception')
+  assert.equal(select([{ ...partial, errorHandled: true }]), 'running')
+  assert.equal(select([{ ...partial, errorHandled: true, nodes: [{ status: 'failed' }, { status: 'queued' }] }]), 'ready')
+  assert.equal(select([{ ...partial, cancelRequestedAt: later }]), 'ready')
+})
+
 test('successful completion is blue with the completion state unless other work takes precedence', () => {
   const completed = job('completed', { id: 'newer' })
   const olderRun = job('running', { submittedAt: earlier })

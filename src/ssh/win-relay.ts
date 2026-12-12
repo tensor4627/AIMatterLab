@@ -5,14 +5,29 @@ import type { Readable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import { deflateSync } from 'node:zlib'
 import type { SshConfig } from '../shared/types.ts'
+import { buildLoginArgs } from './login-args.ts'
 import { shellQuote, toWslPath } from './paths.ts'
 import { RELAY_PY } from './relay-worker.ts'
-import { relayFiles } from './relay-files.ts'
+import { relayFiles, type RelayProgress } from './relay-files.ts'
 
 const INPUT_CHUNK = 3000 // ASCII bytes, plus the frame header, below the Linux 4096-byte canonical limit.
 const SHELL_CHUNK = 1536
 const NATIVE_RELAY_ACTIVITY_TTL_MS = 30_000
 const asError = (e: unknown): Error => e instanceof Error ? e : new Error(String(e))
+
+// Publish one shared wait before writing to the PTY. A reply or a write
+// failure may arrive synchronously, before write() returns.
+function timedReply<T>(ms: number, onTimeout: () => void) {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const timer = setTimeout(onTimeout, ms)
+  const promise = new Promise<T>((ok, fail) => {
+    resolve = ok
+    reject = fail
+  }).finally(() => clearTimeout(timer))
+  return { promise, resolve, reject }
+}
+type Reply<T> = ReturnType<typeof timedReply<T>>
 
 export interface PtyHandle {
   write(data: string): void
@@ -43,31 +58,11 @@ export function resolveWindowsSshExe(): string {
 }
 
 export function buildRelaySshArgs(ssh: SshConfig, platform: NodeJS.Platform = process.platform): string[] {
-  const isKey = ssh.authMode === 'key'
-  const args = [
+  return [
     '-tt',
     '-F', platform === 'win32' ? 'NUL' : '/dev/null',
-    '-o', `StrictHostKeyChecking=${isKey ? 'yes' : 'ask'}`,
-    '-o', `BatchMode=${isKey ? 'yes' : 'no'}`,
-    '-o', 'ConnectionAttempts=1',
-    '-o', 'ConnectTimeout=15',
-    '-o', 'ForwardAgent=no',
-    '-o', 'ClearAllForwardings=yes',
-    '-o', 'ServerAliveInterval=15',
-    '-o', 'ServerAliveCountMax=3',
+    ...buildLoginArgs(ssh, platform === 'win32' ? 'windows' : 'posix'),
   ]
-  if (!isKey) {
-    args.push('-o', 'PreferredAuthentications=keyboard-interactive,password,publickey')
-  }
-  if (ssh.proxyJump?.trim()) {
-    args.push('-J', ssh.proxyJump.trim())
-  }
-  if (ssh.identityFile?.trim()) {
-    if (isKey && platform === 'win32') args.push('-o', 'IdentitiesOnly=yes')
-    args.push('-i', ssh.identityFile.trim())
-  }
-  args.push('-l', ssh.username, '-p', String(ssh.port), ssh.host)
-  return args
 }
 
 export function buildWinSshArgs(ssh: SshConfig): string[] {
@@ -91,9 +86,9 @@ export interface WinRelaySession {
   isClosed(): boolean
   check(): Promise<void>
   exec(command: string, timeoutMs?: number): Promise<{ stdout: string; stderr: string; exitCode: number }>
-  putStream(source: Readable, remotePath: string, timeoutMs?: number, beforeCommit?: Promise<void>): Promise<{ readonly bytes: number }>
-  putFile(localPath: string, remotePath: string, timeoutMs?: number, beforeCommit?: () => void): Promise<{ readonly bytes: number }>
-  getFile(remotePath: string, localPath: string, timeoutMs?: number, beforeCommit?: () => void): Promise<{ readonly bytes: number }>
+  putStream(source: Readable, remotePath: string, timeoutMs?: number, beforeCommit?: Promise<void>, onProgress?: RelayProgress): Promise<{ readonly bytes: number }>
+  putFile(localPath: string, remotePath: string, timeoutMs?: number, beforeCommit?: () => void, onProgress?: RelayProgress): Promise<{ readonly bytes: number }>
+  getFile(remotePath: string, localPath: string, timeoutMs?: number, beforeCommit?: () => void, onProgress?: RelayProgress): Promise<{ readonly bytes: number }>
   openShell(command?: string): Promise<WinRelayChannel>
   close(): void
   onExit(fn: (ev: { exitCode: number | null }) => void): void
@@ -116,11 +111,6 @@ export function openWinRelay(
     }
   }
 
-  const nonce = randomBytes(16).toString('hex')
-  const proofA = `__AML_SH_${nonce.slice(0, 8)}`
-  const proofB = `${nonce.slice(8)}__`
-  const proof = proofA + proofB
-  const probe = `printf '\\n%s%s\\n' '${proofA}' '${proofB}'\r`
   const relayZlib = deflateSync(Buffer.from(RELAY_PY, 'utf8')).toString('base64')
   const pyCmd = 'import base64,zlib,sys;exec(zlib.decompress(base64.b64decode("".join(sys.argv[2:]))))'
   const bootstrap = `p=$(command -v python3 || command -v python) && exec "$p" -u -c ${shellQuote(pyCmd)}`
@@ -136,13 +126,10 @@ export function openWinRelay(
   let phase: 'prompt' | 'authenticated' | 'starting' | 'ready' | 'closed' = 'prompt'
   let authTail = ''
   let preReadyTail = ''
-  let probeSent = false
-  let handoffResolve: ((ok: boolean) => void) | null = null
-  let handoffPromise: Promise<boolean> | undefined
-  let relayWait: { resolve: () => void; reject: (err: Error) => void } | null = null
+  let handoff: (Reply<boolean> & { proof: string }) | null = null
+  let relayWait: Reply<void> | null = null
   let relayCfg: { nonce: string; prefix: string; exitMarker: string; seq: number; tail: string } | null = null
-  const pendingPings = new Map<string, { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>()
-  let inFlightPing: Promise<void> | null = null
+  let inFlightPing: (Reply<void> & { id: string }) | null = null
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null
   let consecutiveKeepaliveFailures = 0
   let lastReply = 0
@@ -175,28 +162,24 @@ export function openWinRelay(
 
   const sendBestEffort = (msg: unknown[]): void => { try { sendFrame(msg) } catch {} }
 
-  const failAll = (reason: string): void => {
+  const failAll = (reason: string, exitCode: number | null = null): void => {
     if (phase === 'closed') return
     phase = 'closed'
     if (keepaliveTimer) {
       clearInterval(keepaliveTimer)
       keepaliveTimer = null
     }
-    inFlightPing = null
-    handoffResolve?.(false)
-    handoffResolve = null
-    relayWait?.reject(new Error(reason))
-    relayWait = null
-    for (const p of pendingPings.values()) {
-      clearTimeout(p.timer)
-      p.reject(new Error(reason))
-    }
-    pendingPings.clear()
     const error = new Error(reason)
+    handoff?.resolve(false)
+    relayWait?.reject(error)
+    inFlightPing?.reject(error)
+    handoff = relayWait = inFlightPing = null
     files.failAll(error)
     for (const ch of channels.values()) ch.finish(null, error)
     channels.clear()
     onLost(reason)
+    for (const cb of exitCallbacks) cb({ exitCode })
+    exitCallbacks.clear()
     try { term.kill() } catch {}
   }
 
@@ -204,12 +187,7 @@ export function openWinRelay(
     const [type, id, val] = msg
     const channelId = Number(id)
     if (type === 'pong') {
-      const pending = pendingPings.get(String(id))
-      if (pending) {
-        pendingPings.delete(String(id))
-        clearTimeout(pending.timer)
-        pending.resolve()
-      }
+      if (inFlightPing && id === inFlightPing.id) inFlightPing.resolve()
       return
     }
     if (files.dispatch(msg)) return
@@ -302,35 +280,23 @@ export function openWinRelay(
     if (phase === 'prompt') {
       onAuthOutput(data)
       authTail = (authTail + data).slice(-8192)
-      if (probeSent && unstyle(authTail).replace(/[\r\n]/g, '').includes(proof)) {
+      if (handoff && unstyle(authTail).replace(/[\r\n]/g, '').includes(handoff.proof)) {
         phase = 'authenticated'
         authTail = ''
-        handoffResolve?.(true)
-        handoffResolve = null
+        handoff.resolve(true)
+        handoff = null
       }
       return
     }
     if (relayCfg) processRelayData(data)
   })
 
-  term.onExit((ev) => {
-    failAll('ssh_connection_closed')
-    for (const cb of exitCallbacks) cb({ exitCode: ev.exitCode })
-    exitCallbacks.clear()
-  })
+  term.onExit((ev) => failAll('ssh_connection_closed', ev.exitCode))
 
   const ensureRelay = async (): Promise<void> => {
     if (phase === 'ready') return
     if (phase === 'prompt' || phase === 'closed') throw new Error('SSH authentication required')
-    if (relayWait) {
-      return new Promise((resolve, reject) => {
-        const prev = relayWait!
-        relayWait = {
-          resolve: () => { prev.resolve(); resolve() },
-          reject: (e) => { prev.reject(e); reject(e) },
-        }
-      })
-    }
+    if (relayWait) return relayWait.promise
     const rNonce = randomBytes(16).toString('hex')
     const exitA = `__AML_E_${rNonce.slice(0, 8)}`
     const exitB = `${rNonce.slice(8)}__`
@@ -343,29 +309,25 @@ export function openWinRelay(
       tail: '',
     }
     phase = 'starting'
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => failAll('Timed out starting remote SSH relay'), 15_000)
-      relayWait = {
-        resolve: () => { clearTimeout(timer); resolve() },
-        reject: (err) => { clearTimeout(timer); reject(err) },
+    const wait = timedReply<void>(15_000, () => failAll('Timed out starting remote SSH relay'))
+    relayWait = wait
+    try {
+      term.resize(500, 30)
+      // POSIX shell line continuations preserve a single command but each
+      // physical line fits the canonical input buffer of every upstream PTY.
+      const workerArgs = relayZlib.match(/.{1,3000}/g)!.map(shellQuote)
+      const lines = [
+        `/bin/sh -c ${shellQuote(bootstrap + ' "$@"')} aimlab-relay ${rNonce}`,
+        ...workerArgs,
+      ]
+      lines[lines.length - 1] += `; printf '\\n%s%s\\n' '${exitA}' '${exitB}'`
+      for (let i = 0; i < lines.length; i += 1) {
+        term.write(lines[i] + (i + 1 < lines.length ? ' \\\r' : '\r'))
       }
-      try {
-        term.resize(500, 30)
-        // POSIX shell line continuations preserve a single command but each
-        // physical line fits the canonical input buffer of every upstream PTY.
-        const workerArgs = relayZlib.match(/.{1,3000}/g)!.map(shellQuote)
-        const lines = [
-          `/bin/sh -c ${shellQuote(bootstrap + ' "$@"')} aimlab-relay ${rNonce}`,
-          ...workerArgs,
-        ]
-        lines[lines.length - 1] += `; printf '\\n%s%s\\n' '${exitA}' '${exitB}'`
-        for (let i = 0; i < lines.length; i += 1) {
-          term.write(lines[i] + (i + 1 < lines.length ? ' \\\r' : '\r'))
-        }
-      } catch (err) {
-        failAll(asError(err).message)
-      }
-    })
+    } catch (err) {
+      failAll(asError(err).message)
+    }
+    return wait.promise
   }
 
   const openChannel = async (ptyMode: boolean, command?: string, timeoutMs = 15_000): Promise<WinRelayChannel & {
@@ -443,46 +405,33 @@ export function openWinRelay(
     async confirmAuthenticated() {
       if (phase === 'closed') return false
       if (phase !== 'prompt') return true
-      if (handoffPromise) return handoffPromise
+      if (handoff) return handoff.promise
       authTail = ''
-      probeSent = true
-      handoffPromise = new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => {
-          handoffResolve = null
-          probeSent = false
-          resolve(false)
-        }, 4500)
-        handoffResolve = (ok) => {
-          clearTimeout(timer)
-          resolve(ok)
-        }
-        try { term.write(probe) } catch (err) { failAll(asError(err).message) }
-      }).finally(() => { handoffPromise = undefined })
-      return handoffPromise
+      const nonce = randomBytes(16).toString('hex')
+      const proofA = `__AML_SH_${nonce.slice(0, 8)}`
+      const proofB = `${nonce.slice(8)}__`
+      const wait = timedReply<boolean>(4500, () => wait.resolve(false))
+      handoff = { ...wait, proof: proofA + proofB }
+      try {
+        term.write(`printf '\\n%s%s\\n' '${proofA}' '${proofB}'\r`)
+        return await wait.promise
+      } catch (err) {
+        failAll(asError(err).message)
+        return false
+      } finally {
+        handoff = null
+      }
     },
     async check() {
       if (phase === 'closed' || phase === 'prompt') throw new Error('Not authenticated')
       if (phase !== 'ready') return
-      if (inFlightPing) return inFlightPing
+      if (inFlightPing) return inFlightPing.promise
       if (!usePosixSsh && performance.now() - lastReply < NATIVE_RELAY_ACTIVITY_TTL_MS) return
       const id = randomUUID()
-      inFlightPing = new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingPings.delete(id)
-          reject(new Error('SSH relay ping timeout'))
-        }, 12_000)
-        pendingPings.set(id, { resolve, reject, timer })
-        try {
-          sendFrame(['ping', id])
-        } catch (err) {
-          clearTimeout(timer)
-          pendingPings.delete(id)
-          reject(err instanceof Error ? err : new Error(String(err)))
-        }
-      }).finally(() => {
-        inFlightPing = null
-      })
-      return inFlightPing
+      const wait = timedReply<void>(12_000, () => wait.reject(new Error('SSH relay ping timeout')))
+      inFlightPing = { ...wait, id }
+      try { sendFrame(['ping', id]) } catch (err) { wait.reject(asError(err)) }
+      return wait.promise.finally(() => { inFlightPing = null })
     },
     async exec(command, timeoutMs = 60000) {
       const start = performance.now()
@@ -502,8 +451,8 @@ export function openWinRelay(
       })
     },
     putStream: files.putStream,
-    putFile: (localPath, remotePath, timeoutMs, beforeCommit) => files.putStream(
-      createReadStream(localPath), remotePath, timeoutMs, undefined, { sourceName: basename(localPath), check: beforeCommit },
+    putFile: (localPath, remotePath, timeoutMs, beforeCommit, onProgress) => files.putStream(
+      createReadStream(localPath), remotePath, timeoutMs, undefined, onProgress, { sourceName: basename(localPath), check: beforeCommit },
     ),
     getFile: files.getFile,
     openShell: (command) => openChannel(true, command),

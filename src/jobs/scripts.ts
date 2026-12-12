@@ -1,33 +1,48 @@
-import type { JobNodeState, JobStatus, PluginSettings, ResourceRecord, SchedulerKind } from '../shared/types.ts'
+import { normalizeSlurmOptions } from '../shared/slurm.ts'
+import type { JobNodeState, JobNodeStatus, ResourceRecord, SchedulerKind, SlurmOptions, WorkflowNode } from '../shared/types.ts'
 import { remotePathQuote, shellQuote } from '../ssh/transport.ts'
 
 export function resolveSchedulerDefaults(
   resource: ResourceRecord,
-  _settings?: PluginSettings,
+  overrides: SlurmOptions = {},
 ): ResourceRecord['schedulerDefaults'] {
+  const { qos, slurmOptions, ...defaults } = resource.schedulerDefaults ?? {}
+  if (resource.kind !== 'ssh' || resource.scheduler !== 'slurm') return defaults
+  const saved = normalizeSlurmOptions({ qos, slurmOptions }, { defaults: true })
   return {
-    partition: resource.schedulerDefaults?.partition,
-    queue: resource.schedulerDefaults?.queue,
-    account: resource.schedulerDefaults?.account,
-    walltime: resource.schedulerDefaults?.walltime,
-    gpus: resource.schedulerDefaults?.gpus,
-    cpus: resource.schedulerDefaults?.cpus,
+    ...defaults,
+    qos: overrides.qos ?? saved.qos,
+    slurmOptions: { ...saved.slurmOptions, ...overrides.slurmOptions },
   }
 }
 
-export function buildRunWrapperScript(opts: {
+interface RunScript {
   readonly attemptId: string
   readonly command: string
   readonly envActivate?: string
+  readonly variables?: Readonly<Record<string, string>>
   readonly preCommands?: readonly string[]
-  readonly biasValidation?: { readonly required: boolean; readonly explicitAoti?: boolean }
-}): string {
-  const gateCmd = opts.biasValidation?.required
-    ? opts.biasValidation.explicitAoti
-      ? 'echo "[AIMatterLab] Verifying explicit AOTI bias artifact in target env (no fallback allowed)..."; python3 -c "import os,glob; files=glob.glob(\\"*.pt\\")+glob.glob(\\"*.so\\"); assert files, \\"Missing serialized bias/AOTI artifact\\"" || exit 42'
-      : 'echo "[AIMatterLab] Verifying serialized bias artifact in target env..."; python3 -c "import glob; files=glob.glob(\\"*.pt\\")+glob.glob(\\"*.pth\\")+glob.glob(\\"*.so\\"); assert files, \\"Missing serialized bias artifact\\"" || exit 41'
-    : ''
+  readonly biasValidation?: WorkflowNode['biasValidation']
+}
 
+function envLines(opts: RunScript, powershell = false): string[] {
+  return Object.entries(opts.variables ?? {}).map(([key, value]) => {
+    if (!/^[A-Za-z_][A-Za-z_0-9]*$/.test(key) || typeof value !== 'string' || value.includes('\0')) {
+      throw new Error('工具环境变量无效 ' + key)
+    }
+    return powershell ? `$env:${key} = '${value.replaceAll("'", "''")}'` : `export ${key}=${shellQuote(value)}`
+  })
+}
+
+function biasCheck(validation: RunScript['biasValidation']): string | undefined {
+  if (!validation?.required) return
+  const check = validation.command?.trim()
+  if (!check) throw new Error('请在 biasValidation.command 中提供目标环境实际加载偏置产物的验证命令。')
+  return check
+}
+
+export function buildRunWrapperScript(opts: RunScript): string {
+  const gateCmd = biasCheck(opts.biasValidation)
   const lines = [
     '#!/usr/bin/env bash',
     'set -o pipefail',
@@ -39,29 +54,45 @@ export function buildRunWrapperScript(opts: {
     `  printf '{"attemptId":"%s","exitCode":%d,"startedAt":"%s","finishedAt":"%s"}\\n' ${shellQuote(opts.attemptId)} "$code" "$AIMLAB_STARTED_AT" "$finished_at" > .aimlab-exit.json`,
     '}',
     'trap aimlab_write_exit EXIT',
+    ...envLines(opts),
   ]
   if (opts.envActivate?.trim()) {
-    lines.push(opts.envActivate.trim())
+    lines.push(opts.envActivate.trim(), 'if [ "$?" -ne 0 ]; then exit 40; fi')
   }
   for (const pre of opts.preCommands ?? []) {
     if (pre.trim()) lines.push(pre.trim())
   }
   if (gateCmd) {
-    lines.push(gateCmd)
+    lines.push(
+      opts.biasValidation?.explicitAoti ? '# Validate AOTI, no fallback allowed' : '# Validate bias',
+      '(', 'set -e', gateCmd, ')', 'validation_status=$?', 'if [ "$validation_status" -ne 0 ]; then exit "$validation_status"; fi',
+    )
   }
   lines.push(opts.command)
   return lines.join('\n') + '\n'
 }
 
-export function buildSlurmHeader(opts: {
-  readonly jobName: string
+export function buildPowerShellScript(opts: RunScript): { main: string; check?: string } {
+  const check = biasCheck(opts.biasValidation)
+  const lines = ["$ErrorActionPreference = 'Stop'", "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)", ...envLines(opts, true)]
+  // A validator may end with 'exit 0'. Run it in its own script scope so the main command still executes.
+  const verify = 'if ($LASTEXITCODE) { exit $LASTEXITCODE }'
+  for (const step of [opts.envActivate?.trim(), check && '& "$PSScriptRoot\\.aimlab-check.ps1"', opts.command]) {
+    if (step) lines.push('$global:LASTEXITCODE = 0', step, '$ok = $?', verify, 'if (-not $ok) { exit 1 }')
+  }
+  return { main: '\uFEFF' + lines.join('\n') + '\n', check: check && '\uFEFF' + check + '\n' + verify + '\n' }
+}
+
+interface SchedulerHeader {
   readonly attemptId: string
   readonly workDir: string
   readonly defaults?: ResourceRecord['schedulerDefaults']
-}): string {
+}
+
+export function buildSlurmHeader(opts: SchedulerHeader & { readonly jobName: string }): string {
   const d = opts.defaults
   // The submission command enters the run directory before invoking Slurm.
-  const workDir = opts.workDir.startsWith('/') ? opts.workDir : '.'
+  const workDir = /^\/[a-zA-Z0-9_./-]+$/.test(opts.workDir) ? opts.workDir : '.'
   const lines = [
     '#!/usr/bin/env bash',
     `#SBATCH --job-name=${opts.jobName}`,
@@ -70,21 +101,27 @@ export function buildSlurmHeader(opts: {
     `#SBATCH --output=${workDir}/stdout.log`,
     `#SBATCH --error=${workDir}/stderr.log`,
   ]
-  if (d?.partition) lines.push(`#SBATCH --partition=${d.partition}`)
-  if (d?.account) lines.push(`#SBATCH --account=${d.account}`)
-  if (d?.walltime) lines.push(`#SBATCH --time=${d.walltime}`)
-  if (d?.cpus) lines.push(`#SBATCH --cpus-per-task=${d.cpus}`)
-  if (d?.gpus) lines.push(`#SBATCH --gres=gpu:${d.gpus}`)
+  const { qos, slurmOptions } = normalizeSlurmOptions({
+    qos: d?.qos,
+    slurmOptions: {
+      ...(d?.partition && { partition: d.partition }),
+      ...(d?.account && { account: d.account }),
+      ...(d?.walltime && { time: d.walltime }),
+      ...(d?.cpus && { 'cpus-per-task': String(d.cpus) }),
+      ...(d?.gpus && { gres: `gpu:${d.gpus}` }),
+      ...d?.slurmOptions,
+    },
+  })
+  if (qos) lines.push(`#SBATCH --qos=${qos}`)
+  for (const [name, value] of Object.entries(slurmOptions ?? {})) {
+    lines.push(value === true ? `#SBATCH --${name}` : `#SBATCH --${name}=${value}`)
+  }
   return lines.join('\n') + '\n'
 }
 
-export function buildLsfHeader(opts: {
-  readonly attemptId: string
-  readonly workDir: string
-  readonly defaults?: ResourceRecord['schedulerDefaults']
-}): string {
+export function buildLsfHeader(opts: SchedulerHeader): string {
   const d = opts.defaults
-  const workDir = opts.workDir.startsWith('/') ? opts.workDir : '.'
+  const workDir = /^\/[a-zA-Z0-9_./-]+$/.test(opts.workDir) ? opts.workDir : '.'
   const lines = [
     '#!/usr/bin/env bash',
     `#BSUB -J aimlab_${opts.attemptId}`,
@@ -92,6 +129,9 @@ export function buildLsfHeader(opts: {
     `#BSUB -o ${workDir}/stdout.log`,
     `#BSUB -e ${workDir}/stderr.log`,
   ]
+  for (const value of [d?.queue, d?.walltime, d?.cpus, d?.gpus]) {
+    if (value && /[\s\0]/.test(String(value))) throw new Error('LSF 调度参数不能包含空白或换行。')
+  }
   if (d?.queue) lines.push(`#BSUB -q ${d.queue}`)
   if (d?.walltime) lines.push(`#BSUB -W ${d.walltime}`)
   if (d?.cpus) lines.push(`#BSUB -n ${d.cpus}`)
@@ -120,40 +160,31 @@ export function buildBatchedDagSubmitCommand(
   scheduler: SchedulerKind,
   entries: readonly DagSubmitEntry[],
 ): string {
-  if (scheduler === 'slurm') {
+  if (scheduler === 'slurm' || scheduler === 'lsf') {
     const idxByNode = new Map(entries.map((e, i) => [e.nodeId, i]))
     const lines = ['set -e']
     entries.forEach((entry, i) => {
       const parentIndices = entry.parentNodeIds
         .map((pid) => idxByNode.get(pid))
         .filter((v): v is number => v !== undefined)
-      const depFlag = parentIndices.length > 0
-        ? `--dependency=afterok:${parentIndices.map((idx) => `$JID_${idx}`).join(':')}`
-        : ''
-      lines.push(
-        `OUT_${i}=$(cd ${remotePathQuote(entry.workDir)} && sbatch --parsable ${depFlag} ${shellQuote(entry.scriptName)})`,
-        `JID_${i}=\${OUT_${i}%%;*}`,
-        `case "$JID_${i}" in ''|*[!0-9]*) printf '%s\\n' 'Invalid Slurm job receipt' >&2; exit 1;; esac`,
-      )
-    })
-    lines.push(...printSubmissionReceipt(entries, (index) => `$JID_${index}`))
-    return lines.join('\n')
-  }
-
-  if (scheduler === 'lsf') {
-    const idxByNode = new Map(entries.map((e, i) => [e.nodeId, i]))
-    const lines = ['set -e']
-    entries.forEach((entry, i) => {
-      const parentIndices = entry.parentNodeIds
-        .map((pid) => idxByNode.get(pid))
-        .filter((v): v is number => v !== undefined)
-      const depExpr = parentIndices.map((idx) => `done($JID_${idx})`).join(' && ')
-      const depFlag = depExpr ? `-w "${depExpr}"` : ''
-      lines.push(
-        `OUT_${i}=$(cd ${remotePathQuote(entry.workDir)} && bsub ${depFlag} < ${shellQuote(entry.scriptName)})`,
-        `JID_${i}=$(printf '%s' "$OUT_${i}" | sed -n 's/.*Job <\\([0-9]*\\)>.*/\\1/p')`,
-        `test -n "$JID_${i}"`,
-      )
+      const workDir = remotePathQuote(entry.workDir)
+      const script = shellQuote(entry.scriptName)
+      if (scheduler === 'slurm') {
+        const ids = parentIndices.map((idx) => `$JID_${idx}`).join(':')
+        const depFlag = ids ? `--dependency=afterok:${ids}` : ''
+        lines.push(
+          `OUT_${i}=$(cd ${workDir} && sbatch --parsable ${depFlag} ${script})`,
+          `JID_${i}=\${OUT_${i}%%;*}`,
+        )
+      } else {
+        const depExpr = parentIndices.map((idx) => `done($JID_${idx})`).join(' && ')
+        const depFlag = depExpr ? `-w "${depExpr}"` : ''
+        lines.push(
+          `OUT_${i}=$(cd ${workDir} && bsub ${depFlag} < ${script})`,
+          `JID_${i}=$(printf '%s' "$OUT_${i}" | sed -n 's/.*Job <\\([0-9]*\\)>.*/\\1/p')`,
+        )
+      }
+      lines.push(`case "$JID_${i}" in ''|0*|*[!0-9]*) printf '%s\\n' 'Invalid job receipt' >&2; exit 1;; esac`)
     })
     lines.push(...printSubmissionReceipt(entries, (index) => `$JID_${index}`))
     return lines.join('\n')
@@ -211,7 +242,7 @@ export function buildBatchedPollCommand(
   return parts.join('\n')
 }
 
-export function mapSlurmState(rawState: string): JobStatus {
+export function mapSlurmState(rawState: string): JobNodeStatus {
   const s = rawState.trim().toUpperCase().split(/[+\s]/)[0]
   if (s === 'PENDING' || s === 'CONFIGURING' || s === 'RESIZING') return 'queued'
   if (s === 'RUNNING' || s === 'COMPLETING') return 'running'
@@ -230,7 +261,7 @@ export function mapSlurmState(rawState: string): JobStatus {
   return 'unknown'
 }
 
-export function mapLsfState(rawState: string): JobStatus {
+export function mapLsfState(rawState: string): JobNodeStatus {
   const s = rawState.trim().toUpperCase()
   if (s === 'PEND' || s === 'WAIT' || s === 'PROV') return 'queued'
   if (s === 'RUN') return 'running'
@@ -240,7 +271,7 @@ export function mapLsfState(rawState: string): JobStatus {
 }
 
 export interface ParsedPollNodeUpdate {
-  readonly status?: JobStatus
+  readonly status?: JobNodeStatus
   readonly exitCode?: number | null
   readonly startedAt?: string
   readonly finishedAt?: string
@@ -263,6 +294,18 @@ export function parseExitReceipt(output: string, attemptId: string): {
   } catch {
     // A missing or partial exit receipt cannot establish a terminal state.
   }
+}
+
+export function parseExitUpdate(output: string, attemptId: string) {
+  const receipt = parseExitReceipt(output, attemptId)
+  if (!receipt) return undefined
+  return {
+    status: receipt.exitCode === 0 ? 'completed' : 'failed',
+    exitCode: receipt.exitCode,
+    startedAt: receipt.startedAt,
+    finishedAt: receipt.finishedAt,
+    errorSummary: receipt.exitCode === 0 ? undefined : `Exited with code ${receipt.exitCode}`,
+  } as const
 }
 
 export function parseBatchedPollOutput(
@@ -290,13 +333,13 @@ export function parseBatchedPollOutput(
     exitByNode.set(nodeId, line.slice(sep + 1))
   }
 
-  const squeueById = new Map<string, JobStatus>()
+  const squeueById = new Map<string, JobNodeStatus>()
   for (const line of sections.SQUEUE ?? []) {
     const [id, st] = line.split('|')
     if (id && st) squeueById.set(id.trim(), mapSlurmState(st))
   }
 
-  const sacctById = new Map<string, { status: JobStatus; exitCode?: number }>()
+  const sacctById = new Map<string, { status: JobNodeStatus; exitCode?: number }>()
   for (const line of sections.SACCT ?? []) {
     const [id, st, codeRaw] = line.split('|')
     if (id && st) {
@@ -308,7 +351,7 @@ export function parseBatchedPollOutput(
     }
   }
 
-  const bjobsById = new Map<string, { status: JobStatus; exitCode?: number }>()
+  const bjobsById = new Map<string, { status: JobNodeStatus; exitCode?: number }>()
   for (const line of sections.BJOBS ?? []) {
     const parts = line.split(/\s+/)
     if (parts.length >= 2) {
@@ -328,15 +371,9 @@ export function parseBatchedPollOutput(
 
   const updates = new Map<string, ParsedPollNodeUpdate>()
   for (const node of nodes) {
-    const exitInfo = parseExitReceipt(exitByNode.get(node.nodeId) ?? '', node.attemptId)
+    const exitInfo = parseExitUpdate(exitByNode.get(node.nodeId) ?? '', node.attemptId)
     if (exitInfo) {
-      updates.set(node.nodeId, {
-        status: exitInfo.exitCode === 0 ? 'completed' : 'failed',
-        exitCode: exitInfo.exitCode,
-        startedAt: exitInfo.startedAt,
-        finishedAt: exitInfo.finishedAt,
-        errorSummary: exitInfo.exitCode === 0 ? undefined : `Exited with code ${exitInfo.exitCode}`,
-      })
+      updates.set(node.nodeId, exitInfo)
       continue
     }
 
@@ -384,7 +421,7 @@ export function parseBatchedPollOutput(
 
 export interface ReconcileMatch {
   readonly schedulerJobId?: string
-  readonly status?: JobStatus
+  readonly status?: JobNodeStatus
   readonly exitCode?: number | null
   readonly startedAt?: string
   readonly finishedAt?: string
@@ -397,7 +434,7 @@ export function parseReconcileOutput(
 ): ReconcileMatch {
   const result: {
     schedulerJobId?: string
-    status?: JobStatus
+    status?: JobNodeStatus
     exitCode?: number | null
     startedAt?: string
     finishedAt?: string
@@ -408,9 +445,9 @@ export function parseReconcileOutput(
     if (!line) continue
 
     if (line.startsWith('{')) {
-      const parsed = parseExitReceipt(line, attemptId)
+      const parsed = parseExitUpdate(line, attemptId)
       if (parsed) {
-        result.status = parsed.exitCode === 0 ? 'completed' : 'failed'
+        result.status = parsed.status
         result.exitCode = parsed.exitCode
         result.startedAt = parsed.startedAt
         result.finishedAt = parsed.finishedAt
@@ -423,8 +460,9 @@ export function parseReconcileOutput(
       const jid = parts[0]?.trim()
       const st = parts[1]?.trim()
       const tag = (parts[2]?.includes(':') && parts[2]?.match(/^\d+:/) ? parts[3] : parts[2])?.trim()
-      if (tag !== `aimlab:${attemptId}`) continue
-      if (jid && /^\d+$/.test(jid)) result.schedulerJobId = jid
+      if (tag !== `aimlab:${attemptId}` || !/^[1-9]\d*$/.test(jid)) continue
+      if (result.schedulerJobId && result.schedulerJobId !== jid) return {}
+      result.schedulerJobId = jid
       if (st && !result.status) result.status = mapSlurmState(st)
       if (parts.length >= 4 && parts[2]?.includes(':')) {
         const code = Number(parts[2].split(':')[0])
@@ -435,7 +473,8 @@ export function parseReconcileOutput(
 
     if (scheduler === 'lsf') {
       const parts = line.split(/\s+/)
-      if (parts.length >= 2 && /^\d+$/.test(parts[0])) {
+      if (parts.length >= 2 && /^[1-9]\d*$/.test(parts[0])) {
+        if (result.schedulerJobId && result.schedulerJobId !== parts[0]) return {}
         result.schedulerJobId = parts[0]
         if (!result.status) result.status = mapLsfState(parts[1])
       }
@@ -455,7 +494,7 @@ export function buildStopJobCommand(
 ): string {
   const ids = [...new Set(target.schedulerJobIds.map((s) => s.trim()).filter((s) => /^[1-9]\d*$/.test(s)))]
   const attempts = [...new Set(target.attemptIds.map((s) => s.trim()).filter((s) => /^[A-Za-z0-9_.-]+$/.test(s)))]
-  const unconfirmed = (target.unconfirmedAttemptIds ?? []).filter((s) => attempts.includes(s))
+  const unconfirmed = target.unconfirmedAttemptIds ?? []
   const lines = ['set -e']
 
   if (scheduler === 'direct') {
@@ -495,8 +534,12 @@ export function buildStopJobCommand(
       )
     }
     for (const attempt of unconfirmed) {
+      if (!attempts.includes(attempt)) {
+        lines.push('STOP_PENDING=1')
+        continue
+      }
       lines.push(
-        `if printf '%s\\n' "$ROWS" | while IFS='|' read -r jid tag; do case "$tag" in ${prefix}${attempt}|${prefix}${attempt}-*) printf '1';; esac; done | grep -q 1; then printf '%s\\n' ${shellQuote('AIMLAB_STOP_OBSERVED ' + attempt)}; else STOP_PENDING=1; fi`,
+        `if printf '%s\\n' "$ROWS" | while IFS='|' read -r jid tag; do case "$tag" in ${prefix}${attempt}) printf '1';; esac; done | grep -q 1; then printf '%s\\n' ${shellQuote('AIMLAB_STOP_OBSERVED ' + attempt)}; else STOP_PENDING=1; fi`,
       )
     }
     lines.push('if [ "$STOP_PENDING" -ne 0 ]; then printf "%s\\n" "AIMLAB_STOP_PENDING"; exit 1; fi')

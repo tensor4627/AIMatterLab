@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Readable } from 'node:stream'
+import { invokeHttp, type HttpRoute } from './host-http.ts'
 import test from 'node:test'
-import type { DshHttpIncomingRequest, DshHttpServerResponse, DshPluginContext } from '../src/host/dsh-types.ts'
+import type { DshPluginContext } from '../src/host/dsh-types.ts'
 import { apply as applyHost } from '../src/host/index.ts'
 import type { JobRecord, WorkflowRecord } from '../src/shared/types.ts'
 import { StateDatabase } from '../src/storage/db.ts'
@@ -41,16 +41,18 @@ test('owner-only session mode refreshes DSH context and emits persisted changes 
   const previousDataDir = process.env.AIMLAB_DATA_DIR
   process.env.AIMLAB_DATA_DIR = dir
 
-  type Route = Parameters<NonNullable<DshPluginContext['webServer']>['register']>[0]
   type Prompt = Parameters<NonNullable<NonNullable<DshPluginContext['systemPrompt']>['context']>>[0]
-  const routes: Route[] = []
+  const routes: HttpRoute[] = []
   const prompts: Prompt[] = []
   const dispose: Array<() => void> = []
   let auth: 'owner' | 'delegated' | 401 | 503 = 'owner'
   let allowDelegatedEvents = false
   const ctx: DshPluginContext = {
     commands: { register: () => () => {} },
-    systemPrompt: { context(def) { prompts.push(def); return () => {} } },
+    systemPrompt: {
+      context(def) { prompts.push(def); return () => {} },
+      section() { assert.fail('Runtime context already registered') },
+    },
     webServer: { register(route) { routes.push(route); return () => {} } },
     connection: {
       admit: () => typeof auth === 'number' ? { rejection: auth } : { peer: { principal: { kind: auth } } },
@@ -65,40 +67,27 @@ test('owner-only session mode refreshes DSH context and emits persisted changes 
     assert.equal(prompts.length, 1)
     assert.equal(prompts[0].required, true)
 
-    const invoke = async (method: string, url: string, payload?: unknown) => {
-      const request = Object.assign(Readable.from(payload === undefined ? [] : [Buffer.from(JSON.stringify(payload))]), {
-        method, url, headers: {},
-      }) as DshHttpIncomingRequest & AsyncIterable<Buffer>
-      let body = ''
-      const response: DshHttpServerResponse = {
-        statusCode: 200,
-        setHeader() {},
-        write(chunk) { body += String(chunk); return true },
-        end(chunk) { if (chunk !== undefined) body += String(chunk) },
-      }
-      await routes[0].handler(request, response)
-      return { status: response.statusCode, json: () => JSON.parse(body), text: () => body }
-    }
+    const invoke = (method: string, url: string, payload?: unknown) => invokeHttp(routes, method, url, payload)
 
     const stream = await invoke('GET', '/aimlab/events')
-    assert.equal(stream.status, 200)
-    assert.equal((await invoke('GET', '/aimlab/bootstrap?sessionId=first')).status, 200)
+    assert.equal(stream.statusCode, 200)
+    assert.equal((await invoke('GET', '/aimlab/bootstrap?sessionId=first')).statusCode, 200)
     assert.deepEqual((await invoke('GET', '/aimlab/mode?sessionId=first')).json(), { enabled: false })
     assert.equal(prompts[0].text({ session: { id: 'first' } }), '')
-    assert.equal((await invoke('GET', '/aimlab/mode?sessionId=%00')).status, 400)
-    assert.equal((await invoke('POST', '/aimlab/mode', { sessionId: 'first', enabled: 'true' })).status, 400)
+    assert.equal((await invoke('GET', '/aimlab/mode?sessionId=%00')).statusCode, 400)
+    assert.equal((await invoke('POST', '/aimlab/mode', { sessionId: 'first', enabled: 'true' })).statusCode, 400)
 
     auth = 401
-    assert.equal((await invoke('POST', '/aimlab/mode', { sessionId: 'first', enabled: true })).status, 401)
+    assert.equal((await invoke('POST', '/aimlab/mode', { sessionId: 'first', enabled: true })).statusCode, 401)
     auth = 'delegated'
-    assert.equal((await invoke('GET', '/aimlab/mode?sessionId=first')).status, 403)
-    assert.equal((await invoke('GET', '/aimlab/activity?sessionId=first')).status, 403)
-    assert.equal((await invoke('GET', '/aimlab/bootstrap?sessionId=first')).status, 403)
+    assert.equal((await invoke('GET', '/aimlab/mode?sessionId=first')).statusCode, 403)
+    assert.equal((await invoke('GET', '/aimlab/activity?sessionId=first')).statusCode, 403)
+    assert.equal((await invoke('GET', '/aimlab/bootstrap?sessionId=first')).statusCode, 403)
     allowDelegatedEvents = true
     const delegatedStream = await invoke('GET', '/aimlab/events')
-    assert.equal(delegatedStream.status, 200)
+    assert.equal(delegatedStream.statusCode, 200)
     auth = 503
-    assert.equal((await invoke('GET', '/aimlab/mode?sessionId=first')).status, 503)
+    assert.equal((await invoke('GET', '/aimlab/mode?sessionId=first')).statusCode, 503)
     auth = 'owner'
 
     const now = '2026-12-11T00:00:00.000Z'
@@ -135,13 +124,13 @@ test('owner-only session mode refreshes DSH context and emits persisted changes 
       assert.deepEqual((await invoke('POST', '/aimlab/mode', { sessionId: 'first', enabled: false })).json(), { enabled: false })
       assert.equal(fixtureDb.getSessionMode('first'), false)
       assert.equal(prompts[0].text({ session: { id: 'first' } }), '')
-      const updates = stream.text().split('\n').filter((line) => line.startsWith('data: '))
+      const updates = stream.body.split('\n').filter((line) => line.startsWith('data: '))
         .map((line) => JSON.parse(line.slice(6))).filter((event) => event.type === 'mode.updated')
       assert.deepEqual(updates, [
         { type: 'mode.updated', sessionId: 'first', enabled: true, eventSequence: 1 },
         { type: 'mode.updated', sessionId: 'first', enabled: false, eventSequence: 2 },
       ])
-      assert.doesNotMatch(delegatedStream.text(), /mode\.updated/)
+      assert.doesNotMatch(delegatedStream.body, /mode\.updated/)
     } finally {
       fixtureDb.close()
     }

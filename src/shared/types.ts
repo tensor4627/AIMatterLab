@@ -28,6 +28,11 @@ export interface SshConfig {
 
 export interface ClusterProbeResult {
   readonly probedAt: string
+  readonly scope?: 'basic' | 'full'
+  readonly warnings?: readonly string[]
+  readonly modules?: string
+  readonly condaEnvs?: string
+  readonly executables?: string
   readonly hostname?: string
   readonly scheduler: SchedulerKind
   readonly queues: readonly string[]
@@ -37,13 +42,18 @@ export interface ClusterProbeResult {
   readonly skillName?: string
 }
 
+export interface SlurmOptions {
+  readonly qos?: string
+  readonly slurmOptions?: Readonly<Record<string, string | true>>
+}
+
 export interface ResourceRecord {
   readonly id: string
   readonly name: string
   readonly kind: 'local' | 'ssh'
   readonly scheduler: SchedulerKind
   readonly ssh?: SshConfig
-  readonly schedulerDefaults?: {
+  readonly schedulerDefaults?: SlurmOptions & {
     readonly queue?: string
     readonly partition?: string
     readonly account?: string
@@ -51,10 +61,21 @@ export interface ResourceRecord {
     readonly gpus?: number
     readonly cpus?: number
   }
+  readonly probeTimeoutSeconds?: number
   readonly clusterProbe?: ClusterProbeResult
   readonly toolEnvs: Readonly<Record<string, ToolEnvBinding>>
   readonly createdAt: string
   readonly updatedAt: string
+}
+
+export interface TerminalSnapshot {
+  readonly termId: string
+  readonly kind: 'local' | 'ssh-login' | 'ssh-shell'
+  readonly resourceId: string
+  readonly title: string
+  readonly buffer: string
+  readonly alive: boolean
+  readonly outputOffset?: number
 }
 
 export interface ResourceStatusSnapshot {
@@ -67,6 +88,8 @@ export interface ResourceStatusSnapshot {
 
 export interface PortSpec {
   readonly name: string
+  /** Display semantics only. Execution still follows the declared workflow edges. */
+  readonly role?: 'user_input' | 'intermediate' | 'target' | 'auxiliary'
   readonly required?: boolean
   readonly format?: string
   readonly description?: string
@@ -113,7 +136,7 @@ export interface WorkflowNode {
   readonly params: readonly ParamSpec[]
   readonly concreteFiles: readonly ConcreteFileRef[]
   readonly status: 'ready' | 'missing_input' | 'needs_env'
-  readonly biasValidation?: { readonly required: boolean; readonly explicitAoti?: boolean }
+  readonly biasValidation?: { readonly required: boolean; readonly explicitAoti?: boolean; readonly command?: string }
   readonly position?: { readonly x: number; readonly y: number }
 }
 
@@ -150,7 +173,7 @@ export interface WorkflowRecord {
   readonly updatedAt: string
 }
 
-export type JobStatus =
+export type JobNodeStatus =
   | 'pending'
   | 'submitting'
   | 'queued'
@@ -160,7 +183,14 @@ export type JobStatus =
   | 'cancelled'
   | 'unknown'
 
+export type JobStatus = JobNodeStatus | 'partial_failed'
+
 export interface JobNodeState {
+  readonly ports?: Pick<WorkflowNode, 'inputs' | 'outputs'>
+  readonly executionCwd?: string
+  readonly uploadDir?: string
+  readonly biasValidation?: WorkflowNode['biasValidation']
+  readonly parentNodeIds?: readonly string[]
   readonly nodeId: string
   readonly label: string
   readonly toolId: string
@@ -171,7 +201,7 @@ export interface JobNodeState {
   readonly command?: string
   readonly localDir: string
   readonly remoteDir?: string
-  readonly status: JobStatus
+  readonly status: JobNodeStatus
   readonly exitCode?: number | null
   readonly paramsSnapshot: readonly ParamSpec[]
   readonly concreteFiles: readonly ConcreteFileRef[]
@@ -181,7 +211,8 @@ export interface JobNodeState {
   readonly finishedAt?: string
 }
 
-export interface JobRecord {
+export interface JobRecord extends SlurmOptions {
+  readonly flowEdges?: readonly WorkflowEdge[]
   readonly id: string
   readonly attemptId: string
   readonly sessionId: string
@@ -263,3 +294,11 @@ export type AimlabEvent =
   | { readonly type: 'terminal.exit'; readonly termId: string; readonly code: number | null }
   | { readonly type: 'settings.updated'; readonly settings: PluginSettings }
   | { readonly type: 'resource.updated' }
+
+/** Payload bytes confirmed by the transfer channel, excluding SSH framing. */
+export interface TransferProgress {
+  readonly stage: 'transfer' | 'archive' | 'verify'
+  readonly bytes: number
+  readonly totalBytes?: number
+  readonly elapsedMs: number
+}

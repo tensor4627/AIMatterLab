@@ -131,15 +131,33 @@ export class StateDatabase {
     this.db.close()
   }
 
+  transaction(write: () => void): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      write()
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  private readRecords<T>(sql: string, ...params: string[]): T[] {
+    return this.db.prepare(sql).all(...params).map((row) => JSON.parse(row.data_json as string) as T)
+  }
+
+  private readById<T>(table: 'resources' | 'workflows' | 'jobs', id: string): T | null {
+    const row = this.db.prepare(`SELECT data_json FROM ${table} WHERE id = ?`).get(id)
+    return row ? JSON.parse(row.data_json as string) as T : null
+  }
+
   // ── Resources ────────────────────────────────────────────────────────────────
   listResources(): ResourceRecord[] {
-    const rows = this.db.prepare('SELECT data_json FROM resources ORDER BY CASE WHEN id = \'local\' THEN 0 ELSE 1 END, updated_at DESC').all() as Array<{ data_json: string }>
-    return rows.map((r) => JSON.parse(r.data_json) as ResourceRecord)
+    return this.readRecords("SELECT data_json FROM resources ORDER BY CASE WHEN id = 'local' THEN 0 ELSE 1 END, updated_at DESC")
   }
 
   getResource(id: string): ResourceRecord | null {
-    const row = this.db.prepare('SELECT data_json FROM resources WHERE id = ?').get(id) as { data_json: string } | undefined
-    return row ? (JSON.parse(row.data_json) as ResourceRecord) : null
+    return this.readById('resources', id)
   }
 
   upsertResource(record: ResourceRecord): ResourceRecord {
@@ -178,15 +196,13 @@ export class StateDatabase {
 
   // ── Workflows ────────────────────────────────────────────────────────────────
   listWorkflows(sessionId?: string): WorkflowRecord[] {
-    const rows = sessionId
-      ? (this.db.prepare('SELECT data_json FROM workflows WHERE session_id = ? ORDER BY updated_at DESC').all(sessionId) as Array<{ data_json: string }>)
-      : (this.db.prepare('SELECT data_json FROM workflows ORDER BY updated_at DESC').all() as Array<{ data_json: string }>)
-    return rows.map((r) => JSON.parse(r.data_json) as WorkflowRecord)
+    return sessionId
+      ? this.readRecords('SELECT data_json FROM workflows WHERE session_id = ? ORDER BY updated_at DESC', sessionId)
+      : this.readRecords('SELECT data_json FROM workflows ORDER BY updated_at DESC')
   }
 
   getWorkflow(id: string): WorkflowRecord | null {
-    const row = this.db.prepare('SELECT data_json FROM workflows WHERE id = ?').get(id) as { data_json: string } | undefined
-    return row ? (JSON.parse(row.data_json) as WorkflowRecord) : null
+    return this.readById('workflows', id)
   }
 
   upsertWorkflow(record: WorkflowRecord): WorkflowRecord {
@@ -219,13 +235,11 @@ export class StateDatabase {
       sql += ' WHERE ' + clauses.join(' AND ')
     }
     sql += ' ORDER BY submitted_at DESC'
-    const rows = this.db.prepare(sql).all(...params) as Array<{ data_json: string }>
-    return sortJobsForPanel(rows.map((r) => JSON.parse(r.data_json) as JobRecord))
+    return sortJobsForPanel(this.readRecords<JobRecord>(sql, ...params))
   }
 
   getJob(id: string): JobRecord | null {
-    const row = this.db.prepare('SELECT data_json FROM jobs WHERE id = ?').get(id) as { data_json: string } | undefined
-    return row ? (JSON.parse(row.data_json) as JobRecord) : null
+    return this.readById('jobs', id)
   }
 
   upsertJob(job: JobRecord): JobRecord {
@@ -259,14 +273,9 @@ export class StateDatabase {
 
   // ── Pending Background Job Stops ─────────────────────────────────────────────
   listPendingJobStops(resourceId?: string): PendingJobStop[] {
-    const rows = resourceId
-      ? (this.db
-          .prepare('SELECT data_json FROM pending_job_stops WHERE resource_id = ? ORDER BY created_at ASC')
-          .all(resourceId) as Array<{ data_json: string }>)
-      : (this.db
-          .prepare('SELECT data_json FROM pending_job_stops ORDER BY created_at ASC')
-          .all() as Array<{ data_json: string }>)
-    return rows.map((r) => JSON.parse(r.data_json) as PendingJobStop)
+    return resourceId
+      ? this.readRecords('SELECT data_json FROM pending_job_stops WHERE resource_id = ? ORDER BY created_at ASC', resourceId)
+      : this.readRecords('SELECT data_json FROM pending_job_stops ORDER BY created_at ASC')
   }
 
   upsertPendingJobStop(stop: PendingJobStop): PendingJobStop {

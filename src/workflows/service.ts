@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type {
   ConcreteFileRef,
   ParamSpec,
@@ -18,6 +18,10 @@ import {
   topoSortNodes,
 } from './concrete-sync.ts'
 
+type ConcreteFileSpec = Pick<ConcreteFileRef, 'id' | 'label' | 'relativePath' | 'format'> & {
+  readonly content?: string
+}
+
 export interface UpsertWorkflowInput {
   readonly id?: string
   readonly sessionId: string
@@ -34,13 +38,7 @@ export interface UpsertWorkflowInput {
     readonly inputs?: WorkflowNode['inputs']
     readonly outputs?: WorkflowNode['outputs']
     readonly params?: readonly ParamSpec[]
-    readonly concreteFiles?: ReadonlyArray<{
-      readonly id: string
-      readonly label: string
-      readonly relativePath: string
-      readonly format: 'json' | 'key_value' | 'script' | 'text'
-      readonly content?: string
-    }>
+    readonly concreteFiles?: readonly ConcreteFileSpec[]
     readonly status?: WorkflowNode['status']
     readonly biasValidation?: WorkflowNode['biasValidation']
     readonly position?: { readonly x: number; readonly y: number }
@@ -67,6 +65,18 @@ export class FileConflictError extends Error {
     this.expectedSha256 = expectedSha256
     this.actualSha256 = actualSha256
   }
+}
+
+export class ParameterConflictError extends Error {}
+
+function checkId(id: string): void {
+  if (!id?.trim() || id === '.' || id === '..' || /[\\/:"\x00-\x1f]/.test(id)) throw new Error('Invalid workflow or node ID: ' + id)
+}
+
+export function nodeFolder(root: string, workflowId: string, nodeId: string): string {
+  checkId(workflowId)
+  checkId(nodeId)
+  return safeResolveContained(root, `.aimatterlab/workflows/${workflowId}/nodes/${nodeId}`)
 }
 
 interface ConcreteChange {
@@ -96,7 +106,7 @@ function persistConcreteChanges(changes: Iterable<ConcreteChange>, save: () => W
 
   try {
     for (const change of changes) {
-      if (change.content === (change.original?.toString('utf8') ?? '')) continue
+      if (change.content === change.original?.toString('utf8')) continue
       const path = change.file.absolutePath
       const parent = dirname(path)
       mkdirSync(parent, { recursive: true })
@@ -161,51 +171,31 @@ export class WorkflowService {
     this.db = db
   }
 
-  private workflowDir(workspaceRoot: string, workflowId: string): string {
-    return join(workspaceRoot, '.aimatterlab', 'workflows', workflowId)
-  }
-
-  private nodeDir(workspaceRoot: string, workflowId: string, nodeId: string): string {
-    return join(this.workflowDir(workspaceRoot, workflowId), 'nodes', nodeId)
-  }
-
-  private materializeNodeFiles(
-    workspaceRoot: string,
-    workflowId: string,
-    nodeId: string,
-    params: readonly ParamSpec[],
-    specs: ReadonlyArray<{
-      readonly id: string
-      readonly label: string
-      readonly relativePath: string
-      readonly format: 'json' | 'key_value' | 'script' | 'text'
-      readonly content?: string
-    }>,
-    existingFiles: readonly ConcreteFileRef[],
+  private prepareFiles(
+    changes: Map<string, ConcreteChange>, baseDir: string, now: string,
+    params: readonly ParamSpec[], specs: readonly ConcreteFileSpec[], existing: readonly ConcreteFileRef[], force = false,
   ): ConcreteFileRef[] {
-    const baseDir = this.nodeDir(workspaceRoot, workflowId, nodeId)
-    mkdirSync(baseDir, { recursive: true })
-    const now = new Date().toISOString()
-
-    return specs.map((spec) => {
-      const absPath = safeResolveContained(baseDir, spec.relativePath)
-      mkdirSync(dirname(absPath), { recursive: true })
-      const prev = existingFiles.find((f) => f.id === spec.id || f.relativePath === spec.relativePath)
-      let content = spec.content
-      if (content === undefined) {
-        content = existsSync(absPath) ? readFileSync(absPath, 'utf8') : spec.format === 'json' ? '{}\n' : ''
+    const files = specs.map((spec): ConcreteFileRef => {
+      const absolutePath = safeResolveContained(baseDir, spec.relativePath)
+      const prev = existing.find((f) => f.absolutePath === absolutePath)
+      const file = { id: spec.id, label: spec.label, relativePath: spec.relativePath, format: spec.format,
+        absolutePath, sha256: prev?.sha256 ?? '', updatedAt: prev?.updatedAt ?? now }
+      let change = changes.get(absolutePath)
+      if (!change) {
+        const original = readConcreteBytes(absolutePath)
+        const text = original?.toString('utf8')
+        if (!force && prev?.sha256 && (text === undefined || sha256Text(text) !== prev.sha256)) {
+          throw new FileConflictError(file.id, file.relativePath, prev.sha256, sha256Text(text ?? ''))
+        }
+        change = { file, original, content: spec.content ?? text ?? (spec.format === 'json' ? '{}\n' : '') }
+        changes.set(absolutePath, change)
       }
-      const synced = applyParamsToFile(content, params, spec.format, spec.id)
-      writeFileSync(absPath, synced, 'utf8')
-      return {
-        id: spec.id,
-        label: spec.label,
-        relativePath: spec.relativePath,
-        absolutePath: absPath,
-        format: spec.format,
-        sha256: sha256Text(synced),
-        updatedAt: prev && prev.sha256 === sha256Text(synced) ? prev.updatedAt : now,
-      }
+      change.content = applyParamsToFile(change.content, params, spec.format, spec.id)
+      return file
+    })
+    return files.map((file) => {
+      const sha256 = sha256Text(changes.get(file.absolutePath)!.content)
+      return file.sha256 === sha256 ? file : { ...file, sha256, updatedAt: now }
     })
   }
 
@@ -217,30 +207,33 @@ export class WorkflowService {
     return this.db.getWorkflow(workflowId)
   }
 
+  private requireWorkflow(workflowId: string): WorkflowRecord {
+    const wf = this.db.getWorkflow(workflowId)
+    if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
+    return wf
+  }
+
   upsertWorkflow(input: UpsertWorkflowInput): WorkflowRecord {
     const id = input.id?.trim() || `wf-${randomUUID().slice(0, 8)}`
     const existing = this.db.getWorkflow(id)
-    const edges = [...(input.edges ?? [])]
+    checkId(id)
+    if (existing && (existing.sessionId !== input.sessionId || resolve(existing.workspaceRoot) !== resolve(input.workspaceRoot))) {
+      throw new Error('此流程 ID 已属于其他会话或工作区，请使用新的流程 ID。')
+    }
+    const changes = new Map<string, ConcreteChange>()
+    const edges = [...(input.edges ?? existing?.edges ?? [])]
     const now = new Date().toISOString()
     const defaultResourceId = this.db.getSettings().defaultResourceId || 'local'
 
     const rawNodes: WorkflowNode[] = input.nodes.map((n) => {
       const prevNode = existing?.nodes.find((pn) => pn.id === n.id)
       const params = [...(n.params ?? prevNode?.params ?? [])]
-      const specs = n.concreteFiles ?? (prevNode?.concreteFiles ?? []).map((cf) => ({
-        id: cf.id,
-        label: cf.label,
-        relativePath: cf.relativePath,
-        format: cf.format,
-      }))
-      const concreteFiles = this.materializeNodeFiles(
-        input.workspaceRoot,
-        id,
-        n.id,
-        params,
-        specs,
-        prevNode?.concreteFiles ?? [],
-      )
+      const base = nodeFolder(input.workspaceRoot, id, n.id)
+      const specs = n.concreteFiles ?? prevNode?.concreteFiles ?? []
+      if (new Set(specs.map((file) => file.id)).size !== specs.length || new Set(params.map((p) => p.key)).size !== params.length) {
+        throw new Error('节点的文件 ID 和参数名必须各自唯一。')
+      }
+      const concreteFiles = this.prepareFiles(changes, base, now, params, specs, prevNode?.concreteFiles ?? [])
       return {
         id: n.id,
         label: n.label,
@@ -252,7 +245,7 @@ export class WorkflowService {
         outputs: n.outputs ?? prevNode?.outputs ?? [],
         params,
         concreteFiles,
-        status: n.status ?? 'ready',
+        status: n.status ?? prevNode?.status ?? 'ready',
         biasValidation: n.biasValidation ?? prevNode?.biasValidation,
         position: n.position ?? prevNode?.position,
       }
@@ -276,7 +269,7 @@ export class WorkflowService {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     }
-    return this.db.upsertWorkflow(record)
+    return persistConcreteChanges(changes.values(), () => this.db.upsertWorkflow(record))
   }
 
   updateNodeParams(
@@ -284,38 +277,25 @@ export class WorkflowService {
     nodeId: string,
     updates: Readonly<Record<string, string | number | boolean>>,
     modifiedBy: 'user' | 'agent' = 'user',
-    opts?: { readonly force?: boolean },
+    opts?: { readonly force?: boolean; readonly expectedValues?: Readonly<Record<string, ParamSpec['value']>> },
   ): WorkflowRecord {
-    const wf = this.db.getWorkflow(workflowId)
-    if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
+    const wf = this.requireWorkflow(workflowId)
     const now = new Date().toISOString()
     const changes = new Map<string, ConcreteChange>()
 
-    const nextNodes = wf.nodes.map((node) => {
-      if (node.id !== nodeId) return node
-      const nextParams = node.params.map((p) =>
-        Object.hasOwn(updates, p.key) ? { ...p, value: updates[p.key], modifiedBy } : p,
-      )
-      const nextFiles = node.concreteFiles.map((file) => {
-        let change = changes.get(file.absolutePath)
-        if (!change) {
-          const original = readConcreteBytes(file.absolutePath)
-          change = { file, original, content: original?.toString('utf8') ?? '' }
-          changes.set(file.absolutePath, change)
-        }
-        const diskSha = sha256Text(change.original?.toString('utf8') ?? '')
-        if (!opts?.force && change.original !== null && file.sha256 && diskSha !== file.sha256) {
-          throw new FileConflictError(file.id, file.relativePath, file.sha256, diskSha)
-        }
-        change.content = applyParamsToFile(change.content, nextParams, file.format, file.id)
-        return file
-      }).map((file) => {
-        const sha = sha256Text(changes.get(file.absolutePath)!.content)
-        return sha === file.sha256 ? file : { ...file, sha256: sha, updatedAt: now }
-      })
-      return { ...node, params: nextParams, concreteFiles: nextFiles }
-    })
-
+    const node = wf.nodes.find((n) => n.id === nodeId)
+    if (!node) throw new Error('Node not found: ' + nodeId)
+    for (const key of Object.keys(updates)) {
+      const param = node.params.find((p) => p.key === key)
+      const expected = opts?.expectedValues
+      if (!param || (expected && (!Object.hasOwn(expected, key) || expected[key] !== param.value))) {
+        throw new ParameterConflictError(`参数 ${key} 已变化或已移除，请重新加载后核对。`)
+      }
+    }
+    const params = node.params.map((p) => Object.hasOwn(updates, p.key) ? { ...p, value: updates[p.key], modifiedBy } : p)
+    const base = nodeFolder(wf.workspaceRoot, wf.id, node.id)
+    const concreteFiles = this.prepareFiles(changes, base, now, params, node.concreteFiles, node.concreteFiles, opts?.force)
+    const nextNodes = wf.nodes.map((n) => n === node ? { ...node, params, concreteFiles } : n)
     return persistConcreteChanges(changes.values(), () => this.db.upsertWorkflow({
       ...wf,
       revision: wf.revision + 1,
@@ -324,18 +304,25 @@ export class WorkflowService {
     }))
   }
 
-  readConcreteFile(workflowId: string, nodeId: string, fileId: string): {
-    readonly file: ConcreteFileRef
-    readonly content: string
-  } {
-    const wf = this.db.getWorkflow(workflowId)
-    if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
+  private loadConcreteFile(workflowId: string, nodeId: string, fileId: string) {
+    const wf = this.requireWorkflow(workflowId)
     const node = wf.nodes.find((n) => n.id === nodeId)
     if (!node) throw new Error(`Node not found: ${nodeId}`)
     const file = node.concreteFiles.find((f) => f.id === fileId)
     if (!file) throw new Error(`Concrete file not found: ${fileId}`)
-    const content = existsSync(file.absolutePath) ? readFileSync(file.absolutePath, 'utf8') : ''
-    return { file, content }
+    const path = safeResolveContained(nodeFolder(wf.workspaceRoot, wf.id, node.id), file.relativePath)
+    if (path !== file.absolutePath) throw new Error('文件路径与当前工作区不一致。')
+    const original = readConcreteBytes(path)
+    const content = original?.toString('utf8') ?? ''
+    return { wf, node, file, content, original }
+  }
+
+  readConcreteFile(workflowId: string, nodeId: string, fileId: string): {
+    readonly file: ConcreteFileRef
+    readonly content: string
+  } {
+    const { file, content } = this.loadConcreteFile(workflowId, nodeId, fileId)
+    return { file: { ...file, sha256: sha256Text(content) }, content }
   }
 
   saveConcreteFile(
@@ -345,53 +332,36 @@ export class WorkflowService {
     content: string,
     expectedSha256?: string,
   ): { readonly workflow: WorkflowRecord; readonly file: ConcreteFileRef } {
-    const wf = this.db.getWorkflow(workflowId)
-    if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
-    const node = wf.nodes.find((n) => n.id === nodeId)
-    if (!node) throw new Error(`Node not found: ${nodeId}`)
-    const file = node.concreteFiles.find((f) => f.id === fileId)
-    if (!file) throw new Error(`Concrete file not found: ${fileId}`)
-
-    const diskContent = existsSync(file.absolutePath) ? readFileSync(file.absolutePath, 'utf8') : ''
+    const { wf, node, file, original, content: diskContent } = this.loadConcreteFile(workflowId, nodeId, fileId)
     const diskSha = sha256Text(diskContent)
-    if (expectedSha256 && diskSha !== expectedSha256) {
-      throw new FileConflictError(file.id, file.relativePath, expectedSha256, diskSha)
-    }
-
-    mkdirSync(dirname(file.absolutePath), { recursive: true })
-    writeFileSync(file.absolutePath, content, 'utf8')
+    const expected = expectedSha256 ?? file.sha256
+    if (diskSha !== expected) throw new FileConflictError(file.id, file.relativePath, expected, diskSha)
     const now = new Date().toISOString()
     const nextSha = sha256Text(content)
     const nextFile: ConcreteFileRef = { ...file, sha256: nextSha, updatedAt: now }
-    const nextParams = parseParamsFromFile(content, node.params, file.format, file.id)
-
-    const nextWorkflow = this.db.upsertWorkflow({
-      ...wf,
-      revision: wf.revision + 1,
-      nodes: wf.nodes.map((n) =>
-        n.id === nodeId
-          ? {
-              ...n,
-              params: nextParams,
-              concreteFiles: n.concreteFiles.map((f) => (f.id === fileId ? nextFile : f)),
-            }
-          : n,
-      ),
-      updatedAt: now,
+    let params = node.params
+    const concreteFiles = node.concreteFiles.map((ref) => {
+      if (ref.absolutePath !== file.absolutePath) return ref
+      params = parseParamsFromFile(content, params, ref.format, ref.id)
+      return { ...ref, sha256: nextSha, updatedAt: now }
     })
+    const nextWorkflow = persistConcreteChanges([{ file, original, content }], () => this.db.upsertWorkflow({
+      ...wf, revision: wf.revision + 1, updatedAt: now,
+      nodes: wf.nodes.map((n) => n === node ? { ...node, params, concreteFiles } : n),
+    }))
     return { workflow: nextWorkflow, file: nextFile }
   }
 
   syncNodeFilesFromDisk(workflowId: string, nodeId?: string): WorkflowRecord {
-    const wf = this.db.getWorkflow(workflowId)
-    if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
+    const wf = this.requireWorkflow(workflowId)
     const now = new Date().toISOString()
     const nextNodes = wf.nodes.map((node) => {
       if (nodeId && node.id !== nodeId) return node
       let nextParams = [...node.params]
       const nextFiles = node.concreteFiles.map((file) => {
-        if (!existsSync(file.absolutePath)) return file
-        const content = readFileSync(file.absolutePath, 'utf8')
+        const path = safeResolveContained(nodeFolder(wf.workspaceRoot, wf.id, node.id), file.relativePath)
+        if (path !== file.absolutePath || !existsSync(path)) throw new Error('找不到当前工作区的文件 ' + file.relativePath)
+        const content = readFileSync(path, 'utf8')
         nextParams = parseParamsFromFile(content, nextParams, file.format, file.id)
         const sha = sha256Text(content)
         return sha === file.sha256 ? file : { ...file, sha256: sha, updatedAt: now }
@@ -411,8 +381,7 @@ export class WorkflowService {
       readonly status?: WorkflowAnnotation['status']
     },
   ): { readonly workflow: WorkflowRecord; readonly annotation: WorkflowAnnotation } {
-    const wf = this.db.getWorkflow(workflowId)
-    if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
+    const wf = this.requireWorkflow(workflowId)
     const now = new Date().toISOString()
     const annotation: WorkflowAnnotation = {
       id: `ann-${randomUUID().slice(0, 8)}`,
@@ -436,8 +405,7 @@ export class WorkflowService {
     annotationId: string,
     status: WorkflowAnnotation['status'],
   ): WorkflowRecord {
-    const wf = this.db.getWorkflow(workflowId)
-    if (!wf) throw new Error(`Workflow not found: ${workflowId}`)
+    const wf = this.requireWorkflow(workflowId)
     const now = new Date().toISOString()
     return this.db.upsertWorkflow({
       ...wf,

@@ -1,9 +1,13 @@
+import { describeDag, layoutDag, relatedBranches } from './dag-layout.ts'
+import { isException } from '../shared/job-sort.ts'
 import type { JobNodeState, JobStatus, WorkflowEdge, WorkflowNode } from '../shared/types.ts'
 import { h, React } from './runtime.ts'
 
+type GraphNode = Pick<WorkflowNode, 'id' | 'label' | 'toolId' | 'toolName' | 'resourceId' | 'params' | 'concreteFiles' | 'status' | 'inputs' | 'outputs'>
+
 export interface DagCanvasProps {
   readonly mode: 'flow' | 'mini' | 'job'
-  readonly nodes: readonly WorkflowNode[]
+  readonly nodes: readonly GraphNode[]
   readonly edges: readonly WorkflowEdge[]
   readonly selectedNodeId?: string
   readonly onSelectNode: (nodeId: string) => void
@@ -13,76 +17,79 @@ export interface DagCanvasProps {
   readonly headerActions?: unknown
 }
 
-function computeLayers(nodes: readonly WorkflowNode[], edges: readonly WorkflowEdge[]): {
-  readonly coords: ReadonlyMap<string, { readonly col: number; readonly row: number; readonly x: number; readonly y: number }>
-  readonly width: number
-  readonly height: number
-} {
-  const parents = new Map<string, string[]>()
-  for (const n of nodes) parents.set(n.id, [])
-  for (const e of edges) {
-    parents.get(e.toNodeId)?.push(e.fromNodeId)
-  }
+const roleLabels = { tool: '工具', user_input: '用户输入', intermediate: '中间产物', target: '目标输出' }
+const shortName = (name: string, limit: number) => {
+  const chars = Array.from(name)
+  if (chars.length <= limit) return name
+  const tail = Math.max(1, Math.min(6, limit - 4))
+  return chars.slice(0, limit - tail - 1).join('') + '…' + chars.slice(-tail).join('')
+}
 
-  const colMap = new Map<string, number>()
-  const visiting = new Set<string>()
-  const getCol = (id: string): number => {
-    if (colMap.has(id)) return colMap.get(id)!
-    if (visiting.has(id)) return 0
-    visiting.add(id)
-    const ps = parents.get(id) ?? []
-    const col = ps.length === 0 ? 0 : Math.max(...ps.map(getCol)) + 1
-    visiting.delete(id)
-    colMap.set(id, col)
-    return col
-  }
-
-  const byCol = new Map<number, WorkflowNode[]>()
-  for (const n of nodes) {
-    const c = getCol(n.id)
-    const list = byCol.get(c) ?? []
-    list.push(n)
-    byCol.set(c, list)
-  }
-
-  const coords = new Map<string, { readonly col: number; readonly row: number; readonly x: number; readonly y: number }>()
-  let maxCol = 0
-  let maxRow = 0
-  for (const [col, list] of byCol) {
-    maxCol = Math.max(maxCol, col)
-    list.forEach((n, row) => {
-      maxRow = Math.max(maxRow, row)
-      const x = 36 + col * 270
-      const y = 32 + row * 124
-      coords.set(n.id, { col, row, x, y })
-    })
-  }
-
-  return {
-    coords,
-    width: Math.max(540, (maxCol + 1) * 270 + 48),
-    height: Math.max(240, (maxRow + 1) * 124 + 56),
-  }
+export const jobNodeStatusLabel: Record<JobNodeState['status'], string> = {
+  pending: '等待中', submitting: '提交中', queued: '排队中', running: '运行中',
+  completed: '已完成', failed: '失败', cancelled: '已取消', unknown: '状态未知',
 }
 
 function jobStatusTone(status?: JobStatus): string {
   if (status === 'completed') return 'done'
-  if (status === 'failed' || status === 'unknown') return 'error'
+  if (status && isException(status)) return 'error'
   if (status === 'running' || status === 'queued' || status === 'submitting') return 'active'
   if (status === 'cancelled') return 'muted'
   return 'pending'
 }
 
 export function DagCanvas(props: DagCanvasProps) {
-  const [zoom, setZoom] = React.useState(1)
-  const [hoverEdgeId, setHoverEdgeId] = React.useState<string | null>(null)
-
-  const layout = React.useMemo(() => computeLayers(props.nodes, props.edges), [props.nodes, props.edges])
-  const jobById = React.useMemo(() => {
-    const m = new Map<string, JobNodeState>()
-    for (const jn of props.jobNodes ?? []) m.set(jn.nodeId, jn)
-    return m
-  }, [props.jobNodes])
+  const [manualZoom, setZoom] = React.useState<number | 'fit' | null>(null)
+  const [size, setSize] = React.useState({ width: 0, height: 0 })
+  const [query, setQuery] = React.useState('')
+  const [onlyIssues, setOnlyIssues] = React.useState(false)
+  const [hover, setHover] = React.useState<number | null>(null)
+  const graph = React.useMemo(() => describeDag(props.nodes, props.edges), [props.nodes, props.edges])
+  const jobById = React.useMemo(() => new Map(props.jobNodes?.map((n) => [n.nodeId, n])), [props.jobNodes])
+  const issues = React.useMemo(() => props.nodes.filter((n) => {
+    const job = jobById.get(n.id)
+    return job ? isException(job.status) : n.status === 'missing_input' || n.status === 'needs_env'
+  }).map((n) => n.id), [props.nodes, jobById])
+  const filtered = onlyIssues && issues.length > 0
+  const visible = React.useMemo(() => filtered ? relatedBranches(graph.links, issues) : undefined, [graph, issues, filtered])
+  React.useEffect(() => {
+    if (!issues.length || (visible && props.selectedNodeId && !visible.has(props.selectedNodeId))) setOnlyIssues(false)
+  }, [issues, visible, props.selectedNodeId])
+  const layout = React.useMemo(() => layoutDag(graph, size.width, size.height, visible), [graph, size, visible])
+  const { nodeWidth: nodeW, nodeHeight: nodeH } = layout
+  const fitZoom = Math.max(0.1, Math.floor(layout.fit * 100) / 100)
+  const zoom = manualZoom === 'fit' ? fitZoom : manualZoom ?? (size.width ? Math.max(props.mode === 'job' ? 0.8 : 0.84, fitZoom) : 1)
+  const keyword = query.trim().toLowerCase()
+  // Moving between matches is explicit. Typing in Jobs must not issue remote log reads.
+  const matches = React.useMemo(() => keyword ? props.nodes.filter((n) =>
+    (!visible || visible.has(n.id)) &&
+    [n.id, n.label, n.toolId, n.toolName, n.resourceId, jobById.get(n.id)?.schedulerJobId,
+      ...graph.badges.get(n.id)!.flatMap((badge) => badge.names),
+    ].some((s) => s?.toLowerCase().includes(keyword)),
+  ).map((n) => n.id) : issues, [keyword, visible, props.nodes, issues, graph, jobById])
+  const index = matches.indexOf(props.selectedNodeId ?? '')
+  const step = (delta: number) => {
+    if (matches.length) props.onSelectNode(matches[((index < 0 && delta < 0 ? 0 : index) + delta + matches.length) % matches.length])
+  }
+  const viewport = React.useRef<HTMLDivElement | null>(null)
+  React.useEffect(() => {
+    const pane = viewport.current
+    if (!pane) return
+    const resize = new ResizeObserver(() => setSize({ width: pane.clientWidth, height: pane.clientHeight }))
+    resize.observe(pane, { box: 'border-box' })
+    return () => resize.disconnect()
+  }, [props.mode])
+  const selected = layout.coords.get(props.selectedNodeId ?? '')
+  React.useEffect(() => {
+    const pane = viewport.current
+    if (!pane || !selected) return
+    const reveal = (start: number, span: number, scroll: number, available: number) => {
+      if (start * zoom >= scroll && (start + span) * zoom <= scroll + available) return scroll
+      return Math.max(0, (start + span / 2) * zoom - available / 2)
+    }
+    pane.scrollLeft = reveal(selected.x, nodeW, pane.scrollLeft, pane.clientWidth)
+    pane.scrollTop = reveal(selected.y, nodeH, pane.scrollTop, pane.clientHeight)
+  }, [selected?.x, selected?.y, zoom, props.mode, size, nodeH, nodeW])
 
   if (props.mode === 'mini') {
     return h(
@@ -97,7 +104,8 @@ export function DagCanvas(props: DagCanvasProps) {
           return h(
             React.Fragment,
             { key: node.id },
-            idx > 0 ? h('span', { className: 'aml-dag-mini-arrow', 'aria-hidden': true }, '→') : null,
+            idx > 0 ? h('span', { className: 'aml-dag-mini-arrow', 'aria-hidden': true },
+              props.edges.some((e) => e.fromNodeId === props.nodes[idx - 1].id && e.toNodeId === node.id) ? '→' : '·') : null,
             h(
               'button',
               {
@@ -122,28 +130,30 @@ export function DagCanvas(props: DagCanvasProps) {
     )
   }
 
-  const nodeW = 216
-  const nodeH = 86
-
+  const wireClass = (i: number) => {
+    const wire = layout.wires[i]
+    const active = hover === i || wire.from === props.selectedNodeId || wire.to === props.selectedNodeId
+    return 'aml-dag-edge' + (active ? ' is-active' : '')
+  }
   return h(
     'div',
-    { className: `aml-dag-wrap aml-dag-${props.mode}` },
+    { className: `aml-dag-wrap aml-dag-${props.mode}${layout.vertical ? ' is-vertical' : ''}` },
     h(
       'div',
       { className: 'aml-dag-toolbar' },
       h(
         'div',
         { className: 'aml-dag-toolbar-left' },
-        h('span', { className: 'aml-muted' }, `节点 ${props.nodes.length} · 连线 ${props.edges.length}`),
+        h('span', { className: 'aml-muted' }, filtered ? `节点 ${layout.coords.size}/${props.nodes.length}` : `节点 ${props.nodes.length} · 连线 ${props.edges.length}`),
         h(
           'button',
-          { type: 'button', className: 'aml-btn-icon', title: '缩小', onClick: () => setZoom((z) => Math.max(0.65, Number((z - 0.1).toFixed(2)))) },
+          { type: 'button', className: 'aml-btn-icon', title: '缩小', onClick: () => setZoom(Math.max(0.1, Number((zoom - 0.1).toFixed(2)))) },
           '−',
         ),
         h('span', { className: 'aml-zoom-val' }, `${Math.round(zoom * 100)}%`),
         h(
           'button',
-          { type: 'button', className: 'aml-btn-icon', title: '放大', onClick: () => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(2)))) },
+          { type: 'button', className: 'aml-btn-icon', title: '放大', onClick: () => setZoom(Math.min(1.4, Number((zoom + 0.1).toFixed(2)))) },
           '+',
         ),
         h(
@@ -151,6 +161,7 @@ export function DagCanvas(props: DagCanvasProps) {
           { type: 'button', className: 'aml-btn-icon', title: '重置缩放', onClick: () => setZoom(1) },
           '1:1',
         ),
+        h('button', { type: 'button', className: 'aml-btn-icon', title: '适应画布', onClick: () => setZoom('fit') }, '适应'),
       ),
       h(
         'div',
@@ -165,9 +176,40 @@ export function DagCanvas(props: DagCanvasProps) {
           : null,
       ),
     ),
+    h('div', { className: 'aml-dag-options' },
+      h('div', { className: 'aml-dag-legend', 'aria-label': '流程图图例' },
+        Object.entries(roleLabels).map(([kind, label]) =>
+          h('span', { key: kind, 'data-kind': kind }, label))),
+      h('div', { className: 'aml-dag-find' },
+        h('input', {
+          type: 'search', placeholder: '搜索节点', 'aria-label': '搜索节点', title: '按名称、工具、资源或编号搜索，按回车定位',
+          value: query, className: 'aml-input aml-input-sm',
+          onChange: (e: { target: HTMLInputElement }) => setQuery(e.target.value),
+          onKeyDown: (e: KeyboardEvent) => {
+            if (e.isComposing) return
+            if (e.key === 'Enter') { e.preventDefault(); step(e.shiftKey ? -1 : 1) }
+            if (e.key === 'Escape') setQuery('')
+          },
+        }),
+        keyword || filtered ? h(React.Fragment, null,
+          h('span', { className: 'aml-muted', role: 'status' }, matches.length ? (index < 0 ? matches.length + ' 项' : (index + 1) + '/' + matches.length) : '无匹配'),
+          h('button', { type: 'button', className: 'aml-btn-icon', disabled: !matches.length, 'aria-label': '上一个匹配节点', onClick: () => step(-1) }, '↑'),
+          h('button', { type: 'button', className: 'aml-btn-icon', disabled: !matches.length, 'aria-label': '下一个匹配节点', onClick: () => step(1) }, '↓'),
+        ) : null,
+        issues.length ? h('button', {
+          type: 'button', className: 'aml-btn aml-btn-ghost', 'aria-pressed': filtered,
+          title: '仅显示异常节点及其上游和下游，点击再次显示全部',
+          onClick: () => {
+            setQuery('')
+            setOnlyIssues(!filtered)
+            if (!filtered && !issues.includes(props.selectedNodeId ?? '')) props.onSelectNode(issues[0])
+          },
+        }, filtered ? '显示全部' : '异常分支 ' + issues.length) : null,
+      ),
+    ),
     h(
       'div',
-      { className: 'aml-dag-scroll' },
+      { className: 'aml-dag-scroll', ref: viewport },
       h(
         'div',
         {
@@ -188,60 +230,39 @@ export function DagCanvas(props: DagCanvasProps) {
               transformOrigin: 'top left',
             },
           },
-          h(
-            'svg',
-            {
-              className: 'aml-dag-svg',
-              width: layout.width,
-              height: layout.height,
-              viewBox: `0 0 ${layout.width} ${layout.height}`,
-            },
-            h(
-              'defs',
-              null,
-              h(
-                'marker',
-                { id: 'aml-arrow', markerWidth: 8, markerHeight: 8, refX: 7, refY: 4, orient: 'auto' },
-                h('path', { d: 'M0,1 L7,4 L0,7 z', fill: 'currentColor' }),
-              ),
-            ),
-            props.edges.map((edge) => {
-              const from = layout.coords.get(edge.fromNodeId)
-              const to = layout.coords.get(edge.toNodeId)
-              if (!from || !to) return null
-              const x1 = from.x + nodeW
-              const y1 = from.y + nodeH / 2
-              const x2 = to.x
-              const y2 = to.y + nodeH / 2
-              const cx = Math.max(40, Math.abs(x2 - x1) * 0.45)
-              const d = `M ${x1} ${y1} C ${x1 + cx} ${y1}, ${x2 - cx} ${y2}, ${x2} ${y2}`
-              const highlighted = hoverEdgeId === edge.id ||
-                edge.fromNodeId === props.selectedNodeId ||
-                edge.toNodeId === props.selectedNodeId
-              return h(
-                'g',
-                {
-                  key: edge.id,
-                  className: `aml-dag-edge${highlighted ? ' is-active' : ''}`,
-                  onMouseEnter: () => setHoverEdgeId(edge.id),
-                  onMouseLeave: () => setHoverEdgeId((cur) => (cur === edge.id ? null : cur)),
-                },
-                h('path', { d, fill: 'none', markerEnd: 'url(#aml-arrow)' }),
-                edge.artifactName || edge.fromPort
-                  ? h(
-                      'text',
-                      { x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 6, textAnchor: 'middle', className: 'aml-dag-edge-label' },
-                      edge.artifactName || `${edge.fromPort}→${edge.toPort}`,
-                    )
-                  : null,
+          h('svg', { className: 'aml-dag-svg', width: layout.width, height: layout.height },
+            layout.wires.map((wire, i) => {
+              const { start, end, path, names } = wire
+              return h('g', {
+                key: i, 'data-kind': wire.kind, className: wireClass(i),
+                onMouseEnter: () => setHover(i), onMouseLeave: () => setHover(null),
+              },
+                h('title', null, names.join('\n') || '依赖关系'),
+                h('path', { className: 'aml-wire-hit', d: path, fill: 'none' }),
+                h('path', { className: 'aml-wire-line', d: path, fill: 'none' }),
+                h('circle', { cx: start.x, cy: start.y, r: 3.5, stroke: 'currentColor', strokeWidth: 1.6, fill: 'var(--aml-card)' }),
+                h('path', { transform: `translate(${end.x} ${end.y}) rotate(${layout.vertical ? 90 : 0})`, d: 'M-9 -4 L0 0 L-9 4 Z', fill: 'currentColor' }),
               )
             }),
           ),
+          layout.wires.map(({ names, label, labelWidth, kind, count }, i) => {
+            if (!names.length || (labelWidth < 40 && hover !== i)) return null
+            const limit = Math.max(3, Math.floor((labelWidth - (count > 1 ? 30 : 14)) / (/[\u3000-\u9fff\uff00-\uffef]/.test(names[0]) ? 10 : 7.5)))
+            return h('span', {
+              key: i, className: 'aml-dag-edge-label ' + wireClass(i), 'data-kind': kind,
+              title: names.join('\n'), style: { left: label.x, top: label.y, maxWidth: Math.max(labelWidth, 42) },
+              onMouseEnter: () => setHover(i), onMouseLeave: () => setHover(null),
+            }, h('span', null, shortName(names[0], limit)),
+            count > 1 ? h('b', null, '+' + (count - 1)) : null)
+          }),
           props.nodes.map((node) => {
             const pos = layout.coords.get(node.id)
             if (!pos) return null
             const selected = node.id === props.selectedNodeId
             const jobNode = jobById.get(node.id)
+            const badges = graph.badges.get(node.id)!
+            const foot = jobNode?.schedulerJobId ? `Job #${jobNode.schedulerJobId}`
+              : `一级参数 ${node.params.filter((p) => p.tier === 1).length} · 文件 ${node.concreteFiles.length}`
             const tone = props.mode === 'job' ? jobStatusTone(jobNode?.status) : node.status
             const annCount = props.annotationCounts?.[node.id] ?? 0
             return h(
@@ -249,12 +270,14 @@ export function DagCanvas(props: DagCanvasProps) {
               {
                 key: node.id,
                 type: 'button',
+                'aria-pressed': selected,
+                title: [node.label, node.toolName || node.toolId, node.resourceId, foot,
+                  ...badges.map(({ kind, names }) => roleLabels[kind] + ' · ' + names.join('、'))].join('\n'),
+                'data-match': keyword && matches.includes(node.id) ? '' : undefined,
                 className: `aml-dag-node aml-tone-${tone}${selected ? ' is-selected' : ''}`,
                 style: { left: `${pos.x}px`, top: `${pos.y}px`, width: `${nodeW}px`, height: `${nodeH}px` },
                 onClick: () => props.onSelectNode(node.id),
               },
-              h('span', { className: 'aml-port aml-port-in', 'aria-hidden': true }),
-              h('span', { className: 'aml-port aml-port-out', 'aria-hidden': true }),
               h(
                 'div',
                 { className: 'aml-dag-node-top' },
@@ -265,16 +288,14 @@ export function DagCanvas(props: DagCanvasProps) {
               h(
                 'div',
                 { className: 'aml-dag-node-meta' },
-                h('span', null, node.toolName || node.toolId),
-                h('span', null, props.mode === 'job' ? (jobNode?.status ?? 'pending') : node.resourceId),
+                h('span', { className: 'aml-dag-tool', 'data-kind': 'tool', title: node.toolName || node.toolId }, node.toolName || node.toolId),
+                h('span', null, props.mode === 'job' ? jobNodeStatusLabel[jobNode?.status ?? 'pending'] : node.resourceId),
               ),
-              h(
-                'div',
-                { className: 'aml-dag-node-foot' },
-                props.mode === 'job' && jobNode?.schedulerJobId
-                  ? `Job #${jobNode.schedulerJobId}`
-                  : `一级参数 ${node.params.filter((p) => p.tier === 1).length} · 文件 ${node.concreteFiles.length}`,
-              ),
+              badges.length ? badges.map(({ kind, names }) => h('span', {
+                key: kind, className: 'aml-dag-badge', 'data-kind': kind, title: names.join('\n'),
+              }, h('b', null, roleLabels[kind]), h('span', null, shortName(names[0], /[\u3000-\u9fff\uff00-\uffef]/.test(names[0]) ? 7 : 13)),
+              names.length > 1 ? h('b', null, '+' + (names.length - 1)) : null))
+                : h('div', { className: 'aml-dag-node-foot' }, foot),
             )
           }),
         ),
