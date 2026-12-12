@@ -1,37 +1,46 @@
-# AIMatterLab (DSH Plugin)
+# AIMatterLab Full
 
-DeepSeek Harness（DSH）的科学计算流程生成、管理、作业监视与可视化审阅插件。
+Windows x64 科学计算桌面应用。在对话中创建流程，核对参数和源文件，连接计算资源并跟踪作业。内置科学计算模块、Node.js 和独立的 DeepSeek Harness（DSH）运行环境，无需安装全局 CLI 或额外导入插件。
 
-## 核心能力
+[快速入门](docs/QUICKSTART.md) · [Windows 构建与排障](docs/WINDOWS-BUILD.md) · [本地构建验收](docs/releases/full-0.1.16.md)
 
-- **会话模式（对话底栏）**。点击 AIMatterLab 切换当前会话的模式。白底表示关闭，蓝底表示启用，绿底表示已有流程。运行中为绿色呼吸灯，未处理的异常为黄色呼吸灯，完成后为蓝底绿框。
-- **流程（会话页签）** 用四色区分工具、用户输入、中间产物与目标输出。支持搜索节点、筛选异常分支、收起流程图并横向查看参数。可按节点、参数或整图批注，保存前核对参数和源文件差异。
-- **作业（会话页签）** 跨会话查看作业和节点状态。未处理的失败与未知回执置顶，其次是未查看的完成作业。部分失败且仍有分支可推进的流程留在活动作业中。
-- **连接（会话页签）** 支持纯 Windows OpenSSH 中继与 ControlMaster。首次连接先查调度器和队列，完整探测按需查询软件环境。在连接编辑中可设置每项探测超时、Slurm QoS 和附加参数。
-- **侧边栏「AIMatterLab」中心**：工具库与内置科学手册总览、计算资源与调度默认配置。
+## 开始使用
 
-## 安装方式
+从本地构建目录 `artifacts/0.1.16/win-x64-unsigned/` 运行安装包，或保留整个 `win-unpacked` 目录并直接打开其中的 `AIMatterLab Full.exe`。也可以把同目录下的 `.7z` 免安装包完整解压到新目录，再从该目录启动。标有 `unsigned` 的文件是未签名的本地构建。
 
-从 [AIMatterLab DSH 插件发布页](https://github.com/tensor4627/AIMatterLab/releases/tag/dsh-v0.1.16) 下载 `aimatterlab-0.1.16.tgz`。在 DSH 侧边栏打开 **插件 → 添加插件**，选择该文件，安装并启用。
+1. 在首页打开 **模型设置**，配置提供商。模型协议、密钥管理、会话和智能体调用沿用原生 DSH 服务。提供商和模型名称按实际服务显示。
+2. 选择工作区，点击输入框下的 **AIMatterLab** 启用当前会话的科学计算模式。参照[快速入门](docs/QUICKSTART.md)生成一张示例流程图，核对文件差异后再保存。
+3. **设置 → 科学计算** 管理默认计算资源、作业轮询、通知和显示偏好。**科学工作台** 集中提供工具模板、手册、连接和作业入口。
+4. 需要远程计算时配置 SSH。Windows 原生登录需要系统的 OpenSSH 客户端。计算软件、远端账户及模型服务按需自行配置。
 
-或通过 CLI 安装：
+默认数据目录为 `%APPDATA%\AIMatterLab Full`。会话与模型配置、智能体数据、科学计算数据和默认工作区分别位于 `harness`、`agents`、`science`、`workspace`。与原有 AIMatterLab 和独立 DSH 分开存储，首次运行不会自动复制旧配置文件、连接或作业。已有作业请继续在原环境跟踪。模型服务仍可读取已配置的环境变量。
 
-```sh
-dsh plugin --profile desktop add <插件包绝对路径>/aimatterlab-0.1.16.tgz
+全新配置默认关闭向 DeepSeek 官方 API 附加会话日志和插件清单。可在 **通用设置** 中主动开启日志共享。正常对话仍会将推理所需的上下文发给所选模型服务。
+
+## 从源码构建
+
+使用 Windows x64、Node.js **24.22.3** 和 pnpm **11.25.0**。构建将当前 Node 可执行文件和对应许可一同打包。首次构建需要获取锁文件依赖、Electron 和 NSIS 工具。希望运行全部脚本测试时，将 Git for Windows 的 `usr\bin` 加入当前终端的 PATH，确保能找到 `sh.exe`。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm run desktop
 ```
 
-## 文档
+| 命令 | 用途 |
+| --- | --- |
+| `pnpm run stage` | 从独立的运行时锁文件安装依赖，编译科学计算模块，在 `.build` 中组装桌面应用 |
+| `pnpm run typecheck` 和 `pnpm test` | 检查前后端类型和功能回归。首次测试前先运行 `pnpm run stage` |
+| `pnpm run package:dir` | 仅生成可直接运行的 Windows 应用目录 |
+| `pnpm run package:win` | 生成安装程序、SHA-256 校验文件和应用目录 |
+| `pnpm run pack:release` | 执行类型检查、组装、测试、打包、安装包核验、导出同一份 `.7z` 免安装包及成品桌面测试 |
+| `node tools/pack-release.mjs --verifyOnly` | 复验已有未签名成品，追加 `--archive` 可重新导出免安装包。界面截图保存在 `.build/evidence/packaged/` |
 
-- 软件规范：[SPEC.md](SPEC.md)
-- 开发与架构文档：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
-- 施工进度：[CONSTRUCTION.md](CONSTRUCTION.md)
+成品测试先核对安装包内容，再将内嵌应用解压到仓库以外的临时目录，以仅含 Windows 系统路径的 PATH 运行隐藏窗口。测试使用临时数据和本机模拟提供商，不执行安装向导。
 
-## 开发构建
+默认只生成本地未签名构建。准备好 Windows 签名环境后，在类型检查、组装和单元测试通过的基础上运行 `node tools/pack-release.mjs --signed`。签名构建使用独立输出目录，并校验安装包和主程序的 Authenticode 签名有效、签名证书一致。以上命令均不发布到远端。
 
-```sh
-pnpm install
-pnpm run typecheck
-pnpm run build
-pnpm test
-pnpm run pack:release
-```
+## 设计与维护
+
+`dsh-full` 基于 `dsh-plugin` 的 0.1.15 搭建桌面程序，随后合入 0.1.16 的流程状态与动画。应用在构建时对锁定版本的前端副本进行定制。升级 DSH 时需核对界面结构、插槽及接口并重跑成品验收。在 Windows 按 `Alt` 显示应用菜单，通过 **帮助 → 关于 AIMatterLab → 开源许可** 查看第三方授权说明。
+
+[软件规范](SPEC.md) · [架构与开发](docs/DEVELOPMENT.md) · [不变量与回归](docs/INVARIANTS.md) · [施工记录](CONSTRUCTION.md) · [更新记录](CHANGELOG.md)

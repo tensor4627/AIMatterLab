@@ -1,3 +1,16 @@
+# AIMatterLab Full 施工记录
+
+在 `dsh-full` 从 `73fe14e2`（插件 0.1.15）开始开发，完成桌面集成后合入 `31a40639`（插件 0.1.16）。工作分成四条并行线，交叉验收时独立复核。
+
+| 分工 | 交付 | 检查方式 |
+| --- | --- | --- |
+| 主线集成与验收 | 独立依赖、Node、品牌资源、Windows 打包、动画合并 | 核对锁文件、成品启动及模型到流程文件的读写 |
+| 桌面运行 | 窗口、原生服务、独立数据目录、退出和重试 | 模拟不可写工作区、恢复、二次启动与监听器退出 |
+| 产品前端 | 首页、导航、品牌、统一设置与科学工作台 | 检查模型配置、科学设置持久化和窄窗口表单 |
+| 回归与发行检查 | SSH 脚本、模拟提供商、安装包内容、快速入门 | 检查测试回执、内嵌文件目录和关键文件摘要 |
+
+构建与验收入口见 [README](README.md)。以下为原插件分支的历史记录。
+
 # AIMatterLab DSH Plugin 施工清单 (CONSTRUCTION)
 
 > 分支：`dsh-plugin`（孤儿纯净重构分支）
@@ -61,4 +74,3 @@
 - `pnpm run build`: 退出码 0，生成 `dist/host/index.js` 与 `dist/client/client.js`
 - `node --test "tests/**/*.test.ts"`: 13/13 全部通过（279ms）
 - `pnpm run pack:release`: 退出码 0，产出 `release/aimatterlab-0.1.0.tgz`（152,153 bytes，SHA-256 `2ccc2d9f25034277ee7b2b387d342c105ffd675d0890b2b819b3e526e6aa6318`，已验证内含 `AGENTS.md` 与 `dist/shared/job-sort.js`）
-

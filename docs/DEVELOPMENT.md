@@ -1,15 +1,19 @@
 # AIMatterLab 开发与架构文档 (DEVELOPMENT)
 
-本文档记录 AIMatterLab 作为 DeepSeek Harness（DSH）插件的具体工程实现架构，与纯产品视角的 [SPEC.md](../SPEC.md) 分离维护。[不变量和回归检查](INVARIANTS.md) 按产品要求列出反例、修复依据和验证范围。
+本文档记录 AIMatterLab 桌面应用和内置科学计算模块的实现架构，与纯产品视角的 [SPEC.md](../SPEC.md) 分离维护。[不变量和回归检查](INVARIANTS.md) 按产品要求列出反例、修复依据和验证范围。
 
-## 1. DSH 插件形态与 UI 插槽架构
+## 1. 桌面运行环境与 UI 插槽
 
-- **插件包** 同一份 `.tgz` 包含 Node ESM 宿主、浏览器客户端、插件清单和手册。原生 Windows SSH 登录依赖可用的 ConPTY 终端组件，详见第 5 节。
+- **桌面入口** [main.cjs](../desktop/main.cjs) 管理单实例、沙箱窗口、菜单、加载与错误重试。[host.cjs](../desktop/host.cjs) 用随包 Node 启动 DSH 的原生 Web 服务，在本机回环地址申请动态端口。主进程交换启动凭据，确认科学计算接口就绪后加载无令牌的页面。主进程退出时通过 IPC 关闭服务。
+- **独立构建** [stage-runtime.mjs](../tools/stage-runtime.mjs) 按 [运行时锁文件](../runtime/pnpm-lock.yaml) 复制 Windows x64 依赖，内置 Node、ConPTY、科学计算模块和手册，生成许可清单与关键文件摘要。原生 CLI 和服务保留在文件系统中，Electron 壳打包进 ASAR。
+- **终端退出** Windows x64 的 `@lydell/node-pty` 1.2.0-beta.14 在子进程自然结束后可能保留读取线程。组装时只在应用副本的输出套接字关闭后调用原生 `dispose()`。升级时重查此项。[终端测试](../tools/smoke-terminal.cjs) 使用实际的 `useConptyDll` 模式，要求子进程输出正确，父进程自行退出。
+- **界面定制** [brand-runtime.mjs](../tools/brand-runtime.mjs) 与 [product-navigation.mjs](../tools/product-navigation.mjs) 只处理构建目录内的 DSH 0.2.2-rc.1 运行时副本，修改前端、会话导出文件名和配置默认值。匹配失败会停止构建。升级时先复核页面和插槽，保留原生模型、会话及配置读写服务。
+- **数据共享** `desktop/host.cjs` 关闭原生 OpenTelemetry 导出。全新配置在 `dsh-base/cordis.patch.yml` 分别关闭 `session-log-deepseek` 和 `plugin-package-inventory-deepseek` 的附加字段。原生设置可明确开启会话日志，已有用户配置优先。模型请求、工具和网络搜索仍按所选服务的正常协议工作。
 - **Cordis 宿主挂载**：[cordis.patch.yml](../cordis.patch.yml) 注入 `aimatterlab-host`，[src/host/index.ts](../src/host/index.ts) 懒初始化核心服务并在 `dispose` 时清理定时器、终端与数据库连接。
 - **客户端单文件打包**：[tools/build-client.mjs](../tools/build-client.mjs) 通过 `tsconfig.client.json` 编译 `src/client/`，并将模块与内联的 `@xterm/xterm`、`@xterm/addon-fit`、`xterm.css` 一起打包为 `dist/client/client.js`，通过 `window.__ModuleLoader__.load({ id: 'aimatterlab', ... })` 挂载。
 - **DSH UI Slots 映射**：
-  - `sidebar.panellist`（`id: 'aimatterlab'`）与 `main`（`key: 'aimatterlab'`）：侧边栏插件区专门条目及控制中心。
-  - `plugins.bundle.config`（`key: 'aimatterlab'`）：DSH 插件管理页内嵌配置卡。
+  - `sidebar.panellist` 与 `main` 挂载「科学工作台」，展示手册、工具模板与作业和连接入口。
+  - `settings.section` 与 `settings.section.icon` 注册全局「科学计算」。子智能体、Agent 循环、终端和网页搜索直接使用原生表单与保存逻辑。
   - `conversation.view`：注册 `流程`（`aimlab-flow`）、`作业`（`aimlab-jobs`）、`连接`（`aimlab-connections`）三个可切换页签。
   - `conversation.input.left` 只注册一个 AIMatterLab 开关。按 `sessionId` 挂载组件，关闭时显示白底，启用时按当前会话的流程和作业显示状态。状态优先级见 [SPEC 第 4 节](../SPEC.md) 和 [composer-pill-state.ts](../src/client/composer-pill-state.ts)。
   - `conversation.input.dock` + `:has([data-aml-session-view])` CSS 规则（[src/client/styles.ts](../src/client/styles.ts)）：自动收起宿主左侧会话栏，并将底部对话输入区保持为默认缩进的悬停展开条。
@@ -19,7 +23,7 @@
 
 ## 2. 持久化存储模型 (`node:sqlite`)
 
-[src/storage/db.ts](../src/storage/db.ts) 使用 Node >= 24.9 内置 `node:sqlite`（WAL 模式），数据目录默认为 `~/.dsh/plugin-data/aimatterlab`（支持 `AIMLAB_DATA_DIR` 覆盖）：
+[src/storage/db.ts](../src/storage/db.ts) 使用 Node >= 24.9 内置 `node:sqlite`（WAL 模式）。桌面端将 `AIMLAB_DATA_DIR` 指向 `%APPDATA%\AIMatterLab Full\science`。单独运行模块且未指定路径时回退到 `~/.aimatterlab-full/science`。
 
 1. **`resources` 表** 保存本机及 SSH 资源配置、工具环境绑定（`toolEnvs`）、探测超时（`probeTimeoutSeconds`）和调度默认值（`schedulerDefaults`）。分区、队列、账户等由对应资源提供，`defaultResourceId` 只指定默认资源。
 2. **`workflows` 表**：按会话索引的计算流程图、节点、边、参数分层、确定形式文件索引与批注（单行 JSON 原子读写）。
@@ -86,12 +90,4 @@
   - `aimlab_ssh`（`status` / `exec` / `transfer` / `bind_env` / `probe` / `save_skill`）。
 - **内置手册** `skills/` 提供 `aimlab-core`、`aimlab-onboarding`、`gpumd`、`pygas`、`pydyn`、`mlip-training` 和 `hpc-schedulers`。用户保存的手册位于数据目录的 `skills/` 下。
 - **斜杠命令** `/aimlab [status | resources | jobs | recover | help]`。`recover` 的范围见第 4 节。
-- **构建与打包** 在独立插件项目根目录运行以下命令。
-
-  ```sh
-  pnpm install
-  pnpm run typecheck
-  pnpm run build
-  pnpm test
-  pnpm run pack:release
-  ```
+- **构建与打包** 参见 [README](../README.md#从源码构建)。[成品验收入口](../tools/pack-release.mjs) 检查应用目录和 NSIS 内嵌内容，按文件清单解压到独立目录，逐文件核对 SHA-256。随后运行 ConPTY、桌面交互、设置导航、模型与流程、启动重试和服务退出测试。桌面测试使用临时用户目录与本机模拟模型服务。

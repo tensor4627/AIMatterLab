@@ -1,6 +1,14 @@
 # Changelog
 
-All notable user-visible changes for the AIMatterLab DeepSeek Harness (DSH) plugin (`dsh-plugin` branch) are documented here.
+## 0.1.16 桌面版 · dsh-full · 2026-12-12
+
+- 提供独立 Windows x64 应用和安装程序，内置科学计算模块、DSH、Node.js 和原生终端组件。应用使用独立的数据目录。
+- 增加 AIMatterLab 首页和科学工作台。科学计算、模型、子智能体、Agent 循环、终端和网页搜索共用全局设置窗口。
+- 全新配置默认关闭额外会话日志及插件清单共享。会话 ZIP 导出文件名以 `aimatterlab-session-` 开头。
+- 支持在本地服务中断后从错误页重新连接。修复 Windows 终端断开后读取线程未释放的问题。
+- 合入插件 0.1.16 的流程动画和修订匹配规则。更新首用引导，保留模型提供商原名和第三方许可。
+
+## 以下为 dsh-plugin 的版本记录
 
 ## [0.1.16] - 2026-12-12 (AIMatterLab-dsh)
 
