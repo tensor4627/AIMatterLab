@@ -39,6 +39,7 @@
 
 - **工作区落盘约定**：每个计算流程的确定形式文件落盘在 `<workspaceRoot>/.aimatterlab/workflows/<workflowId>/nodes/<nodeId>/` 下，含路径逃逸校验（`safeResolveContained`）。
 - **流程图** [dag-layout.ts](../src/client/dag-layout.ts) 只计算显示位置。紫色工具、黄色用户输入、蓝色中间产物和绿色目标输出独立于状态点。端口 `role` 可取 `user_input`、`intermediate`、`target`、`auxiliary`。无显式标记时，从未连接的非可选输入、具名交接和终态节点声明的输出推断。每个新作业在 `nodes[].ports` 保留提交时的端口，旧作业沿用其输出名和已有依赖。聚合连线与筛选异常分支不改变执行依赖。
+- **节点状态** 提交时将修订号写入 `JobRecord.workflowRevision`。流程主图与小图通过 `selectRevisionJob` 按会话、流程、修订匹配最近一次提交，作业图直接读取所选记录。旧记录缺少修订号时仅在作业图展示。水位取自每个节点的状态，复用 `job.updated` 事件，无额外轮询。减少动态效果时保留静态水位，高对比度模式保留状态文字。
 - **差异预览** [param-review.ts](../src/client/param-review.ts) 与写盘共用绑定函数。在同一份草稿中按绑定文件版本读取一次，显示修改前后的值和行号。冲突、过大文件或截断都应明确提示。
 - **双规则解析器** [src/shared/param-bindings.ts](../src/shared/param-bindings.ts)
   - `json_path`：原生 `JSON.parse` / `JSON.stringify` 按点分及下标路径定向读写。

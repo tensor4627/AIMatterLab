@@ -2,6 +2,11 @@
 
 All notable user-visible changes for the AIMatterLab DeepSeek Harness (DSH) plugin (`dsh-plugin` branch) are documented here.
 
+## [0.1.16] - 2026-12-12 (AIMatterLab-dsh)
+
+- 流程图恢复纯色底，浅色主题下为白底，选中节点显示蓝框。运行时绿色水位升至一半并轻微起伏，完成后填满绿色，失败或状态未知时显示红底。半满只表示正在运行，开启「减少动态效果」后水位静止。
+- 流程主图和小图显示当前会话、当前修订最近一次提交的节点状态。旧版作业没有修订记录，仍可在「作业」中查看。
+
 ## [0.1.15] - 2026-12-12 (AIMatterLab-dsh)
 
 - 流程图以紫色标记工具、黄色标记用户输入、蓝色标记重要中间产物、绿色标记目标输出。跨层连线绕开节点，密集分支对齐标签，支持搜索节点和筛选异常分支。

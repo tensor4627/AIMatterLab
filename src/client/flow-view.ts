@@ -6,6 +6,7 @@ import {
   sendPromptToSession,
 } from './api.ts'
 import { DagCanvas } from './dag-canvas.ts'
+import { selectRevisionJob } from './composer-pill-state.ts'
 import { bindingTargets, maxPreviewChars, previewBoundFile, sourceChanges, type ParamValues } from './param-review.ts'
 import { h, React, useClientStore, type ClientContext } from './runtime.ts'
 
@@ -302,6 +303,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
     () => sessionWorkflows.find((w) => w.id === selectedWfId) ?? sessionWorkflows[0] ?? null,
     [sessionWorkflows, selectedWfId],
   )
+  const submitted = React.useMemo(() => activeWf ? selectRevisionJob(activeWf, snap.jobs) : undefined, [activeWf, snap.jobs])
   const fileEditor = openFileEditor?.workflowId === activeWf?.id ? openFileEditor : null
   const annotationDraft = openAnnotationDraft?.workflowId === activeWf?.id ? openAnnotationDraft : null
   const conflictNodeId = conflict?.workflowId === activeWf?.id ? conflict?.nodeId : undefined
@@ -547,6 +549,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
             )
           : h('div', { className: 'aml-rail-title' }, activeWf.title),
         h('div', { className: 'aml-muted' }, `修订 v${activeWf.revision} · ${activeWf.nodes.length} 节点`),
+        submitted ? h('div', { className: 'aml-muted', title: '节点底色对应当前修订最近一次提交，不含未保存的草稿' }, `作业 ${submitted.id}`) : null,
       ),
       h(
         'div',
@@ -583,6 +586,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
             null,
             h(DagCanvas, {
               mode: 'mini',
+              jobNodes: submitted?.nodes,
               nodes: activeWf.nodes,
               edges: activeWf.edges,
               selectedNodeId: selectedNode?.id,
@@ -624,6 +628,7 @@ export function FlowView({ ctx, sessionId }: FlowViewProps) {
               h(DagCanvas, {
                 key: activeWf.id,
                 mode: 'flow',
+                jobNodes: submitted?.nodes,
                 nodes: activeWf.nodes,
                 edges: activeWf.edges,
                 selectedNodeId: selectedNode?.id,

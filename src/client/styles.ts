@@ -522,6 +522,9 @@ ${composerSeat}:has([data-aml-composer-disclosure="collapsed"]) ${composerParts}
 .aml-dag-stage { position: relative; flex: none; margin: auto; overflow: clip; }
 .aml-dag-scaled { position: relative; }
 .aml-dag-wrap, .aml-dag-mini {
+  --aml-water: #b5edd2;
+  --aml-failure: #ffd0d1;
+  --aml-selection: #2469e8;
   --tool: #6840bb;
   --input-fg: #785100;
   --input-fill: #ffd333;
@@ -530,6 +533,9 @@ ${composerSeat}:has([data-aml-composer-disclosure="collapsed"]) ${composerParts}
   --aml-node-type: var(--aml-muted);
 }
 body[data-ds-dark-theme] :is(.aml-dag-wrap, .aml-dag-mini) {
+  --aml-water: #174936;
+  --aml-failure: #612932;
+  --aml-selection: #76afff;
   --tool: #c9adff;
   --input-fg: #ffe091;
   --input-fill: #ffca24;
@@ -630,20 +636,61 @@ body[data-ds-dark-theme] :is(.aml-dag-wrap, .aml-dag-mini) {
   justify-content: space-between;
   box-shadow: 0 2px 5px #13294c0d;
 }
-.aml-dag-flow .aml-dag-node {
-  background: linear-gradient(to bottom, color-mix(in srgb, var(--tool) 5%, var(--aml-card)), var(--aml-card) 68%);
-  border-color: color-mix(in srgb, var(--tool) 31%, var(--aml-card));
+.aml-dag-node, .aml-dag-mini-node {
+  isolation: isolate;
+  overflow: hidden;
+  --aml-muted: #43556a;
+  --aml-ok: #075d42;
+  --aml-err: #a11c30;
 }
-.aml-dag-node:hover { border-color: var(--aml-accent); box-shadow: 0 3px 12px #13294c18; }
+body[data-ds-dark-theme] :is(.aml-dag-node, .aml-dag-mini-node) {
+  --aml-muted: #c5d2df;
+  --aml-ok: #82efbd;
+  --aml-err: #ffb2b8;
+}
+.aml-dag-node:hover, .aml-dag-mini-node:hover { border-color: var(--aml-border-strong); box-shadow: 0 3px 12px #13294c18; }
 .aml-dag-node.aml-tone-done { --node-tone: var(--aml-ok); }
 .aml-dag-node.aml-tone-active { --node-tone: var(--aml-accent); }
-.aml-dag-node.aml-tone-error { --node-tone: var(--aml-err); background: color-mix(in srgb, var(--aml-err) 7%, var(--aml-card)); }
-.aml-dag-job .aml-dag-node { border-color: color-mix(in srgb, var(--node-tone, var(--aml-muted)) 45%, var(--aml-card)); }
-.aml-dag-job .aml-dag-node-meta span:last-child { color: var(--node-tone, var(--aml-muted)); font-weight: 600; }
-.aml-dag-node.is-selected {
-  border-color: var(--aml-accent);
-  box-shadow: 0 0 0 3px var(--aml-focus), 0 3px 9px #13294c12;
+.aml-dag-node.aml-tone-error { --node-tone: var(--aml-err); }
+:is(.aml-dag-node, .aml-dag-mini-node):is([data-run-status="failed"], [data-run-status="unknown"]) {
+  background: var(--aml-failure);
 }
+.aml-dag-node[data-run-status] .aml-dag-node-meta span:last-child { color: var(--node-tone, var(--aml-muted)); font-weight: 600; }
+.aml-dag-node.is-selected, .aml-dag-mini-node.is-selected {
+  border-color: var(--aml-selection);
+  box-shadow: 0 0 0 1px var(--aml-selection), 0 2px 8px #13294c12;
+}
+/* The 14px wave straddles the midline. Half full signifies activity, not measured progress. */
+.aml-node-fill {
+  position: absolute;
+  inset: -14px 0 0;
+  overflow: clip;
+  z-index: -1;
+  pointer-events: none;
+  color: var(--aml-water);
+  transform: translateY(0);
+  transition: transform 650ms ease-out;
+}
+.aml-node-fill::after { content: ""; position: absolute; inset: 13px 0 0; background: currentColor; }
+[data-run-status="running"] > .aml-node-fill { transform: translateY(50%); }
+.aml-node-wave {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 200%;
+  height: 14px;
+  fill: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-run-status="running"] > .aml-node-fill { animation: aml-pour 850ms ease-out; }
+  .aml-node-wave { animation: aml-wave 4s linear infinite; }
+}
+@keyframes aml-pour {
+  from { transform: translateY(101%); }
+  74% { transform: translateY(47%); }
+  to { transform: translateY(50%); }
+}
+@keyframes aml-wave { to { transform: translateX(-50%); } }
 .aml-dag-node-top { display: flex; min-width: 0; align-items: center; gap: 6px; }
 .aml-dag-node-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--aml-font-size); }
 .aml-dag-node-foot, .aml-dag-node-meta span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -665,6 +712,8 @@ body[data-ds-dark-theme] :is(.aml-dag-wrap, .aml-dag-mini) {
   background: var(--aml-surface);
 }
 .aml-dag-mini-track {
+  padding: 3px;
+  scroll-padding-inline: 3px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -673,6 +722,8 @@ body[data-ds-dark-theme] :is(.aml-dag-wrap, .aml-dag-mini) {
   flex: 1;
 }
 .aml-dag-mini-node {
+  position: relative;
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -684,8 +735,7 @@ body[data-ds-dark-theme] :is(.aml-dag-wrap, .aml-dag-mini) {
   cursor: pointer;
   white-space: nowrap;
 }
-.aml-dag-mini-label { color: var(--tool); }
-.aml-dag-mini-node.is-selected { background: var(--aml-tint); color: var(--aml-accent); border-color: var(--aml-accent); }
+.aml-dag-mini-status { font-size: var(--aml-small); }
 .aml-dag-mini-arrow { color: var(--aml-muted); }
 
 /* Parameter Panel: vertical & horizontal grid modes */
@@ -1222,13 +1272,14 @@ ${PREVIEW_CSS}
 ${TRANSFER_CSS}
 @media (prefers-reduced-motion: reduce) {
   body { --aml-motion: 0s; --aml-composer-motion: 0s; }
-  .aml-mode-pill, .aml-composer-chevron, .aml-input, .aml-textarea { transition: none; }
+  .aml-mode-pill, .aml-composer-chevron, .aml-input, .aml-textarea, .aml-node-fill { transition: none; }
   .aml-composer-disclosure:hover .aml-composer-chevron,
   ${composerSeat}:has([data-aml-composer-disclosure="collapsed"]) ${composerParts} { transform: none; }
   .aml-mode-pill:is([data-state="running"], [data-state="exception"])::after { animation: none; opacity: 0.38; }
 }
 @media (forced-colors: active) {
-  .aml-dag-node.is-selected, .aml-job-item.is-selected, .aml-rail-item.is-selected { outline: 2px solid Highlight; }
+  .aml-node-fill { display: none; }
+  .aml-dag-node.is-selected, .aml-dag-mini-node.is-selected, .aml-job-item.is-selected, .aml-rail-item.is-selected { outline: 2px solid Highlight; }
   .aml-dag-edge .aml-wire-line { stroke: CanvasText; opacity: 1; }
   .aml-dag-edge.is-active .aml-wire-line { stroke: Highlight; }
   .aml-dag-badge, .aml-dag-tool, .aml-dag-edge-label { border: 1px solid CanvasText; }

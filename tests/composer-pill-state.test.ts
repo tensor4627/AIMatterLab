@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { selectComposerPillState } from '../src/client/composer-pill-state.ts'
+import { selectComposerPillState, selectRevisionJob } from '../src/client/composer-pill-state.ts'
 
 type Workflows = Parameters<typeof selectComposerPillState>[2]
 type Job = Parameters<typeof selectComposerPillState>[3][number]
@@ -9,6 +9,20 @@ const earlier = '2026-12-11T08:00:00.000Z'
 const later = '2026-12-11T09:00:00.000Z'
 const workflow = { id: 'flow', sessionId: 'session-a', createdAt: earlier, updatedAt: later }
 const olderWorkflow = { ...workflow, id: 'older-flow', updatedAt: earlier }
+
+test('Flow diagram uses only the latest submission for this revision and session, irrespective of alert ordering', () => {
+  const flow = { ...workflow, revision: 4 }
+  const current = { ...job('running'), workflowRevision: 4 }
+  const old = { ...current, id: 'old', submittedAt: earlier, status: 'failed' as const }
+  const unrelated = [
+    job('completed'), { ...current, workflowRevision: 3 }, { ...current, sessionId: 'session-b' },
+    { ...current, workflowId: 'other-flow' }, { ...current, kind: 'single' as const },
+  ]
+  assert.equal(selectRevisionJob(flow, unrelated), undefined)
+  assert.equal(selectRevisionJob(flow, [old, ...unrelated, current]), current)
+  assert.equal(selectRevisionJob(flow, [current, old]), current)
+  assert.equal(selectRevisionJob({ ...flow, revision: 5 }, [current]), undefined)
+})
 
 function job(status: Job['status'], extra: Partial<Job> = {}): Job {
   return {

@@ -1130,6 +1130,37 @@ test('Workflow editor keeps conflicts and reload errors inside the open file dia
   }
 })
 
+test('Flow nodes show live water levels for the submitted revision and clear them on edit', async () => {
+  const frames: any[] = []
+  const { sandbox, renderView, render, emit, unmount } = loadClientFixture((type: unknown, props: any, ...children: any[]) => {
+    if (props?.mode === 'flow') frames.push([type, props])
+    return [type, props, ...children]
+  })
+  const node = { id: 'a', label: 'Scan', toolId: 'tool', status: 'ready', params: [], concreteFiles: [] }
+  const workflow = { id: 'wf', revision: 4, sessionId: 'draft-session', nodes: [node], edges: [], annotations: [] }
+  const job = { id: 'job', kind: 'workflow', workflowId: 'wf', workflowRevision: 4, sessionId: workflow.sessionId, submittedAt: '2026-12-12' }
+  sandbox.fetch = async () => bootstrapView({ workflows: [workflow] })
+  renderView('flow')
+  await setImmediate()
+  const states = ['queued', 'running', 'completed', 'failed', 'unknown']
+  for (const status of states) {
+    emit({ type: 'job.updated', job: { ...job, status, nodes: [{ nodeId: node.id, status }] } })
+    renderView('flow')
+  }
+  emit({ type: 'workflow.updated', workflow: { ...workflow, revision: 5 } })
+  renderView('flow')
+  unmount()
+  assert.equal(frames.length, states.length + 1)
+  for (const [i, frame] of frames.entries()) {
+    const tree = render(frame)
+    const card = findProps(tree, (t, p) => t === 'button' && p.className?.startsWith('aml-dag-node '))!
+    assert.equal(card['data-run-status'], states[i])
+    assert.equal(Boolean(findProps(tree, (_, p) => p.className === 'aml-node-fill')), ['running', 'completed'].includes(states[i]))
+    assert.equal(Boolean(findProps(tree, (_, p) => p.className === 'aml-node-wave')), states[i] === 'running')
+  }
+  unmount()
+})
+
 test('Global jobs show submitted edges and only the current attempt’s logs and plot', async () => {
   const { sandbox, renderView, emit } = loadClientFixture()
   const nodes = ['a', 'b', 'c'].map((nodeId) => ({
