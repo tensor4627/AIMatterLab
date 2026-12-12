@@ -1,85 +1,42 @@
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { buildClientBundle } from './build-client.mjs'
+import { readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+import { verifyPackage } from './verify-package.mjs'
+import { verifyInstaller } from './verify-installer.mjs'
 
-function runNodeScript(args, cwd) {
-  return execFileSync(process.execPath, args, {
-    cwd,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
+const root = resolve(import.meta.dirname, '..')
+const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+const { values: { signed, verifyOnly, archive } } = parseArgs({
+  options: { signed: { type: 'boolean' }, verifyOnly: { type: 'boolean' }, archive: { type: 'boolean' } },
+})
+const suffix = signed ? '' : '-unsigned'
+const out = join(root, 'artifacts', version, 'win-x64' + suffix)
+const installer = join(out, 'AIMatterLab-Full-' + version + '-win-x64' + suffix + '-setup.exe')
+function run(tool, ...args) {
+  execFileSync(process.execPath, [join(root, 'tools', tool + '.mjs'), ...args],
+    { cwd: root, stdio: 'inherit', windowsHide: true })
 }
 
-function runPack(cwd, releaseDir) {
-  const dshPnpm = join(
-    process.env.USERPROFILE || process.env.HOME || '',
-    '.dsh',
-    'dsh-runtimes',
-    'dsh-primary-runtime',
-    'dependencies',
-    'pnpm',
-    'bin',
-    'pnpm.cjs',
-  )
-  if (existsSync(dshPnpm)) {
-    return execFileSync(process.execPath, [dshPnpm, 'pack', '--pack-destination', releaseDir], {
-      cwd,
-      encoding: 'utf8',
+if (!verifyOnly) run('package-desktop', ...signed ? ['--signed'] : [])
+if (signed) {
+  const { verifyWindowsSignatures } = await import('./verify-signature.mjs')
+  verifyWindowsSignatures(installer, join(out, 'win-unpacked', 'AIMatterLab Full.exe'))
+}
+console.log('Desktop verification', verifyPackage(join(out, 'win-unpacked')))
+const result = await verifyInstaller(installer, {
+  emitArchive: !verifyOnly || archive,
+  testApplication(app) {
+    console.log('Relocated application verification', verifyPackage(app))
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      /^(SystemRoot|SystemDrive|ComSpec|WINDIR|TEMP|TMP|PROCESSOR_ARCHITECTURE)$/i.test(key)))
+    execFileSync(join(app, 'resources/runtime/node.exe'), [join(root, 'tools/smoke-terminal.cjs')], {
+      cwd: app, stdio: 'inherit', windowsHide: true, timeout: 20000, env,
     })
-  }
-  if (process.platform === 'win32') {
-    const comspec = process.env.ComSpec || 'cmd.exe'
-    return execFileSync(comspec, ['/d', '/s', '/c', 'pnpm.cmd', 'pack', '--pack-destination', releaseDir], {
-      cwd,
-      encoding: 'utf8',
-    })
-  }
-  return execFileSync('pnpm', ['pack', '--pack-destination', releaseDir], {
-    cwd,
-    encoding: 'utf8',
-  })
-}
-
-function main() {
-  const pkgDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-  const releaseDir = join(pkgDir, 'release')
-  const manifest = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'))
-  const tscBin = join(pkgDir, 'node_modules', 'typescript', 'bin', 'tsc')
-
-  runNodeScript([tscBin, '--noEmit'], pkgDir)
-  runNodeScript([tscBin, '-p', 'tsconfig.client.json', '--noEmit'], pkgDir)
-  runNodeScript([tscBin, '-p', 'tsconfig.build.json'], pkgDir)
-  buildClientBundle({ pkgDir })
-  runNodeScript(['--test', 'tests/**/*.test.ts'], pkgDir)
-
-  mkdirSync(releaseDir, { recursive: true })
-  const packOut = runPack(pkgDir, releaseDir).trim()
-  const lines = packOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-  const expectedName = `${manifest.name}-${manifest.version}.tgz`
-  const tgzName = lines.find((l) => l.endsWith('.tgz'))
-  const tgzPath = tgzName ? resolve(pkgDir, tgzName) : resolve(releaseDir, expectedName)
-
-  if (!existsSync(tgzPath)) {
-    throw new Error(`Expected packed tarball not found: ${tgzPath}`)
-  }
-
-  const bytes = readFileSync(tgzPath)
-  const sha256 = createHash('sha256').update(bytes).digest('hex')
-  const sha256Path = `${tgzPath}.sha256`
-  writeFileSync(sha256Path, `${sha256}  ${expectedName}\n`, 'utf8')
-
-  const stat = statSync(tgzPath)
-  console.log(JSON.stringify({
-    name: manifest.name,
-    version: manifest.version,
-    tgzPath,
-    sha256Path,
-    sha256,
-    sizeBytes: stat.size,
-  }, null, 2))
-}
-
-main()
+    for (const test of ['smoke-desktop', 'smoke-navigation', 'smoke-animation', 'smoke-recovery']) {
+      run(test, '--exe', join(app, 'AIMatterLab Full.exe'))
+    }
+  },
+})
+console.log('Installer verification', result)
+console.log('Verified Windows x64 ·', installer)

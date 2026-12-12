@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { verifyPackage } from './verify-package.mjs'
 import { Arch, build, Platform } from 'electron-builder'
 
 const { values: { dir, signed } } = parseArgs({
@@ -25,10 +26,13 @@ function verify(base) {
 }
 verify(runtime)
 const suffix = signed ? '' : '-unsigned'
-const out = join(root, 'artifacts', version + suffix)
+const out = join(root, 'artifacts', version, 'win-x64' + suffix)
 const name = 'AIMatterLab-Full-' + version + '-win-x64' + suffix + '-setup.exe'
 const targets = Platform.WINDOWS.createTarget(dir ? 'dir' : 'nsis', Arch.x64)
-if (!signed) process.env.CSC_IDENTITY_AUTO_DISCOVERY = 'false'
+if (!signed) {
+  process.env.CSC_IDENTITY_AUTO_DISCOVERY = 'false'
+  process.env.ELECTRON_BUILDER_COMPRESSION_LEVEL ??= '3'
+}
 await build({
   targets, projectDir: root, publish: 'never',
   config: {
@@ -59,6 +63,7 @@ await build({
 })
 const exe = join(out, 'win-unpacked', 'AIMatterLab Full.exe')
 if (!existsSync(exe)) throw Error('Desktop executable missing')
+console.log('Packaged application verified', verifyPackage(dirname(exe)))
 if (!dir) {
   const setup = join(out, name)
   writeFileSync(setup + '.sha256', hash(setup) + '  ' + basename(setup) + '\n')

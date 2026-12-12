@@ -95,14 +95,19 @@ function protect(contents) {
   contents.on('will-navigate', (event, url) => {
     if (localRequest(url, origin) && new URL(url).protocol === 'http:') return
     event.preventDefault()
-    if (url === statusUrl + '?retry' && contents.getURL().startsWith(statusUrl + '#')) reload()
-    else openLink(url)
+    openLink(url)
+  })
+  // A retry is a same-document anchor in our own local status page.
+  // Let it commit before starting the service. Starting another navigation
+  // inside a cancelled will-navigate can abort the loading page on Windows.
+  contents.on('did-navigate-in-page', (_event, url, mainFrame) => {
+    if (mainFrame && !busy && url === statusUrl + '#loading' && contents.getURL() === url) reload()
   })
 }
 
 async function status(hash) {
   if (quitting || win.isDestroyed()) return
-  await win.loadFile(statusPage, { hash })
+  if (win.webContents.getURL() !== statusUrl + '#' + hash) await win.loadFile(statusPage, { hash })
   if (!hidden && !win.isDestroyed()) win.show()
 }
 
@@ -175,6 +180,7 @@ function createWindow() {
 }
 
 app.setName(product)
+if (process.platform === 'win32') app.setAppUserModelId('org.aimatterlab.full')
 try {
   fs.mkdirSync(userData, { recursive: true })
   app.setPath('userData', userData)

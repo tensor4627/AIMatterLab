@@ -66,6 +66,23 @@ export function copyRuntime() {
   console.log('Staged ' + notices.length + ' runtime packages')
 }
 
+const terminalAgent = 'node_modules/@lydell/node-pty-win32-x64/lib/windowsPtyAgent.js'
+
+// @lydell/node-pty 1.2.0-beta.14 leaves its conout worker running when
+// the child exits without another data event. Socket close comes after
+// the last output chunk. The native dispose() is idempotent and drains it.
+export function fixTerminalCleanup() {
+  const file = join(dest, terminalAgent)
+  const info = lstatSync(file)
+  if (json(join(dirname(file), '../package.json')).version !== '1.2.0-beta.14' ||
+    !info.isFile() || info.nlink !== 1 || lstatSync(dest).isSymbolicLink()) throw Error('Unexpected ConPTY package')
+  const source = readFileSync(file, 'utf8')
+  const anchor = 'this._conoutSocketWorker = new windowsConoutConnection_1.ConoutConnection(term.conout, this._useConptyDll);'
+  const cleanup = "this._outSocket.once('close', () => this._conoutSocketWorker.dispose());"
+  if (source.split(anchor).length !== 2 || source.includes(cleanup)) throw Error('Review ConPTY cleanup before packaging')
+  writeFileSync(file, source.replace(anchor, anchor + '\n        ' + cleanup))
+}
+
 export function installScience() {
   const plugin = join(modulesDir, pkg.name)
   mkdirSync(plugin, { recursive: true })
@@ -94,11 +111,19 @@ export function stageShell() {
 
 export async function stageRuntime() {
   copyRuntime()
+  fixTerminalCleanup()
   installScience()
   const { brandRuntime } = await import('./brand-runtime.mjs')
   await brandRuntime({ modulesDir, version: pkg.version })
+  const { configureNavigation } = await import('./product-navigation.mjs')
+  await configureNavigation({ modulesDir })
   stageShell()
-  const keys = ['node.exe','node_modules/aimatterlab/dist/client/client.js','node_modules/aimatterlab/dist/host/index.js',
+  const keys = ['node.exe', terminalAgent, 'node_modules/aimatterlab/cordis.patch.yml',
+    ...['conversation', 'settings-general', 'settings-session-log', 'settings-models', 'settings-account', 'plugin-manager', 'entry-customization']
+      .map(name => 'node_modules/@deepseek-ai/dsh-client-ui-' + name + '/lib/client.js'),
+    'node_modules/aimatterlab/dist/client/client.js', 'node_modules/aimatterlab/dist/host/index.js',
+    ...['client.js', 'index.js'].map(name => 'node_modules/@deepseek-ai/dsh-session-log-export/lib/' + name),
+    'node_modules/@deepseek-ai/dsh-base/cordis.patch.yml',
     'node_modules/@deepseek-ai/dsh-web-frontend/dist/index.html', 'node_modules/@deepseek-ai/dsh-web-app/cordis.patch.yml']
   const receipt = {
     version: pkg.version, node: process.version, dsh: pins['@deepseek-ai/dsh'],

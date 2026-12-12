@@ -20,9 +20,38 @@ function replace(text, expression, value, count = 1) {
   return result
 }
 
+function defaultPersona(source) {
+  return replace(source, /You are a coding agent powered by the \{\{model\}\} model\./g,
+    'You are AIMatterLab, a scientific computing and coding assistant powered by the {{model}} model.')
+}
+
+export function privateDefaults(source) {
+  // These optional request fields are independent of the OpenTelemetry flag.
+  // Keep the native preference writable for an explicit session-log opt-in.
+  for (const id of ['session-log-deepseek', 'plugin-package-inventory-deepseek']) {
+    const row = new RegExp("^    - id: " + id + "\\r?\\n      name: '@deepseek-ai/dsh-" + id + "'(\\r?\\n)(?=\\r?\\n)", 'gm')
+    source = replace(source, row, (match, eol) =>
+      match + '      config:' + eol + '        enabled: false' + eol)
+  }
+  return source
+}
+
+function sessionLog(source) {
+  source = replace(source, /在使用官方模型 API 时上传 Session Log/g, '向 DeepSeek 官方 API 额外发送会话日志')
+  source = replace(source, /帮助改进 DeepSeek 模型与产品/g,
+    '开启后，使用 DeepSeek 官方模型时可能一并发送历史对话、工作区路径和工具结果。请先确认这些内容可以共享。')
+  source = replace(source, /Upload Session Log when using the official model API/g, 'Send additional session logs to the DeepSeek API')
+  return replace(source, /Help improve DeepSeek models and products\./g,
+    'When enabled, DeepSeek API requests may include earlier messages, workspace paths and tool results. Check that you can share these before enabling.')
+}
+
 function webProfile(source) {
   // Only remove the browser occupants. Keep the registry, model services,
   // settings shell and command transport registered by the native profile.
+  // This host is a packaged scientific workspace. The development-only
+  // checkout path and browser hot-reload guide have no role in its sessions.
+  source = replace(source,
+    /^    # Model context for an agent that inspects or extends the harness serving\r?\n(?:    #[^\n]*\n){4}    - id: harness-dev-context\r?\n      name: '@deepseek-ai\/dsh-harness-dev-context'\r?\n/gm, '')
   for (const id of ['ui-brand-official', 'ui-message-feedback']) {
     source = replace(source, new RegExp("^    - id: " + id + "\\r?\\n      name: '@deepseek-ai/dsh-client-" + id + "'\\r?\\n", 'gm'), '')
   }
@@ -122,7 +151,16 @@ export async function brandRuntime({ modulesDir, version }) {
   }
   const meta = JSON.parse(await readFile(join(root, 'dsh-web-app/package.json'), 'utf8'))
   if (meta.version !== upstream) throw new Error('Unsupported DSH web build ' + meta.version)
-  await stage('web-app/cordis.patch.yml', webProfile)
+  await stage('base/cordis.patch.yml', privateDefaults)
+  await stage('client-ui-settings-session-log/lib/client.js', sessionLog)
+  for (const file of ['client.js', 'index.js']) {
+    await stage('session-log-export/lib/' + file, text =>
+      replace(text, /return `dsh-session-/g, 'return `aimatterlab-session-'))
+  }
+  await stage('web-app/cordis.patch.yml', source => defaultPersona(webProfile(source)))
+  for (const name of ['standard', 'cordis', 'ptc']) {
+    await stage('web-app/presets/' + name + '.patch.yml', defaultPersona)
+  }
   await stage('web-frontend/dist/index.html', text => replace(
     replace(text, /<title>DeepSeek Harness<\/title>/g, '<title>AIMatterLab</title>'),
     /name="apple-mobile-web-app-title" content="DSH"/g, 'name="apple-mobile-web-app-title" content="AIMatterLab"',

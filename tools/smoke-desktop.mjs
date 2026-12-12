@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -16,17 +16,38 @@ await mkdir(evidence, { recursive: true })
 const home = await mkdtemp(join(tmpdir(), 'aimatterlab-smoke-'))
 const userData = join(home, 'data')
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  /^(PATH|PATHEXT|SystemRoot|SystemDrive|ComSpec|WINDIR|ProgramFiles(?:\(x86\))?|ProgramData|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE)$/i.test(key)))
+  /^(PATHEXT|SystemRoot|SystemDrive|ComSpec|WINDIR|ProgramFiles(?:\(x86\))?|ProgramData|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE)$/i.test(key)))
 Object.assign(env, {
-  USERPROFILE: home, HOME: home, APPDATA: join(home, 'roaming'), LOCALAPPDATA: join(home, 'local'),
+  PATH: process.env.PATH, USERPROFILE: home, HOME: home, APPDATA: join(home, 'roaming'), LOCALAPPDATA: join(home, 'local'),
   TEMP: home, TMP: home, AIMATTERLAB_SMOKE: '1', AIMATTERLAB_USER_DATA: userData,
 })
+if (exe && process.platform === 'win32') {
+  const windows = process.env.SystemRoot
+  env.PATH = ['System32', '', 'System32/WindowsPowerShell/v1.0', 'System32/OpenSSH']
+    .map(folder => join(windows, folder)).join(';')
+}
 for (const dir of [env.APPDATA, env.LOCALAPPDATA]) await mkdir(dir)
+const pageWindows = new WeakMap()
 let step = 'launch'
 
 async function capture(page, name) {
   assert.ok(!/token=/i.test(page.url()), 'Unexpected credential in the window URL')
-  await page.screenshot({ path: join(evidence, name + '.png'), animations: 'disabled' })
+  // A hidden packaged window can stop compositing between two CDP
+  // screenshots. Request a native frame without exposing the window.
+  // Wait for the newly mounted view and its finite transitions to paint.
+  await page.evaluate(async () => {
+    await document.fonts.ready
+    const transitions = document.getAnimations().filter(a =>
+      a.playState === 'running' && a.effect?.getComputedTiming().endTime <= 1000)
+    await Promise.race([Promise.allSettled(transitions.map(a => a.finished)), new Promise(r => setTimeout(r, 1000))])
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+  })
+  const bytes = await pageWindows.get(page).evaluate(async win => {
+    const frame = await win.webContents.capturePage(undefined, { stayHidden: true, stayAwake: true })
+    if (frame.isEmpty() || win.isVisible()) throw new Error('Expected a frame from a hidden window')
+    return frame.toPNG().toString('base64')
+  })
+  await writeFile(join(evidence, name + '.png'), Buffer.from(bytes, 'base64'))
 }
 
 async function visit(restart, extension) {
@@ -46,9 +67,11 @@ async function visit(restart, extension) {
     const url = new URL(page.url())
     assert.equal(url.protocol, 'http:', 'Desktop launch failed ' + url.hash)
     assert.equal(url.hostname, '127.0.0.1')
-    assert.equal(url.search, '')
+    assert.ok(!url.search, 'Unexpected parameters in the application URL')
     assert.equal(url.hash, '')
     const window = await app.browserWindow(page)
+    pageWindows.set(page, window)
+    await window.evaluate(win => win.webContents.setBackgroundThrottling(false))
     const boundaries = await window.evaluate(win => {
       const { sandbox, contextIsolation, nodeIntegration } = win.webContents.getLastWebPreferences()
       return { hidden: !win.isVisible(), title: win.getTitle(), sandbox, contextIsolation, nodeIntegration }
@@ -80,7 +103,6 @@ async function visit(restart, extension) {
       step = 'session controls'
       await page.locator('.aml-mode-pill').click()
       await page.locator('.aml-mode-pill[aria-pressed="true"]').waitFor()
-
       console.log('PASS · scientific mode switch')
       return
     }
@@ -104,6 +126,8 @@ async function visit(restart, extension) {
     assert.equal(saved.status(), 200)
     assert.equal((await saved.json()).settings.pollIntervalSec, 37)
     await science.getByText('已保存', { exact: true }).waitFor()
+    assert.equal(await interval.getAttribute('aria-invalid'), 'false')
+    await interval.blur()
     await capture(page, 'science')
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'hidden' })
@@ -132,7 +156,7 @@ async function visit(restart, extension) {
     console.log('PASS · manual search, jobs, local resource and workbench shortcut')
     assert.deepEqual(errors, [], 'Uncaught renderer errors')
   } catch (error) {
-    if (page && !page.isClosed()) await capture(page, 'failure').catch(() => {})
+    if (page && pageWindows.has(page) && !page.isClosed()) await capture(page, 'failure').catch(() => {})
     throw error
   } finally {
     await app.close()

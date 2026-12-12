@@ -53,12 +53,17 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "build": "tsc -p tsconfig.build.json && node tools/build-client.mjs",
     "test": "node --test \"tests/**/*.test.ts\"",
-    "pack:release": "node tools/pack-release.mjs",
+    "pack:release": "pnpm run typecheck && pnpm run stage && pnpm test && node tools/pack-release.mjs",
     "install:runtime": "pnpm --dir runtime install --frozen-lockfile",
-    "stage": "pnpm run build && node tools/stage-runtime.mjs",
+    "stage": "pnpm run install:runtime && pnpm run build && node tools/stage-runtime.mjs",
     "desktop": "pnpm run stage && electron desktop/main.cjs",
     "package:dir": "pnpm run stage && node tools/package-desktop.mjs --dir",
     "package:win": "pnpm run stage && node tools/package-desktop.mjs",
-    "test:desktop": "node tools/smoke-desktop.mjs"
-  }
+    "test:desktop": "node tools/smoke-desktop.mjs",
+    "test:provider": "node tools/smoke-provider.mjs",
+    "test:workflow": "node tools/smoke-animation.mjs",
+    "test:navigation": "node tools/smoke-navigation.mjs",
+    "icons": "node tools/icons.mjs"
+  },
+  "packageManager": "pnpm@11.25.0"
 }
